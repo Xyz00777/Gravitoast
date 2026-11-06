@@ -699,31 +699,32 @@ class GravityField:
                 continue
             cell_masses: list[float] = []
             supporting_paths = set()
-            for sample in self.cells.values():
-                dx = cluster.center_x - sample.center_x
-                dy = cluster.center_y - sample.center_y
-                d = math.hypot(dx, dy)
-                if cluster.radius + 5.0 < d < 180.0:
-                    sax, say = sample.mean_ax, sample.mean_ay
-                    for other in self.impact_clusters:
-                        if other is cluster:
-                            continue
-                        odx = other.center_x - sample.center_x
-                        ody = other.center_y - sample.center_y
-                        od_sq = odx * odx + ody * ody
-                        if od_sq > other.radius * other.radius:
-                            od = math.sqrt(od_sq)
-                            oa = other.mass / (od_sq * od)
-                            sax -= odx * oa
-                            say -= ody * oa
-                    amag = math.hypot(sax, say)
-                    if amag >= 0.08:
-                        cos_align = (sax * dx + say * dy) / (amag * d)
-                        if cos_align >= 0.65:
-                            m = amag * (d * d)
-                            if 600.0 <= m <= 7000.0:
-                                cell_masses.append(m)
-                                supporting_paths.update(sample.path_ids)
+            if len(cluster.contacts) < 3:
+                for sample in self.cells.values():
+                    dx = cluster.center_x - sample.center_x
+                    dy = cluster.center_y - sample.center_y
+                    d = math.hypot(dx, dy)
+                    if cluster.radius + 5.0 < d < 180.0:
+                        sax, say = sample.mean_ax, sample.mean_ay
+                        for other in self.impact_clusters:
+                            if other is cluster:
+                                continue
+                            odx = other.center_x - sample.center_x
+                            ody = other.center_y - sample.center_y
+                            od_sq = odx * odx + ody * ody
+                            if od_sq > other.radius * other.radius:
+                                od = math.sqrt(od_sq)
+                                oa = other.mass / (od_sq * od)
+                                sax -= odx * oa
+                                say -= ody * oa
+                        amag = math.hypot(sax, say)
+                        if amag >= 0.08:
+                            cos_align = (sax * dx + say * dy) / (amag * d)
+                            if cos_align >= 0.65:
+                                m = amag * (d * d)
+                                if 600.0 <= m <= 7000.0:
+                                    cell_masses.append(m)
+                                    supporting_paths.update(sample.path_ids)
             est_r = cluster.radius
             if cell_masses and len(cluster.contacts) < 3:
                 cell_masses.sort()
@@ -731,7 +732,9 @@ class GravityField:
                 cell_r = (10.0 * med_m) ** (1.0 / 3.0)
                 w_contact = min(0.85, 0.45 + 0.20 * len(cluster.contacts))
                 est_r = w_contact * cluster.radius + (1.0 - w_contact) * cell_r
-            if len(cluster.contacts) < 3:
+                clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
+                est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
+            elif len(cluster.contacts) < 3:
                 clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
                 est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
             else:
@@ -757,6 +760,15 @@ class GravityField:
                     hits=cluster.hits,
                 )
             )
+
+        if len(final_regions) > 24:
+            final_regions.sort(key=lambda r: (r.hits >= 2, r.hits, r.supporting_paths), reverse=True)
+            del final_regions[24:]
+
+        if len(final_regions) >= 24:
+            result = tuple(final_regions)
+            self._cached_planets = result
+            return result
 
         # 2. Secondary non-collided planets from RESIDUAL curvature rays (after subtracting known impact planets)
         sources: list[tuple[Point, float, float, float, set[int]]] = []

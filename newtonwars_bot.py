@@ -269,7 +269,7 @@ def run(options: Options) -> None:
         launches_seen = 0
         visualizer = (
             BotVisualizer(
-                export_path=options.export_viz or ("visualizer.html" if options.visualize else None),
+                export_path=options.export_viz,
                 live_server=options.visualize,
                 port=options.visualize_port,
             )
@@ -477,6 +477,8 @@ def run(options: Options) -> None:
                                 aiming_mode = "informed"
                             else:
                                 obstacles = gravity.obstacles(tuple(players.values()))
+                                if visualizer is not None:
+                                    visualizer.update_field(gravity, tuple(players.values()))
                                 # Finish what we started: a real near-miss on a still-present enemy beats any
                                 # model prediction, so refine that (target, speed) instead of re-planning.
                                 plan, wait_for_engaged_speed = feedback.engagement_plan(

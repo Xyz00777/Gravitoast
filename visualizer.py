@@ -1015,11 +1015,16 @@ class VisualizerServer:
 class BotVisualizer:
     """Manages visualizer state, HTML generation, and optional live streaming."""
 
-    def __init__(self, export_path: str | Path | None = "visualizer.html", live_server: bool = False, port: int = 8080):
+    def __init__(self, export_path: str | Path | None = None, live_server: bool = False, port: int = 8080):
         self.export_path = Path(export_path) if export_path else None
         self.state = VizState()
         self._lock = threading.Lock()
         self._last_flush_time = 0.0
+        self._pending_field: tuple[GravityField, tuple[Point, ...]] | None = None
+        self._shot_dicts: list[dict[str, Any]] = []
+        self._opp_shot_dicts: list[dict[str, Any]] = []
+        self._death_dicts: list[dict[str, Any]] = []
+        self._planet_dicts: list[dict[str, Any]] = []
         self.server: VisualizerServer | None = None
         if live_server:
             self.server = VisualizerServer(self, port=port)
@@ -1043,27 +1048,27 @@ class BotVisualizer:
         if path and (path[-1].x, path[-1].y) != sampled_path[-1]:
             sampled_path.append((path[-1].x, path[-1].y))
 
-        shot = VizShot(
-            index=shot_index,
-            speed=plan.speed,
-            angle=plan.angle,
-            mode="learned-field" if plan.learned_field else "exploration",
-            origin_x=context.origin.x,
-            origin_y=context.origin.y,
-            target_x=plan.target.x,
-            target_y=plan.target.y,
-            path=sampled_path,
-            miss=miss,
-            hit=hit,
-            crashed=crashed,
-            correction=correction,
-        )
+        shot_dict = {
+            "index": shot_index,
+            "speed": plan.speed,
+            "angle": plan.angle,
+            "mode": "learned-field" if plan.learned_field else "exploration",
+            "origin_x": context.origin.x,
+            "origin_y": context.origin.y,
+            "target_x": plan.target.x,
+            "target_y": plan.target.y,
+            "path": sampled_path,
+            "miss": miss,
+            "hit": hit,
+            "crashed": crashed,
+            "correction": correction,
+        }
         with self._lock:
-            self.state.shots.append(shot)
+            self._shot_dicts.append(shot_dict)
             if hit:
                 self.state.stats["kills"] = self.state.stats.get("kills", 0) + 1
-            if len(self.state.shots) > 200:
-                self.state.shots.pop(0)
+            if len(self._shot_dicts) > 200:
+                self._shot_dicts.pop(0)
         self.flush()
 
     def record_opponent_shot(
@@ -1078,16 +1083,16 @@ class BotVisualizer:
         if path and (path[-1].x, path[-1].y) != sampled_path[-1]:
             sampled_path.append((path[-1].x, path[-1].y))
 
-        shot = VizOpponentShot(
-            player_id=player_id,
-            speed=speed,
-            angle=angle,
-            path=sampled_path,
-        )
+        opp_dict = {
+            "player_id": player_id,
+            "speed": speed,
+            "angle": angle,
+            "path": sampled_path,
+        }
         with self._lock:
-            self.state.opponent_shots.append(shot)
-            if len(self.state.opponent_shots) > 150:
-                self.state.opponent_shots.pop(0)
+            self._opp_shot_dicts.append(opp_dict)
+            if len(self._opp_shot_dicts) > 150:
+                self._opp_shot_dicts.pop(0)
         self.flush()
 
     def record_death(
@@ -1096,51 +1101,56 @@ class BotVisualizer:
         old_pos: Point,
         new_pos: Point,
     ) -> None:
-        death = VizDeath(
-            player_id=player_id,
-            old_x=old_pos.x,
-            old_y=old_pos.y,
-            new_x=new_pos.x,
-            new_y=new_pos.y,
-            timestamp=time.time(),
-        )
+        death_dict = {
+            "player_id": player_id,
+            "old_x": old_pos.x,
+            "old_y": old_pos.y,
+            "new_x": new_pos.x,
+            "new_y": new_pos.y,
+            "timestamp": time.time(),
+        }
         with self._lock:
-            self.state.deaths.append(death)
-            if len(self.state.deaths) > 30:
-                self.state.deaths.pop(0)
+            self._death_dicts.append(death_dict)
+            if len(self._death_dicts) > 30:
+                self._death_dicts.pop(0)
         self.flush()
 
     def update_field(self, gravity: GravityField, player_positions: tuple[Point, ...] = ()) -> None:
-        cells: list[tuple[float, float, float, float, float]] = []
-        for (cx, cy), sample in gravity.cells.items():
-            if sample.count >= 2:
-                cells.append((
-                    sample.center_x,
-                    sample.center_y,
-                    sample.mean_ax,
-                    sample.mean_ay,
-                    sample.cached_consistency,
-                ))
+        # Avoid recomputing planet_regions on every single opponent shot trace;
+        # only refresh when cached_planets is already warm or every 8th path.
+        if gravity._cached_planets is None and gravity.paths_seen % 8 != 0 and self._planet_dicts:
+            return
+        cells: list[tuple[float, float, float, float, float]] = [
+            (
+                sample.center_x,
+                sample.center_y,
+                sample.mean_ax,
+                sample.mean_ay,
+                sample.cached_consistency,
+            )
+            for sample in gravity.cells.values()
+            if sample.count >= 2
+        ]
 
-        planets: list[VizPlanet] = []
+        planet_dicts: list[dict[str, Any]] = []
         all_contacts: list[tuple[float, float]] = []
         for r in gravity.planet_regions(player_positions):
             contact_tuples = [(c.x, c.y) for c in r.contacts]
             all_contacts.extend(contact_tuples)
-            planets.append(VizPlanet(
-                x=r.x,
-                y=r.y,
-                mass=r.mass,
-                radius=r.radius,
-                paths=r.supporting_paths,
-                intersections=r.ray_intersections,
-                hits=r.hits,
-                contacts=contact_tuples,
-            ))
+            planet_dicts.append({
+                "x": r.x,
+                "y": r.y,
+                "mass": r.mass,
+                "radius": r.radius,
+                "paths": r.supporting_paths,
+                "intersections": r.ray_intersections,
+                "hits": r.hits,
+                "contacts": contact_tuples,
+            })
 
         with self._lock:
             self.state.gravity_cells = cells
-            self.state.planets = planets
+            self._planet_dicts = planet_dicts
             self.state.impacts = all_contacts
         self.flush()
 
@@ -1164,12 +1174,17 @@ class BotVisualizer:
         with self._lock:
             self.state.round_id += 1
             self.state.planets = []
+            self._planet_dicts = []
             self.state.impacts = []
             self.state.gravity_cells = []
             self.state.shots = []
+            self._shot_dicts = []
             self.state.opponent_shots = []
+            self._opp_shot_dicts = []
             self.state.deaths = []
+            self._death_dicts = []
             self.state.stats = {}
+            self._pending_field = None
         self.flush()
 
     def get_json_state(self) -> str:
@@ -1179,12 +1194,12 @@ class BotVisualizer:
                 "timestamp": time.time(),
                 "own_id": self.state.own_id,
                 "players": self.state.players,
-                "planets": [asdict(p) for p in self.state.planets],
+                "planets": self._planet_dicts,
                 "impacts": self.state.impacts,
                 "gravity_cells": self.state.gravity_cells,
-                "shots": [asdict(s) for s in self.state.shots],
-                "opponent_shots": [asdict(s) for s in self.state.opponent_shots],
-                "deaths": [asdict(d) for d in self.state.deaths],
+                "shots": self._shot_dicts,
+                "opponent_shots": self._opp_shot_dicts,
+                "deaths": self._death_dicts,
                 "stats": self.state.stats,
             }
             return json.dumps(data)
