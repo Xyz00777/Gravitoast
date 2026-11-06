@@ -672,7 +672,7 @@ class GravityField:
             (
                 region.x,
                 region.y,
-                region.radius + (5.5 if region.hits <= 1 else (3.5 if region.hits == 2 else 2.2)),
+                region.radius + (6.0 if region.hits <= 1 else (4.5 if region.hits == 2 else 3.5)),
             )
             for region in regions
             if all(math.hypot(region.x - player.x, region.y - player.y) > PLANET_PLAYER_CLEARANCE for player in player_positions)

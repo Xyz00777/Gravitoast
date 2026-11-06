@@ -485,19 +485,25 @@ def run(options: Options) -> None:
                                     pending_context, energy, ENERGY_RESERVE, gravity, obstacles
                                 )
                                 engaged = plan is not None
+                                engaged_key = feedback.engaged_key(pending_context) if wait_for_engaged_speed else None
+                                hold_for_engaged = (
+                                    wait_for_engaged_speed
+                                    and engaged_key is not None
+                                    and (engaged_key.speed + ENERGY_RESERVE - energy) <= 4.0
+                                )
                                 if engaged:
                                     aiming_mode = "engaged"
-                                elif wait_for_engaged_speed:
+                                elif hold_for_engaged and engaged_key is not None:
                                     aiming_mode = "engaged"
-                                    engaged_key = feedback.engaged_key(pending_context)
-                                    if engaged_key is not None:
-                                        dbg(
-                                            f"holding fire for engaged target ({engaged_key.target.x:.0f}, "
-                                            f"{engaged_key.target.y:.0f}) at speed {engaged_key.speed:.1f}; energy={energy:.1f}"
-                                        )
+                                    dbg(
+                                        f"holding fire briefly for engaged target ({engaged_key.target.x:.0f}, "
+                                        f"{engaged_key.target.y:.0f}) at speed {engaged_key.speed:.1f}; energy={energy:.1f}"
+                                    )
                                 else:
                                     last_target_pt = None
-                                    if active_attempt is not None:
+                                    if engaged_key is not None:
+                                        last_target_pt = engaged_key.target
+                                    elif active_attempt is not None:
                                         last_target_pt = active_attempt[1].target
                                     elif last_aimed_target is not None:
                                         last_target_pt = last_aimed_target

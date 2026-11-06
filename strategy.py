@@ -508,12 +508,20 @@ def choose_hidden_shot(
     if gravity.paths_seen == 0 and not obstacles:
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
 
-    preferred = [s for s in (15.0, 20.0, 30.0, 10.0) if s in speeds]
-    eval_speeds = tuple(preferred[:3]) if preferred else speeds[:1]
     obstacle_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
     origin_x, origin_y = context.origin.x, context.origin.y
-    max_distance = max(math.hypot(e.x - origin_x, e.y - origin_y) for e in context.enemies)
+    distances = [math.hypot(e.x - origin_x, e.y - origin_y) for e in context.enemies]
+    min_distance = min(distances) if distances else 0.0
+    max_distance = max(distances) if distances else 0.0
+
+    if max_distance < 550.0:
+        preferred = [s for s in (10.0, 15.0, 20.0, 5.0) if s in speeds]
+    elif min_distance < 450.0:
+        preferred = [s for s in (10.0, 15.0, 20.0, 30.0) if s in speeds]
+    else:
+        preferred = [s for s in (15.0, 20.0, 30.0, 10.0) if s in speeds]
+    eval_speeds = tuple(preferred[:3]) if preferred else speeds[:1]
 
     candidates = _candidate_angles(context)
     choices: list[tuple[bool, float, float, float, int, float, int]] = []
@@ -540,11 +548,11 @@ def choose_hidden_shot(
             )
             engagement_bonus = 8.0 if is_engaged else 0.0
             flight_time = steps * 1.5
-            cost = miss + 16.0 * (1.0 - confidence) + speed * 0.04 + flight_time * 0.08 - engagement_bonus
+            cost = miss + 16.0 * (1.0 - confidence) + speed * 0.10 + flight_time * 0.08 - engagement_bonus
             choices.append((miss > PLAYER_RADIUS, cost, speed, angle, target_index, confidence, steps))
 
     if not choices:
-        if max(speeds) < 15.0 and obstacles:
+        if max(speeds) < 10.0 and obstacles:
             return None
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
 
@@ -599,7 +607,7 @@ def choose_hidden_shot(
         a_miss, cert, flight, spd, idx, _ = item
         t_pt = context.enemies[idx]
         eng = 12.0 if (engaged_target is not None and math.hypot(t_pt.x - engaged_target.x, t_pt.y - engaged_target.y) <= PLAYER_RADIUS) else 0.0
-        return (a_miss > PLAYER_RADIUS + 4.0, a_miss + 16.0 * (1.0 - cert) + spd * 0.04 + flight * 0.08 - eng)
+        return (a_miss > PLAYER_RADIUS + 4.0, a_miss + 16.0 * (1.0 - cert) + spd * 0.10 + flight * 0.08 - eng)
 
     stage2_winners.sort(key=_corridor_rank)
 
@@ -681,7 +689,7 @@ def choose_hidden_shot(
             max(0.0, best_miss - PLAYER_RADIUS)
             + 0.35 * min(best_miss, PLAYER_RADIUS)
             + 16.0 * (1.0 - best_cert)
-            + speed * 0.04
+            + speed * 0.10
             + best_flight * 0.08
             - engagement_bonus
         )
