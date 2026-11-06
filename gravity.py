@@ -319,18 +319,22 @@ class GravityField:
             loss = sum((d - r) ** 2 for d in dists) / k
             if mean_d < 20.0 or mean_d > 40.0:
                 loss += 4.0 * (mean_d - r) ** 2
+            normal_term = 0.0
             for p, q, (nx, ny), d in zip(contacts, pre_points, normals, dists):
                 dq = math.hypot(q.x - cx, q.y - cy)
                 if dq <= d + 0.5:
-                    loss += 60.0 * (d + 1.0 - dq) ** 2
+                    loss += 60.0 * (d + 1.0 - dq) ** 2 / k
                 cos_n = ((cx - p.x) * nx + (cy - p.y) * ny) / (d + 1e-6)
                 if cos_n < 0.0:
-                    loss += 40.0 * (0.2 - cos_n) ** 2
-                else:
-                    loss -= 1.5 * cos_n
+                    normal_term += 40.0 * (0.2 - cos_n) ** 2
+                elif k == 2:
+                    normal_term -= 0.8 * cos_n
+            loss += normal_term / k
             clear_r = self.max_clear_radius(cx, cy)
-            if clear_r < r - 1.0:
+            if k <= 2 and clear_r < r - 1.0:
                 loss += 80.0 * (r - 1.0 - clear_r) ** 2
+            elif k >= 3 and clear_r < r - 3.0:
+                loss += 40.0 * (r - 3.0 - clear_r) ** 2
             return loss, r
 
         seeds: list[tuple[float, float]] = [(cluster.center_x, cluster.center_y)]
@@ -339,7 +343,8 @@ class GravityField:
                 seeds.append((p.x + r * nx, p.y + r * ny))
         recent_pts = contacts[-8:]
         for i, p1 in enumerate(recent_pts):
-            for p2 in recent_pts[i + 1 :]:
+            for j in range(i + 1, len(recent_pts)):
+                p2 = recent_pts[j]
                 chord_x, chord_y = p2.x - p1.x, p2.y - p1.y
                 chord = math.hypot(chord_x, chord_y)
                 if chord < 3.0 or chord > 78.0:
@@ -351,6 +356,18 @@ class GravityField:
                         h = math.sqrt(max(0.0, r * r - 0.25 * chord * chord))
                         seeds.append((mx + h * px, my + h * py))
                         seeds.append((mx - h * px, my - h * py))
+                for m_idx in range(j + 1, len(recent_pts)):
+                    p3 = recent_pts[m_idx]
+                    denom = 2.0 * (p1.x * (p2.y - p3.y) + p2.x * (p3.y - p1.y) + p3.x * (p1.y - p2.y))
+                    if abs(denom) > 25.0:
+                        s1 = p1.x * p1.x + p1.y * p1.y
+                        s2 = p2.x * p2.x + p2.y * p2.y
+                        s3 = p3.x * p3.x + p3.y * p3.y
+                        ux_c = (s1 * (p2.y - p3.y) + s2 * (p3.y - p1.y) + s3 * (p1.y - p2.y)) / denom
+                        uy_c = (s1 * (p3.x - p2.x) + s2 * (p1.x - p3.x) + s3 * (p2.x - p1.x)) / denom
+                        cr = math.hypot(p1.x - ux_c, p1.y - uy_c)
+                        if 19.0 <= cr <= 41.0:
+                            seeds.append((ux_c, uy_c))
 
         best_cx, best_cy = cluster.center_x, cluster.center_y
         best_loss, best_r = score_center(best_cx, best_cy)
@@ -360,7 +377,7 @@ class GravityField:
                 best_loss, best_r = loss, r
                 best_cx, best_cy = sx, sy
 
-        for step in (3.0, 1.0):
+        for step in (3.0, 1.0, 0.25):
             improved = True
             while improved:
                 improved = False
@@ -375,18 +392,43 @@ class GravityField:
                             best_cx, best_cy = base_x + dx, base_y + dy
                             improved = True
 
-        clear_r = self.max_clear_radius(best_cx, best_cy)
-        final_r = max(20.0, min(40.0, min(best_r, max(20.0, clear_r))))
+        if k <= 2:
+            clear_r = self.max_clear_radius(best_cx, best_cy)
+            final_r = max(20.0, min(40.0, min(best_r, max(20.0, clear_r))))
+        else:
+            final_r = max(20.0, min(40.0, best_r))
         cluster.center_x = best_cx
         cluster.center_y = best_cy
         cluster.radius = final_r
         cluster.mass = (final_r ** 3) / 10.0
 
+    def _cluster_fit_valid(self, cluster: ImpactCluster) -> bool:
+        """Verify that all contacts on a cluster can physically belong to a single planet (20 <= R <= 40)."""
+        contacts = cluster.contacts[-24:]
+        pre_points = cluster.pre_points[-24:]
+        k = len(contacts)
+        if k <= 1:
+            return True
+        # 1. Maximum planet diameter in NewtonWars is 2 * 40 = 80 units
+        for idx, p1 in enumerate(contacts):
+            for p2 in contacts[idx + 1 :]:
+                if (p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2 > 6642.0:  # 81.5 ** 2
+                    return False
+        # 2. Radial RMS error and pre-impact exterior invariant
+        cx, cy, r = cluster.center_x, cluster.center_y, cluster.radius
+        dists = [math.hypot(p.x - cx, p.y - cy) for p in contacts]
+        rms = math.sqrt(sum((d - r) ** 2 for d in dists) / k)
+        if rms > 3.8 or max(abs(d - r) for d in dists) > 6.5:
+            return False
+        for p, q, d in zip(contacts, pre_points, dists):
+            dq = math.hypot(q.x - cx, q.y - cy)
+            if dq < d - 1.5 or dq < r - 3.0:
+                return False
+        return True
+
     def _merge_overlapping_clusters(self) -> None:
-        """Merge impact clusters whose fitted circles overlap.
-        In NewtonWars physics, distance(p1, p2) > (r1 + r2); real planets NEVER overlap.
-        Any two clusters whose circles intersect (dist < r1 + r2 - 2.0) are physical hits
-        on different sides of the same body and must be combined."""
+        """Merge impact clusters whose fitted circles overlap ONLY when their combined contacts fit one planet;
+        otherwise clamp their radii to enforce the non-overlapping two-planet invariant (r1 + r2 <= dist)."""
         i = 0
         while i < len(self.impact_clusters):
             c1 = self.impact_clusters[i]
@@ -394,15 +436,47 @@ class GravityField:
             for j in range(i + 1, len(self.impact_clusters)):
                 c2 = self.impact_clusters[j]
                 dist = math.hypot(c1.center_x - c2.center_x, c1.center_y - c2.center_y)
-                if dist < (c1.radius + c2.radius - 2.0):
-                    c1.contacts.extend(c2.contacts)
-                    c1.pre_points.extend(c2.pre_points)
-                    c1.normals.extend(c2.normals)
-                    c1.hits += c2.hits
-                    self.impact_clusters.pop(j)
-                    self._refit_cluster(c1)
-                    merged = True
-                    break
+                contact_on_surface = (
+                    len(c2.contacts) == 1
+                    and len(c1.contacts) >= 2
+                    and abs(math.hypot(c2.contacts[0].x - c1.center_x, c2.contacts[0].y - c1.center_y) - c1.radius) <= 5.5
+                ) or (
+                    len(c1.contacts) == 1
+                    and len(c2.contacts) >= 2
+                    and abs(math.hypot(c1.contacts[0].x - c2.center_x, c1.contacts[0].y - c2.center_y) - c2.radius) <= 5.5
+                )
+                if dist < (c1.radius + c2.radius - 1.5) or contact_on_surface:
+                    trial = ImpactCluster(
+                        center_x=0.5 * (c1.center_x + c2.center_x),
+                        center_y=0.5 * (c1.center_y + c2.center_y),
+                        radius=0.5 * (c1.radius + c2.radius),
+                        mass=c1.mass,
+                        contacts=c1.contacts + c2.contacts,
+                        pre_points=c1.pre_points + c2.pre_points,
+                        normals=c1.normals + c2.normals,
+                        hits=c1.hits + c2.hits,
+                    )
+                    self._refit_cluster(trial)
+                    if self._cluster_fit_valid(trial):
+                        c1.center_x = trial.center_x
+                        c1.center_y = trial.center_y
+                        c1.radius = trial.radius
+                        c1.mass = trial.mass
+                        c1.contacts = trial.contacts
+                        c1.pre_points = trial.pre_points
+                        c1.normals = trial.normals
+                        c1.hits = trial.hits
+                        self.impact_clusters.pop(j)
+                        merged = True
+                        break
+                    # Separate adjacent planets whose estimated radii slightly overlap: clamp the less-constrained one
+                    if dist >= 40.0:
+                        if len(c1.contacts) >= len(c2.contacts) and len(c1.contacts) >= 3:
+                            c2.radius = max(20.0, min(c2.radius, dist - c1.radius))
+                            c2.mass = (c2.radius ** 3) / 10.0
+                        elif len(c2.contacts) > len(c1.contacts) and len(c2.contacts) >= 3:
+                            c1.radius = max(20.0, min(c1.radius, dist - c2.radius))
+                            c1.mass = (c1.radius ** 3) / 10.0
             if not merged:
                 i += 1
 
@@ -414,13 +488,8 @@ class GravityField:
 
         # 1. Record non-terminal points in free_space (missile survived every point in path[:-1])
         if len(path) >= 2:
-            non_terminal = path[:-1]
-            for idx, pt in enumerate(non_terminal):
+            for pt in path[:-1]:
                 self._record_free_point(pt.x, pt.y)
-                if idx + 1 < len(non_terminal):
-                    nxt = non_terminal[idx + 1]
-                    if (nxt.x - pt.x) ** 2 + (nxt.y - pt.y) ** 2 > 64.0:
-                        self._record_free_point(0.5 * (pt.x + nxt.x), 0.5 * (pt.y + nxt.y))
 
         # 2. Record full-step acceleration samples (exclude path[-1], which is a fractional collision substep)
         touched_cells: set[tuple[int, int]] = set()
@@ -503,17 +572,40 @@ class GravityField:
                     for cluster in self.impact_clusters:
                         dist_to_center = math.hypot(est_cx - cluster.center_x, est_cy - cluster.center_y)
                         dist_from_contact = math.hypot(end.x - cluster.center_x, end.y - cluster.center_y)
-                        if dist_to_center <= max(48.0, cluster.radius + 18.0) or dist_from_contact <= (cluster.radius + 20.0):
-                            if dist_to_center < best_match_dist:
+                        dist_pre = math.hypot(pre.x - cluster.center_x, pre.y - cluster.center_y)
+                        if dist_pre < dist_from_contact - 1.5:
+                            continue
+                        if (cluster.center_x - end.x) * vux + (cluster.center_y - end.y) * vuy < -4.0:
+                            continue
+                        if any((end.x - c_pt.x) ** 2 + (end.y - c_pt.y) ** 2 > 6642.0 for c_pt in cluster.contacts[-16:]):
+                            continue
+                        if len(cluster.contacts) >= 3:
+                            cand_match = (
+                                abs(dist_from_contact - cluster.radius) <= 6.5
+                                and (cluster.center_x - end.x) * ux + (cluster.center_y - end.y) * uy >= 0.25 * dist_from_contact
+                            ) or (abs(dist_from_contact - cluster.radius) <= 8.5 and dist_to_center <= 36.0)
+                        else:
+                            cand_match = dist_to_center <= 38.0 or (
+                                dist_from_contact <= cluster.radius + 12.0 and dist_to_center <= 48.0
+                            )
+                        if cand_match and dist_to_center < best_match_dist:
+                            if len(cluster.contacts) >= 8 and abs(dist_from_contact - cluster.radius) <= 3.0:
                                 best_match_dist = dist_to_center
                                 matched_cluster = cluster
-                            continue
-                        for c_pt, (cnx, cny) in zip(cluster.contacts[-10:], cluster.normals[-10:]):
-                            cdist = math.hypot(end.x - c_pt.x, end.y - c_pt.y)
-                            if cdist <= 48.0:
-                                conv = (end.x - c_pt.x) * (ux - cnx) + (end.y - c_pt.y) * (uy - cny)
-                                if conv <= 0.20 * cdist and cdist < best_match_dist:
-                                    best_match_dist = cdist
+                            else:
+                                trial = ImpactCluster(
+                                    center_x=cluster.center_x,
+                                    center_y=cluster.center_y,
+                                    radius=cluster.radius,
+                                    mass=cluster.mass,
+                                    contacts=[*cluster.contacts, end],
+                                    pre_points=[*cluster.pre_points, pre],
+                                    normals=[*cluster.normals, (ux, uy)],
+                                    hits=cluster.hits + 1,
+                                )
+                                self._refit_cluster(trial)
+                                if self._cluster_fit_valid(trial):
+                                    best_match_dist = dist_to_center
                                     matched_cluster = cluster
 
                     if matched_cluster is not None:
@@ -521,8 +613,9 @@ class GravityField:
                         matched_cluster.contacts.append(end)
                         matched_cluster.pre_points.append(pre)
                         matched_cluster.normals.append((ux, uy))
-                        self._refit_cluster(matched_cluster)
-                        self._merge_overlapping_clusters()
+                        if len(matched_cluster.contacts) <= 10 or matched_cluster.hits % 4 == 0:
+                            self._refit_cluster(matched_cluster)
+                            self._merge_overlapping_clusters()
                         self._invalidate_cache_around(matched_cluster.center_x, matched_cluster.center_y)
                     else:
                         new_cluster = ImpactCluster(
@@ -638,8 +731,11 @@ class GravityField:
                 cell_r = (10.0 * med_m) ** (1.0 / 3.0)
                 w_contact = min(0.85, 0.45 + 0.20 * len(cluster.contacts))
                 est_r = w_contact * cluster.radius + (1.0 - w_contact) * cell_r
-            clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
-            est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
+            if len(cluster.contacts) < 3:
+                clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
+                est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
+            else:
+                est_r = max(20.0, min(40.0, est_r))
             est_m = (est_r ** 3) / 10.0
             if len(cluster.contacts) >= 3:
                 cluster.radius = est_r
@@ -756,6 +852,10 @@ class GravityField:
                 for player in player_positions
             )
             candidates.append(PlanetRegion(xc, yc, len(paths), intersections, near_spawn, est_m, est_r))
+
+        if len(final_regions) > 24:
+            final_regions.sort(key=lambda r: (r.hits >= 2, r.hits, r.supporting_paths), reverse=True)
+            del final_regions[24:]
 
         candidates.sort(key=lambda region: (region.supporting_paths, region.ray_intersections), reverse=True)
         for cand in candidates:

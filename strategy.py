@@ -453,7 +453,7 @@ def _single_target_eval(
             best_conf = confidence_total / best_step
             d_val = _sqrt(d_sq)
             best_signed = d_val if (dx * py - dy * px) >= 0.0 else -d_val
-        elif best_sq <= 2500.0 and d_sq > best_sq + 900.0 and (diff_x * dx + diff_y * dy) > 0.0:
+        elif step > 12 and d_sq > best_sq + 900.0 and (diff_x * dx + diff_y * dy) > 0.0:
             # Passed target neighborhood and moving away
             return best_signed, _sqrt(best_sq), best_conf, best_step * dt
 
