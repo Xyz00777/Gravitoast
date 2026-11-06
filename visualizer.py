@@ -13,6 +13,7 @@ from __future__ import annotations
 import http.server
 import json
 import math
+import queue
 import socketserver
 import threading
 import time
@@ -945,7 +946,7 @@ class VisualizerServer:
             def do_GET(self) -> None:  # noqa: N802
                 try:
                     if self.path in ("/", "/index.html"):
-                        body = viz.generate_html().encode("utf-8")
+                        body = viz.get_cached_html_bytes()
                         self.send_response(200)
                         self.send_header("Content-Type", "text/html; charset=utf-8")
                         self.send_header("Content-Length", str(len(body)))
@@ -953,7 +954,7 @@ class VisualizerServer:
                         self.end_headers()
                         self.wfile.write(body)
                     elif self.path == "/api/state":
-                        body = viz.get_json_state().encode("utf-8")
+                        body = viz.get_cached_json_bytes()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json; charset=utf-8")
                         self.send_header("Access-Control-Allow-Origin", "*")
@@ -1013,23 +1014,141 @@ class VisualizerServer:
 
 
 class BotVisualizer:
-    """Manages visualizer state, HTML generation, and optional live streaming."""
+    """Manages visualizer state, HTML generation, and optional live streaming asynchronously."""
 
     def __init__(self, export_path: str | Path | None = None, live_server: bool = False, port: int = 8080):
         self.export_path = Path(export_path) if export_path else None
+        self._queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self.state = VizState()
-        self._lock = threading.Lock()
-        self._last_flush_time = 0.0
-        self._pending_field: tuple[GravityField, tuple[Point, ...]] | None = None
         self._shot_dicts: list[dict[str, Any]] = []
         self._opp_shot_dicts: list[dict[str, Any]] = []
         self._death_dicts: list[dict[str, Any]] = []
         self._planet_dicts: list[dict[str, Any]] = []
+        self._stats: dict[str, Any] = {}
+        self._round_id = 1
+        self._own_id: int | None = None
+        self._players: list[dict[str, Any]] = []
+        self._impacts: list[tuple[float, float]] = []
+        self._gravity_cells: list[tuple[float, float, float, float, float]] = []
+
+        self._cached_json_bytes: bytes = b"{}"
+        self._cached_html_bytes: bytes = b""
+        self._update_cached_state()
+
+        self._stop_event = threading.Event()
+        self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="visualizer-worker")
+        self._worker_thread.start()
+
         self.server: VisualizerServer | None = None
         if live_server:
             self.server = VisualizerServer(self, port=port)
             active_port = self.server.start()
             print(f"Tactical visualizer active at http://localhost:{active_port}/", flush=True)
+
+    def get_cached_json_bytes(self) -> bytes:
+        return self._cached_json_bytes
+
+    def get_cached_html_bytes(self) -> bytes:
+        return self._cached_html_bytes
+
+    def get_json_state(self) -> str:
+        return self._cached_json_bytes.decode("utf-8")
+
+    def generate_html(self) -> str:
+        return self._cached_html_bytes.decode("utf-8")
+
+    def flush(self, force: bool = False) -> None:
+        if self.export_path:
+            try:
+                self.export_path.write_bytes(self._cached_html_bytes)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self.server:
+            self.server.stop()
+
+    def _update_cached_state(self) -> None:
+        data = {
+            "round_id": self._round_id,
+            "timestamp": time.time(),
+            "own_id": self._own_id,
+            "players": self._players,
+            "planets": self._planet_dicts,
+            "impacts": self._impacts,
+            "gravity_cells": self._gravity_cells,
+            "shots": self._shot_dicts,
+            "opponent_shots": self._opp_shot_dicts,
+            "deaths": self._death_dicts,
+            "stats": self._stats,
+        }
+        json_str = json.dumps(data)
+        self._cached_json_bytes = json_str.encode("utf-8")
+        self._cached_html_bytes = HTML_TEMPLATE.replace("__STATE_JSON__", json_str).encode("utf-8")
+
+    def _worker(self) -> None:
+        last_cache_time = 0.0
+        last_flush_time = 0.0
+        dirty = False
+        while not self._stop_event.is_set():
+            try:
+                event_type, payload = self._queue.get(timeout=0.1)
+                self._apply_event(event_type, payload)
+                dirty = True
+                while not self._queue.empty():
+                    event_type, payload = self._queue.get_nowait()
+                    self._apply_event(event_type, payload)
+                    dirty = True
+            except queue.Empty:
+                pass
+
+            now = time.monotonic()
+            if dirty and (now - last_cache_time >= 0.20):
+                self._update_cached_state()
+                last_cache_time = now
+                dirty = False
+
+                if self.export_path and (now - last_flush_time >= 2.0):
+                    last_flush_time = now
+                    try:
+                        self.export_path.write_bytes(self._cached_html_bytes)
+                    except Exception:
+                        pass
+
+    def _apply_event(self, event_type: str, payload: Any) -> None:
+        if event_type == "shot":
+            self._shot_dicts.append(payload)
+            if payload.get("hit"):
+                self._stats["kills"] = self._stats.get("kills", 0) + 1
+            if len(self._shot_dicts) > 50:
+                del self._shot_dicts[:-50]
+        elif event_type == "opp_shot":
+            self._opp_shot_dicts.append(payload)
+            if len(self._opp_shot_dicts) > 30:
+                del self._opp_shot_dicts[:-30]
+        elif event_type == "death":
+            self._death_dicts.append(payload)
+            if len(self._death_dicts) > 20:
+                del self._death_dicts[:-20]
+        elif event_type == "players":
+            plist, own_id = payload
+            self._players = plist
+            self._own_id = own_id
+        elif event_type == "field":
+            cells, planet_dicts, impacts = payload
+            self._gravity_cells = cells
+            self._planet_dicts = planet_dicts
+            self._impacts = impacts
+        elif event_type == "clear":
+            self._round_id += 1
+            self._planet_dicts.clear()
+            self._impacts.clear()
+            self._gravity_cells.clear()
+            self._shot_dicts.clear()
+            self._opp_shot_dicts.clear()
+            self._death_dicts.clear()
+            self._stats.clear()
 
     def record_shot(
         self,
@@ -1042,8 +1161,7 @@ class BotVisualizer:
         crashed: bool = False,
         correction: str | None = None,
     ) -> None:
-        # Subsample path to at most 80 points to keep payload snappy
-        step = max(1, len(path) // 80)
+        step = max(1, len(path) // 60)
         sampled_path = [(p.x, p.y) for p in path[::step]]
         if path and (path[-1].x, path[-1].y) != sampled_path[-1]:
             sampled_path.append((path[-1].x, path[-1].y))
@@ -1063,13 +1181,7 @@ class BotVisualizer:
             "crashed": crashed,
             "correction": correction,
         }
-        with self._lock:
-            self._shot_dicts.append(shot_dict)
-            if hit:
-                self.state.stats["kills"] = self.state.stats.get("kills", 0) + 1
-            if len(self._shot_dicts) > 200:
-                self._shot_dicts.pop(0)
-        self.flush()
+        self._queue.put_nowait(("shot", shot_dict))
 
     def record_opponent_shot(
         self,
@@ -1078,7 +1190,7 @@ class BotVisualizer:
         angle: float,
         path: tuple[Point, ...],
     ) -> None:
-        step = max(1, len(path) // 80)
+        step = max(1, len(path) // 50)
         sampled_path = [(p.x, p.y) for p in path[::step]]
         if path and (path[-1].x, path[-1].y) != sampled_path[-1]:
             sampled_path.append((path[-1].x, path[-1].y))
@@ -1089,11 +1201,7 @@ class BotVisualizer:
             "angle": angle,
             "path": sampled_path,
         }
-        with self._lock:
-            self._opp_shot_dicts.append(opp_dict)
-            if len(self._opp_shot_dicts) > 150:
-                self._opp_shot_dicts.pop(0)
-        self.flush()
+        self._queue.put_nowait(("opp_shot", opp_dict))
 
     def record_death(
         self,
@@ -1109,32 +1217,15 @@ class BotVisualizer:
             "new_y": new_pos.y,
             "timestamp": time.time(),
         }
-        with self._lock:
-            self._death_dicts.append(death_dict)
-            if len(self._death_dicts) > 30:
-                self._death_dicts.pop(0)
-        self.flush()
+        self._queue.put_nowait(("death", death_dict))
 
     def update_field(self, gravity: GravityField, player_positions: tuple[Point, ...] = ()) -> None:
-        # Avoid recomputing planet_regions on every single opponent shot trace;
-        # only refresh when cached_planets is already warm or every 8th path.
-        if gravity._cached_planets is None and gravity.paths_seen % 8 != 0 and self._planet_dicts:
+        if gravity._cached_planets is None and gravity.paths_seen % 10 != 0 and self._planet_dicts:
             return
-        cells: list[tuple[float, float, float, float, float]] = [
-            (
-                sample.center_x,
-                sample.center_y,
-                sample.mean_ax,
-                sample.mean_ay,
-                sample.cached_consistency,
-            )
-            for sample in gravity.cells.values()
-            if sample.count >= 2
-        ]
-
-        planet_dicts: list[dict[str, Any]] = []
-        all_contacts: list[tuple[float, float]] = []
-        for r in gravity.planet_regions(player_positions):
+        regions = gravity.planet_regions(player_positions)
+        planet_dicts = []
+        all_contacts = []
+        for r in regions:
             contact_tuples = [(c.x, c.y) for c in r.contacts]
             all_contacts.extend(contact_tuples)
             planet_dicts.append({
@@ -1147,75 +1238,25 @@ class BotVisualizer:
                 "hits": r.hits,
                 "contacts": contact_tuples,
             })
-
-        with self._lock:
-            self.state.gravity_cells = cells
-            self._planet_dicts = planet_dicts
-            self.state.impacts = all_contacts
-        self.flush()
+        cells = [
+            (s.center_x, s.center_y, s.mean_ax, s.mean_ay, s.cached_consistency)
+            for s in list(gravity.cells.values())
+            if s.count >= 2
+        ]
+        self._queue.put_nowait(("field", (cells, planet_dicts, all_contacts)))
 
     def update_players(self, players: dict[int, Point], own_id: int | None, player_names: dict[int, str] | None = None) -> None:
-        plist = []
-        for pid, pt in players.items():
-            name = (player_names.get(pid, f"P{pid}") if player_names else f"P{pid}")
-            plist.append({
+        plist = [
+            {
                 "id": pid,
-                "name": name,
+                "name": player_names.get(pid, f"P{pid}") if player_names else f"P{pid}",
                 "x": pt.x,
                 "y": pt.y,
                 "is_own": pid == own_id,
-            })
-        with self._lock:
-            self.state.own_id = own_id
-            self.state.players = plist
-        self.flush()
+            }
+            for pid, pt in players.items()
+        ]
+        self._queue.put_nowait(("players", (plist, own_id)))
 
     def clear(self) -> None:
-        with self._lock:
-            self.state.round_id += 1
-            self.state.planets = []
-            self._planet_dicts = []
-            self.state.impacts = []
-            self.state.gravity_cells = []
-            self.state.shots = []
-            self._shot_dicts = []
-            self.state.opponent_shots = []
-            self._opp_shot_dicts = []
-            self.state.deaths = []
-            self._death_dicts = []
-            self.state.stats = {}
-            self._pending_field = None
-        self.flush()
-
-    def get_json_state(self) -> str:
-        with self._lock:
-            data = {
-                "round_id": self.state.round_id,
-                "timestamp": time.time(),
-                "own_id": self.state.own_id,
-                "players": self.state.players,
-                "planets": self._planet_dicts,
-                "impacts": self.state.impacts,
-                "gravity_cells": self.state.gravity_cells,
-                "shots": self._shot_dicts,
-                "opponent_shots": self._opp_shot_dicts,
-                "deaths": self._death_dicts,
-                "stats": self.state.stats,
-            }
-            return json.dumps(data)
-
-    def generate_html(self) -> str:
-        state_json = self.get_json_state()
-        return HTML_TEMPLATE.replace("__STATE_JSON__", state_json)
-
-    def flush(self, force: bool = False) -> None:
-        if self.export_path:
-            now = time.monotonic()
-            if not force and now - self._last_flush_time < 1.5:
-                return
-            self._last_flush_time = now
-            try:
-                html = self.generate_html()
-                self.export_path.write_text(html, encoding="utf-8")
-            except Exception:
-                pass
+        self._queue.put_nowait(("clear", None))

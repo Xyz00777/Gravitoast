@@ -366,7 +366,7 @@ def run(options: Options) -> None:
                     hidden_layout = not informed or options.mode == "search"
                     learned = gravity.observe_path(path, tuple(players.values()))
                     traces_seen += 1
-                    if visualizer is not None:
+                    if visualizer is not None and traces_seen % 5 == 0:
                         visualizer.update_field(gravity, tuple(players.values()))
                     dbg(
                         f"observed player {player_id} shot: {count} points, +{learned} samples, "
@@ -477,8 +477,6 @@ def run(options: Options) -> None:
                                 aiming_mode = "informed"
                             else:
                                 obstacles = gravity.obstacles(tuple(players.values()))
-                                if visualizer is not None:
-                                    visualizer.update_field(gravity, tuple(players.values()))
                                 # Finish what we started: a real near-miss on a still-present enemy beats any
                                 # model prediction, so refine that (target, speed) instead of re-planning.
                                 plan, wait_for_engaged_speed = feedback.engagement_plan(
