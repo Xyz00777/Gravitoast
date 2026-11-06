@@ -7,3 +7,5 @@ __pycache__/
 .omo/
 trial-results/
 .direnv/
+visualizer.html
+nwbot-debug-*.log

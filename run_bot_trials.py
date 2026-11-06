@@ -25,7 +25,7 @@ import sys
 import tempfile
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import StrEnum, unique
 from pathlib import Path
 from typing import assert_never
@@ -68,6 +68,11 @@ class BotOutcome:
     failures: int
     resets: int
     accepted_shots: int
+    feedback_corrections: int
+    kills_per_shot: float | None
+    kills_per_minute: float
+    mean_planning_ms: float | None
+    max_planning_ms: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +85,7 @@ class TrialOutcome:
 
 def prepare_test_server(source: Path, destination: Path, bonus_frames: int) -> None:
     """Copy NewtonWars and add test-only score/planet telemetry and faster bonuses."""
-    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(".git", "nw", "*.o"))
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns(".git", "nw", "*.o", ".codegraph", ".omo", "*.sock"))
     simulation = destination / "simulation.c"
     with simulation.open(encoding="utf-8") as source_file:
         code = source_file.read()
@@ -134,6 +139,7 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
             display = subprocess.Popen(
                 ["Xvfb", "-displayfd", str(display_file.fileno()), "-screen", "0", "1024x768x24", "-nolisten", "tcp"],
                 pass_fds=(display_file.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                text=True,
             )
         display_child = LoggedProcess(display, display_path)
         cleanup.callback(display_child.stop)
@@ -178,6 +184,11 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
         speed_angles = re.findall(r"aiming with .* at speed=([0-9.]+), angle=([-0-9.]+)", output)
         speeds = tuple(float(speed) for speed, _ in speed_angles)
         angles = tuple(float(angle) for _, angle in speed_angles)
+        accepted_shots = output.count("shot accepted:")
+        planning_ms = tuple(float(value) for value in re.findall(r"planning_ms=([0-9.]+)", output))
+        progress = re.findall(r"learning progress: (\d+) paths, \d+ samples, \d+ cells, (\d+) regions", output)
+        paths = int(progress[-1][0]) if progress else output.count("observed player")
+        planet_regions = int(progress[-1][1]) if progress else output.count("possible planet region")
         bot_outcomes.append(
             BotOutcome(
                 name,
@@ -188,11 +199,16 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
                 max(speeds, default=0.0),
                 min(angles, default=0.0),
                 max(angles, default=0.0),
-                output.count("observed player"),
-                output.count("possible planet region"),
+                paths,
+                planet_regions,
                 output.count("Traceback"),
                 output.count("reset learned"),
-                output.count("shot accepted:"),
+                accepted_shots,
+                output.count("feedback correction:"),
+                kills.get(name, 0) / accepted_shots if accepted_shots else None,
+                kills.get(name, 0) * 60.0 / config.duration,
+                sum(planning_ms) / len(planning_ms) if planning_ms else None,
+                max(planning_ms) if planning_ms else None,
             )
         )
     outcomes = tuple(bot_outcomes)
@@ -211,14 +227,17 @@ def main() -> int:
     parser.add_argument("--bonus-frames", type=int, default=64, help="test-only oldest-player bonus interval")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", type=Path, help="new directory for raw logs and summary.json")
+    parser.add_argument("--bot-script", type=Path, help="alternative bot entrypoint, e.g. round_audit_bot.py")
     args = parser.parse_args()
     if args.duration <= 0.0 or args.round_time <= 0 or args.throttle_ms < 0 or args.bonus_frames <= 0:
         parser.error("duration and round/bonus frames must be positive; throttle-ms cannot be negative")
     for executable in ("nix-shell", "Xvfb", "stdbuf"):
         if shutil.which(executable) is None:
             parser.error(f"required tool not found: {executable}")
-    bot_script = Path(__file__).with_name("newtonwars_bot.py").resolve()
-    output_directory = args.output_dir or Path("trial-results") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    bot_script = (args.bot_script or Path(__file__).with_name("newtonwars_bot.py")).resolve()
+    if not bot_script.is_file():
+        parser.error(f"bot script does not exist: {bot_script}")
+    output_directory = args.output_dir or Path("trial-results") / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     output_directory.mkdir(parents=True, exist_ok=False)
     variants = tuple(Variant) if args.variant == "both" else (Variant(args.variant),)
     with tempfile.TemporaryDirectory(prefix="newtonwars-bot-trial-") as temporary_directory:
@@ -235,17 +254,17 @@ def main() -> int:
     failed = False
     for result in outcomes:
         print(f"{result.variant.value}: {len(result.bots)} isolated bots; observed {result.planet_layouts} layouts")
-        print("  bot             points  kills  aims  speed-range  angle-range  traces  regions  errors resets shots")
+        print("  bot             points  kills  aims  speed-range  angle-range  traces  regions  errors resets shots adjusts")
         for bot in result.bots:
             speed_range = f"{bot.speed_min:.0f}-{bot.speed_max:.0f}" if bot.aims else "-"
             angle_range = f"{bot.angle_min:.0f}-{bot.angle_max:.0f}" if bot.aims else "-"
             print(
                 f"  {bot.name:<15} {bot.points:>6} {bot.kills:>6} {bot.aims:>5} "
                 f"{speed_range:>12} {angle_range:>12} {bot.paths:>7} "
-                f"{bot.planet_regions:>8} {bot.failures:>7} {bot.resets:>6} {bot.accepted_shots:>5}"
+                f"{bot.planet_regions:>8} {bot.failures:>7} {bot.resets:>6} {bot.accepted_shots:>5} {bot.feedback_corrections:>7}"
             )
         failed |= bool(result.early_exits) or any(bot.accepted_shots == 0 or bot.failures > 0 for bot in result.bots)
-    report = {"seed": args.seed, "duration": args.duration, "round_time": args.round_time, "throttle_ms": args.throttle_ms, "bonus_frames": args.bonus_frames, "passed": not failed, "variants": [asdict(result) for result in outcomes]}
+    report = {"seed": args.seed, "duration": args.duration, "round_time": args.round_time, "throttle_ms": args.throttle_ms, "bonus_frames": args.bonus_frames, "bot_script": str(bot_script), "passed": not failed, "variants": [asdict(result) for result in outcomes]}
     (output_directory / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Saved logs and report: {output_directory}")
     return int(failed)

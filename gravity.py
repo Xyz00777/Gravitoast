@@ -6,10 +6,14 @@ import math
 from dataclasses import dataclass, field
 
 CELL_SIZE = 100.0
-REGION_SIZE = 200.0
+VOTE_BIN_SIZE = 60.0
+FREE_SPACE_BIN = 20.0
 MAX_ACCELERATION = 8.0
-MIN_SOURCE_ACCELERATION = 0.08
-PLANET_PLAYER_CLEARANCE = 50.0
+MIN_SOURCE_ACCELERATION = 0.12
+PLANET_PLAYER_CLEARANCE = 15.0
+RAW_SAMPLES_PER_CELL = 48
+RESIDUAL_GRID = 20.0
+"""Residual (unexplained) acceleration is smooth, so it is cached on a 20-unit grid."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +29,22 @@ class PlanetRegion:
     supporting_paths: int
     ray_intersections: int
     near_spawn: bool
+    mass: float = 2000.0
+    radius: float = 30.0
+    contacts: tuple[Point, ...] = ()
+    hits: int = 0
+
+
+@dataclass(slots=True)
+class ImpactCluster:
+    center_x: float
+    center_y: float
+    radius: float
+    mass: float
+    contacts: list[Point] = field(default_factory=list)
+    pre_points: list[Point] = field(default_factory=list)
+    normals: list[tuple[float, float]] = field(default_factory=list)
+    hits: int = 0
 
 
 @dataclass(slots=True)
@@ -38,24 +58,41 @@ class AccelerationCell:
     position_x_total: float = 0.0
     position_y_total: float = 0.0
     squared_acceleration_total: float = 0.0
+    mean_ax: float = 0.0
+    mean_ay: float = 0.0
+    center_x: float = 0.0
+    center_y: float = 0.0
+    cached_consistency: float = 1.0
+    raw: list[tuple[float, float, float, float]] = field(default_factory=list)
+    """Bounded raw (x, y, ax, ay) samples used to fit the residual field against known planets."""
 
     def add(self, position: Point, acceleration: Point) -> None:
         self.count += 1
+        if len(self.raw) < RAW_SAMPLES_PER_CELL:
+            self.raw.append((position.x, position.y, acceleration.x, acceleration.y))
+        else:
+            self.raw[self.count % RAW_SAMPLES_PER_CELL] = (position.x, position.y, acceleration.x, acceleration.y)
         self.x_total += acceleration.x
         self.y_total += acceleration.y
         self.position_x_total += position.x
         self.position_y_total += position.y
         self.squared_acceleration_total += acceleration.x ** 2 + acceleration.y ** 2
+        inv_count = 1.0 / self.count
+        self.mean_ax = self.x_total * inv_count
+        self.mean_ay = self.y_total * inv_count
+        self.center_x = self.position_x_total * inv_count
+        self.center_y = self.position_y_total * inv_count
+        magnitude_squared = self.mean_ax ** 2 + self.mean_ay ** 2
+        variance = max(0.0, self.squared_acceleration_total * inv_count - magnitude_squared)
+        self.cached_consistency = 1.0 / (1.0 + variance / (magnitude_squared + 0.01))
 
     @property
     def position(self) -> Point:
-        return Point(self.position_x_total / self.count, self.position_y_total / self.count)
+        return Point(self.center_x, self.center_y)
 
     @property
     def consistency(self) -> float:
-        magnitude_squared = (self.x_total / self.count) ** 2 + (self.y_total / self.count) ** 2
-        variance = max(0.0, self.squared_acceleration_total / self.count - magnitude_squared)
-        return 1.0 / (1.0 + variance / (magnitude_squared + 0.01))
+        return self.cached_consistency
 
 
 @dataclass(slots=True)
@@ -65,126 +102,705 @@ class GravityField:
     cells: dict[tuple[int, int], AccelerationCell] = field(default_factory=dict)
     samples: int = 0
     paths_seen: int = 0
+    dropped: int = 0
     acceleration_cache: dict[tuple[int, int], tuple[float, float, float]] = field(default_factory=dict)
+    impact_clusters: list[ImpactCluster] = field(default_factory=list)
+    free_space: dict[tuple[int, int], list[tuple[float, float]]] = field(default_factory=dict)
+    _cached_planets: tuple[PlanetRegion, ...] | None = None
+    planet_version: int = 0
+    _planet_tuple: tuple[tuple[float, float, float, float], ...] | None = None
+    _planet_tuple_version: int = -1
+    residual_cache: dict[tuple[int, int], tuple[float, float, float]] = field(default_factory=dict)
+    _residual_cells: dict[tuple[int, int], tuple[float, float, float, int]] = field(default_factory=dict)
+    _residual_version: int = -1
+
+    # ── Physical planet model ────────────────────────────────────────────────
+    def planet_tuple(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Confirmed planets as (x, y, radius_sq, mass); gravity from these is computed exactly (M/d²)."""
+        regions = self.planet_regions()
+        if self._planet_tuple is None or self._planet_tuple_version != self.planet_version:
+            new_tuple = tuple((r.x, r.y, r.radius * r.radius, r.mass) for r in regions)
+            if new_tuple != self._planet_tuple:
+                self._planet_tuple = new_tuple
+                self._residual_cells.clear()
+                self.residual_cache.clear()
+                self.acceleration_cache.clear()
+            self._planet_tuple_version = self.planet_version
+        return self._planet_tuple
+
+    def _bump_planets(self) -> None:
+        self.planet_version += 1
+        self.acceleration_cache.clear()
+        self.residual_cache.clear()
+
+    def analytic_at_xy(self, px: float, py: float) -> tuple[float, float]:
+        ax = ay = 0.0
+        for cx, cy, r_sq, m in self.planet_tuple():
+            dx, dy = cx - px, cy - py
+            d_sq = dx * dx + dy * dy
+            if d_sq < r_sq:
+                d_sq = r_sq
+            f = m / (d_sq * math.sqrt(d_sq))
+            ax += dx * f
+            ay += dy * f
+        return ax, ay
+
+    def _cell_residual(self, key: tuple[int, int], sample: AccelerationCell) -> tuple[float, float, float]:
+        """Mean acceleration NOT explained by confirmed planets, with a 0..1 reliability weight."""
+        if self._residual_version != self.planet_version:
+            self._residual_cells.clear()
+            self._residual_version = self.planet_version
+        cached = self._residual_cells.get(key)
+        if cached is not None and cached[3] == sample.count:
+            return cached[0], cached[1], cached[2]
+        planets = self.planet_tuple()
+        sx = sy = sxx = 0.0
+        n = 0
+        for x, y, ax, ay in sample.raw:
+            near = False
+            for cx, cy, r_sq, _ in planets:
+                if (cx - x) ** 2 + (cy - y) ** 2 < r_sq * 1.65:
+                    near = True  # sensitive to small center errors; skip
+                    break
+            if near:
+                continue
+            pax = pay = 0.0
+            for cx, cy, r_sq, m in planets:
+                dx, dy = cx - x, cy - y
+                d_sq = dx * dx + dy * dy
+                if d_sq < r_sq:
+                    d_sq = r_sq
+                f = m / (d_sq * math.sqrt(d_sq))
+                pax += dx * f
+                pay += dy * f
+            rx, ry = ax - pax, ay - pay
+            sx += rx
+            sy += ry
+            sxx += rx * rx + ry * ry
+            n += 1
+        if n == 0:
+            mx = my = weight = 0.0
+        else:
+            mx, my = sx / n, sy / n
+            var = max(0.0, sxx / n - mx * mx - my * my)
+            # Reliable if the residual is consistent across samples (true field) rather than noise.
+            weight = min(1.0, n / 6.0) / (1.0 + var / (mx * mx + my * my + 0.0004))
+        self._residual_cells[key] = (mx, my, weight, sample.count)
+        return mx, my, weight
+
+    def residual_at_xy(self, px: float, py: float) -> tuple[float, float, float]:
+        """Smoothed residual acceleration and data coverage (0..1) cached on a 20-unit grid."""
+        key = (math.floor(px / RESIDUAL_GRID), math.floor(py / RESIDUAL_GRID))
+        cached = self.residual_cache.get(key)
+        if cached is not None:
+            return cached
+        qx, qy = (key[0] + 0.5) * RESIDUAL_GRID, (key[1] + 0.5) * RESIDUAL_GRID
+        cell_x = math.floor(qx / CELL_SIZE)
+        cell_y = math.floor(qy / CELL_SIZE)
+        inv_cell_sq = 1.0 / (CELL_SIZE * CELL_SIZE)
+        wx = wy = wt = cov = 0.0
+        for xi in range(cell_x - 1, cell_x + 2):
+            for yi in range(cell_y - 1, cell_y + 2):
+                sample = self.cells.get((xi, yi))
+                if sample is None:
+                    continue
+                rx, ry, rel = self._cell_residual((xi, yi), sample)
+                d_sq = (qx - sample.center_x) ** 2 + (qy - sample.center_y) ** 2
+                kernel = 1.0 / (1.0 + 2.0 * d_sq * inv_cell_sq)
+                w = kernel * rel
+                wx += rx * w
+                wy += ry * w
+                wt += kernel
+                cov += kernel * min(1.0, sample.count / 8.0)
+        if wt > 0.0:
+            # Shrink towards zero where data is thin: unexplained pull must be supported by samples.
+            shrink = wt + 0.6
+            result = (wx / shrink, wy / shrink, min(1.0, cov * 0.6))
+        else:
+            result = (0.0, 0.0, 0.0)
+        self.residual_cache[key] = result
+        return result
 
     @property
     def coverage(self) -> int:
         return len(self.cells)
 
-    def observe_path(self, path: tuple[Point, ...]) -> int:
-        """Estimate frame-level acceleration using central position differences."""
+    @property
+    def impact_points(self) -> list[Point]:
+        return [Point(c.center_x, c.center_y) for c in self.impact_clusters]
+
+    def _record_free_point(self, px: float, py: float) -> None:
+        if px < -20.0 or px > 1905.0 or py < -20.0 or py > 1080.0:
+            return
+        bkey = (math.floor(px / FREE_SPACE_BIN), math.floor(py / FREE_SPACE_BIN))
+        bucket = self.free_space.get(bkey)
+        if bucket is None:
+            self.free_space[bkey] = [(px, py)]
+            return
+        for ex, ey in bucket:
+            if (px - ex) ** 2 + (py - ey) ** 2 <= 16.0:
+                return
+        if len(bucket) < 24:
+            bucket.append((px, py))
+
+    def max_clear_radius(self, x: float, y: float) -> float:
+        """Return maximum planet radius at (x, y) that does not intersect any non-colliding flight path."""
+        bx = math.floor(x / FREE_SPACE_BIN)
+        by = math.floor(y / FREE_SPACE_BIN)
+        min_d_sq = 1681.0  # 41.0 ** 2
+        for ix in range(bx - 2, bx + 3):
+            for iy in range(by - 2, by + 3):
+                bucket = self.free_space.get((ix, iy))
+                if not bucket:
+                    continue
+                for fx, fy in bucket:
+                    d_sq = (x - fx) ** 2 + (y - fy) ** 2
+                    if d_sq < min_d_sq:
+                        min_d_sq = d_sq
+        return math.sqrt(min_d_sq)
+
+    def _invalidate_cache_around(self, x: float, y: float) -> None:
+        if not self.acceleration_cache and not self.residual_cache:
+            return
+        cx = math.floor(x / CELL_SIZE)
+        cy = math.floor(y / CELL_SIZE)
+        min_kx = (cx - 2) * 5
+        max_kx = (cx + 3) * 5
+        min_ky = (cy - 2) * 5
+        max_ky = (cy + 3) * 5
+        for kx in range(min_kx, max_kx + 1):
+            for ky in range(min_ky, max_ky + 1):
+                self.acceleration_cache.pop((kx, ky), None)
+                self.residual_cache.pop((kx, ky), None)
+
+    def _refit_cluster(self, cluster: ImpactCluster) -> None:
+        """Fit planet center and radius to surface contacts, exterior pre-points, inward normals, and free space."""
+        contacts = cluster.contacts[-24:]
+        pre_points = cluster.pre_points[-24:]
+        normals = cluster.normals[-24:]
+        k = len(contacts)
+        if k == 0:
+            return
+
+        if k == 1:
+            p = contacts[0]
+            q = pre_points[0]
+            nx, ny = normals[0]
+            base_angle = math.atan2(ny, nx)
+            r0 = max(20.0, min(40.0, cluster.radius))
+            best_loss = math.inf
+            best_cx, best_cy, best_r = cluster.center_x, cluster.center_y, r0
+            for deg_off in (0.0, -10.0, 10.0, -20.0, 20.0, -32.0, 32.0):
+                ang = base_angle + math.radians(deg_off)
+                ux, uy = math.cos(ang), math.sin(ang)
+                for r in (r0, 28.0, 24.0, 33.0, 21.0, 38.0):
+                    cx = p.x + r * ux
+                    cy = p.y + r * uy
+                    dq = math.hypot(q.x - cx, q.y - cy)
+                    clear_r = self.max_clear_radius(cx, cy)
+                    loss = abs(r - r0) * 0.4 + abs(deg_off) * 0.12
+                    if dq <= r + 0.5:
+                        loss += 60.0 * (r + 1.0 - dq) ** 2
+                    if clear_r < r - 1.0:
+                        loss += 80.0 * (r - 1.0 - clear_r) ** 2
+                    if loss < best_loss:
+                        best_loss = loss
+                        best_cx, best_cy, best_r = cx, cy, r
+            cluster.center_x = best_cx
+            cluster.center_y = best_cy
+            cluster.radius = max(20.0, min(40.0, best_r))
+            cluster.mass = (cluster.radius ** 3) / 10.0
+            return
+
+        def score_center(cx: float, cy: float) -> tuple[float, float]:
+            dists = [math.hypot(p.x - cx, p.y - cy) for p in contacts]
+            mean_d = sum(dists) / k
+            r = max(20.0, min(40.0, mean_d))
+            loss = sum((d - r) ** 2 for d in dists) / k
+            if mean_d < 20.0 or mean_d > 40.0:
+                loss += 4.0 * (mean_d - r) ** 2
+            for p, q, (nx, ny), d in zip(contacts, pre_points, normals, dists):
+                dq = math.hypot(q.x - cx, q.y - cy)
+                if dq <= d + 0.5:
+                    loss += 60.0 * (d + 1.0 - dq) ** 2
+                cos_n = ((cx - p.x) * nx + (cy - p.y) * ny) / (d + 1e-6)
+                if cos_n < 0.0:
+                    loss += 40.0 * (0.2 - cos_n) ** 2
+                else:
+                    loss -= 1.5 * cos_n
+            clear_r = self.max_clear_radius(cx, cy)
+            if clear_r < r - 1.0:
+                loss += 80.0 * (r - 1.0 - clear_r) ** 2
+            return loss, r
+
+        seeds: list[tuple[float, float]] = [(cluster.center_x, cluster.center_y)]
+        for p, (nx, ny) in zip(contacts[-8:], normals[-8:]):
+            for r in (22.0, 27.0, 32.0, 37.0):
+                seeds.append((p.x + r * nx, p.y + r * ny))
+        recent_pts = contacts[-8:]
+        for i, p1 in enumerate(recent_pts):
+            for p2 in recent_pts[i + 1 :]:
+                chord_x, chord_y = p2.x - p1.x, p2.y - p1.y
+                chord = math.hypot(chord_x, chord_y)
+                if chord < 3.0 or chord > 78.0:
+                    continue
+                mx, my = 0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y)
+                px, py = -chord_y / chord, chord_x / chord
+                for r in (24.0, 30.0, 36.0):
+                    if chord <= 2.0 * r:
+                        h = math.sqrt(max(0.0, r * r - 0.25 * chord * chord))
+                        seeds.append((mx + h * px, my + h * py))
+                        seeds.append((mx - h * px, my - h * py))
+
+        best_cx, best_cy = cluster.center_x, cluster.center_y
+        best_loss, best_r = score_center(best_cx, best_cy)
+        for sx, sy in seeds:
+            loss, r = score_center(sx, sy)
+            if loss < best_loss:
+                best_loss, best_r = loss, r
+                best_cx, best_cy = sx, sy
+
+        for step in (3.0, 1.0):
+            improved = True
+            while improved:
+                improved = False
+                base_x, base_y = best_cx, best_cy
+                for dx in (-step, 0.0, step):
+                    for dy in (-step, 0.0, step):
+                        if dx == 0.0 and dy == 0.0:
+                            continue
+                        loss, r = score_center(base_x + dx, base_y + dy)
+                        if loss + 1e-4 < best_loss:
+                            best_loss, best_r = loss, r
+                            best_cx, best_cy = base_x + dx, base_y + dy
+                            improved = True
+
+        clear_r = self.max_clear_radius(best_cx, best_cy)
+        final_r = max(20.0, min(40.0, min(best_r, max(20.0, clear_r))))
+        cluster.center_x = best_cx
+        cluster.center_y = best_cy
+        cluster.radius = final_r
+        cluster.mass = (final_r ** 3) / 10.0
+
+    def _merge_overlapping_clusters(self) -> None:
+        """Merge impact clusters whose fitted circles overlap.
+        In NewtonWars physics, distance(p1, p2) > (r1 + r2); real planets NEVER overlap.
+        Any two clusters whose circles intersect (dist < r1 + r2 - 2.0) are physical hits
+        on different sides of the same body and must be combined."""
+        i = 0
+        while i < len(self.impact_clusters):
+            c1 = self.impact_clusters[i]
+            merged = False
+            for j in range(i + 1, len(self.impact_clusters)):
+                c2 = self.impact_clusters[j]
+                dist = math.hypot(c1.center_x - c2.center_x, c1.center_y - c2.center_y)
+                if dist < (c1.radius + c2.radius - 2.0):
+                    c1.contacts.extend(c2.contacts)
+                    c1.pre_points.extend(c2.pre_points)
+                    c1.normals.extend(c2.normals)
+                    c1.hits += c2.hits
+                    self.impact_clusters.pop(j)
+                    self._refit_cluster(c1)
+                    merged = True
+                    break
+            if not merged:
+                i += 1
+
+    def observe_path(self, path: tuple[Point, ...], player_positions: tuple[Point, ...] = ()) -> int:
+        """Estimate frame-level acceleration using full-step central differences and fit planet impact circles."""
         before = self.samples
-        self.acceleration_cache.clear()
         path_id = self.paths_seen
         self.paths_seen += 1
+
+        # 1. Record non-terminal points in free_space (missile survived every point in path[:-1])
+        if len(path) >= 2:
+            non_terminal = path[:-1]
+            for idx, pt in enumerate(non_terminal):
+                self._record_free_point(pt.x, pt.y)
+                if idx + 1 < len(non_terminal):
+                    nxt = non_terminal[idx + 1]
+                    if (nxt.x - pt.x) ** 2 + (nxt.y - pt.y) ** 2 > 64.0:
+                        self._record_free_point(0.5 * (pt.x + nxt.x), 0.5 * (pt.y + nxt.y))
+
+        # 2. Record full-step acceleration samples (exclude path[-1], which is a fractional collision substep)
+        touched_cells: set[tuple[int, int]] = set()
         for previous, current, following in zip(path[:-3], path[1:-2], path[2:-1]):
             ax = following.x - 2.0 * current.x + previous.x
             ay = following.y - 2.0 * current.y + previous.y
             if math.hypot(ax, ay) > MAX_ACCELERATION:
+                self.dropped += 1
                 continue
             cell = (math.floor(current.x / CELL_SIZE), math.floor(current.y / CELL_SIZE))
             sample = self.cells.setdefault(cell, AccelerationCell())
             sample.add(current, Point(ax, ay))
             sample.path_ids.add(path_id)
             self.samples += 1
+            touched_cells.add(cell)
+
+        # 3. Correlate terminal planet impact with pre-impact trajectory and free space
+        if 3 <= len(path) < 1999:
+            end = path[-1]
+            if 0.0 <= end.x <= 1885.0 and 0.0 <= end.y <= 1060.0:
+                if all(math.hypot(end.x - p.x, end.y - p.y) > 8.0 for p in player_positions):
+                    pre = path[-2]
+                    if math.hypot(end.x - pre.x, end.y - pre.y) < 0.5 and len(path) >= 3:
+                        pre = path[-3]
+                    dx, dy = end.x - pre.x, end.y - pre.y
+                    dmag = math.hypot(dx, dy)
+                    vux, vuy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (1.0, 0.0)
+
+                    ux, uy = vux, vuy
+                    est_r = 28.0
+                    est_cx = end.x + est_r * ux
+                    est_cy = end.y + est_r * uy
+                    if len(path) >= 4:
+                        p0, p1, p2 = path[-4], path[-3], path[-2]
+                        ax = p2.x - 2.0 * p1.x + p0.x
+                        ay = p2.y - 2.0 * p1.y + p0.y
+                        # Subtract pull of distant already-known clusters at p1
+                        for other_c in self.impact_clusters:
+                            if math.hypot(end.x - other_c.center_x, end.y - other_c.center_y) > other_c.radius + 35.0:
+                                odx = other_c.center_x - p1.x
+                                ody = other_c.center_y - p1.y
+                                od_sq = odx * odx + ody * ody
+                                if od_sq > other_c.radius * other_c.radius:
+                                    od = math.sqrt(od_sq)
+                                    oa = other_c.mass / (od_sq * od)
+                                    ax -= odx * oa
+                                    ay -= ody * oa
+                        amag = math.hypot(ax, ay)
+                        if 0.06 < amag <= MAX_ACCELERATION:
+                            uax, uay = ax / amag, ay / amag
+                            best_ray_loss = math.inf
+                            solved: tuple[float, float, float] | None = None
+                            for s_int in range(18, 95):
+                                s = float(s_int)
+                                cx = p1.x + s * uax
+                                cy = p1.y + s * uay
+                                r = math.hypot(cx - end.x, cy - end.y)
+                                if not (18.0 <= r <= 42.0):
+                                    continue
+                                if math.hypot(cx - p2.x, cy - p2.y) <= r - 0.5:
+                                    continue
+                                r_c = max(20.0, min(40.0, r))
+                                a_pred = (r_c ** 3) / (10.0 * s * s)
+                                clear_r = self.max_clear_radius(cx, cy)
+                                loss = abs(a_pred - amag) / amag
+                                if clear_r < r_c - 1.0:
+                                    loss += 5.0 * (r_c - 1.0 - clear_r)
+                                if loss < best_ray_loss:
+                                    best_ray_loss = loss
+                                    solved = (cx, cy, r_c)
+                            if solved is not None:
+                                est_cx, est_cy, est_r = solved
+                                ndx, ndy = est_cx - end.x, est_cy - end.y
+                                nmag = math.hypot(ndx, ndy)
+                                if nmag > 1e-6:
+                                    ux, uy = ndx / nmag, ndy / nmag
+
+                    matched_cluster: ImpactCluster | None = None
+                    best_match_dist = math.inf
+                    for cluster in self.impact_clusters:
+                        dist_to_center = math.hypot(est_cx - cluster.center_x, est_cy - cluster.center_y)
+                        dist_from_contact = math.hypot(end.x - cluster.center_x, end.y - cluster.center_y)
+                        if dist_to_center <= max(48.0, cluster.radius + 18.0) or dist_from_contact <= (cluster.radius + 20.0):
+                            if dist_to_center < best_match_dist:
+                                best_match_dist = dist_to_center
+                                matched_cluster = cluster
+                            continue
+                        for c_pt, (cnx, cny) in zip(cluster.contacts[-10:], cluster.normals[-10:]):
+                            cdist = math.hypot(end.x - c_pt.x, end.y - c_pt.y)
+                            if cdist <= 48.0:
+                                conv = (end.x - c_pt.x) * (ux - cnx) + (end.y - c_pt.y) * (uy - cny)
+                                if conv <= 0.20 * cdist and cdist < best_match_dist:
+                                    best_match_dist = cdist
+                                    matched_cluster = cluster
+
+                    if matched_cluster is not None:
+                        matched_cluster.hits += 1
+                        matched_cluster.contacts.append(end)
+                        matched_cluster.pre_points.append(pre)
+                        matched_cluster.normals.append((ux, uy))
+                        self._refit_cluster(matched_cluster)
+                        self._merge_overlapping_clusters()
+                        self._invalidate_cache_around(matched_cluster.center_x, matched_cluster.center_y)
+                    else:
+                        new_cluster = ImpactCluster(
+                            center_x=est_cx,
+                            center_y=est_cy,
+                            radius=est_r,
+                            mass=(est_r ** 3) / 10.0,
+                            contacts=[end],
+                            pre_points=[pre],
+                            normals=[(ux, uy)],
+                            hits=1,
+                        )
+                        self._refit_cluster(new_cluster)
+                        self.impact_clusters.append(new_cluster)
+                        self._merge_overlapping_clusters()
+                        if len(self.impact_clusters) > 32:
+                            self.impact_clusters.pop(0)
+                        self._invalidate_cache_around(new_cluster.center_x, new_cluster.center_y)
+
+        self._cached_planets = None
+        self.planet_version += 1
+        if touched_cells and (self.acceleration_cache or self.residual_cache or self._residual_cells):
+            for cx, cy in touched_cells:
+                self._residual_cells.pop((cx, cy), None)
+                min_kx = (cx - 2) * 5
+                max_kx = (cx + 3) * 5
+                min_ky = (cy - 2) * 5
+                max_ky = (cy + 3) * 5
+                for kx in range(min_kx, max_kx + 1):
+                    for ky in range(min_ky, max_ky + 1):
+                        self.acceleration_cache.pop((kx, ky), None)
+                        self.residual_cache.pop((kx, ky), None)
+
         return self.samples - before
 
     def clear(self) -> None:
         self.cells.clear()
         self.samples = 0
         self.paths_seen = 0
+        self.dropped = 0
         self.acceleration_cache.clear()
+        self.residual_cache.clear()
+        self._residual_cells.clear()
+        self.impact_clusters.clear()
+        self.free_space.clear()
+        self._cached_planets = None
+        self._planet_tuple = None
+        self.planet_version += 1
 
-    def planet_regions(self, player_positions: tuple[Point, ...]) -> tuple[PlanetRegion, ...]:
-        """Find coarse attractor regions where independent path-curvature rays converge."""
-        sources: list[tuple[Point, float, float, set[int]]] = []
-        for sample in self.cells.values():
-            if len(sample.path_ids) < 2 or sample.consistency < 0.5:
+    def obstacles(self, player_positions: tuple[Point, ...] = ()) -> tuple[tuple[float, float, float], ...]:
+        """Return inferred planet obstacles as (x, y, radius) spheres with safety margin to avoid."""
+        regions = self.planet_regions(player_positions)
+        return tuple(
+            (
+                region.x,
+                region.y,
+                region.radius + (5.5 if region.hits <= 1 else (3.5 if region.hits == 2 else 2.2)),
+            )
+            for region in regions
+            if all(math.hypot(region.x - player.x, region.y - player.y) > PLANET_PLAYER_CLEARANCE for player in player_positions)
+        )
+
+    def planet_regions(self, player_positions: tuple[Point, ...] = ()) -> tuple[PlanetRegion, ...]:
+        """Correlate physical collision clusters, free-space flight paths, and residual gravity rays into planets."""
+        if self._cached_planets is not None:
+            if not player_positions:
+                return self._cached_planets
+            return tuple(
+                r for r in self._cached_planets
+                if all(math.hypot(r.x - p.x, r.y - p.y) > PLANET_PLAYER_CLEARANCE for p in player_positions)
+            )
+
+        final_regions: list[PlanetRegion] = []
+
+        # 1. Primary planets from physical impact clusters
+        for cluster in self.impact_clusters:
+            if any(
+                math.hypot(cluster.center_x - player.x, cluster.center_y - player.y) <= PLANET_PLAYER_CLEARANCE
+                for player in player_positions
+            ):
                 continue
-            ax = sample.x_total / sample.count
-            ay = sample.y_total / sample.count
-            magnitude = math.hypot(ax, ay)
-            if magnitude < MIN_SOURCE_ACCELERATION:
+            cell_masses: list[float] = []
+            supporting_paths = set()
+            for sample in self.cells.values():
+                dx = cluster.center_x - sample.center_x
+                dy = cluster.center_y - sample.center_y
+                d = math.hypot(dx, dy)
+                if cluster.radius + 5.0 < d < 180.0:
+                    sax, say = sample.mean_ax, sample.mean_ay
+                    for other in self.impact_clusters:
+                        if other is cluster:
+                            continue
+                        odx = other.center_x - sample.center_x
+                        ody = other.center_y - sample.center_y
+                        od_sq = odx * odx + ody * ody
+                        if od_sq > other.radius * other.radius:
+                            od = math.sqrt(od_sq)
+                            oa = other.mass / (od_sq * od)
+                            sax -= odx * oa
+                            say -= ody * oa
+                    amag = math.hypot(sax, say)
+                    if amag >= 0.08:
+                        cos_align = (sax * dx + say * dy) / (amag * d)
+                        if cos_align >= 0.65:
+                            m = amag * (d * d)
+                            if 600.0 <= m <= 7000.0:
+                                cell_masses.append(m)
+                                supporting_paths.update(sample.path_ids)
+            est_r = cluster.radius
+            if cell_masses and len(cluster.contacts) < 3:
+                cell_masses.sort()
+                med_m = max(800.0, min(6400.0, cell_masses[len(cell_masses) // 2]))
+                cell_r = (10.0 * med_m) ** (1.0 / 3.0)
+                w_contact = min(0.85, 0.45 + 0.20 * len(cluster.contacts))
+                est_r = w_contact * cluster.radius + (1.0 - w_contact) * cell_r
+            clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
+            est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
+            est_m = (est_r ** 3) / 10.0
+            if len(cluster.contacts) >= 3:
+                cluster.radius = est_r
+                cluster.mass = est_m
+            near_spawn = any(
+                math.hypot(cluster.center_x - p.x, cluster.center_y - p.y) <= PLANET_PLAYER_CLEARANCE + 20.0
+                for p in player_positions
+            )
+            final_regions.append(
+                PlanetRegion(
+                    x=cluster.center_x,
+                    y=cluster.center_y,
+                    supporting_paths=max(cluster.hits, len(supporting_paths)),
+                    ray_intersections=cluster.hits * 2 + len(cell_masses),
+                    near_spawn=near_spawn,
+                    mass=est_m,
+                    radius=est_r,
+                    contacts=tuple(cluster.contacts),
+                    hits=cluster.hits,
+                )
+            )
+
+        # 2. Secondary non-collided planets from RESIDUAL curvature rays (after subtracting known impact planets)
+        sources: list[tuple[Point, float, float, float, set[int]]] = []
+        for sample in self.cells.values():
+            if len(sample.path_ids) < 2 or sample.cached_consistency < 0.70:
+                continue
+            rax = sample.mean_ax
+            ray = sample.mean_ay
+            for cluster in self.impact_clusters:
+                cdx = cluster.center_x - sample.center_x
+                cdy = cluster.center_y - sample.center_y
+                cd_sq = cdx * cdx + cdy * cdy
+                if cd_sq > cluster.radius * cluster.radius:
+                    cd = math.sqrt(cd_sq)
+                    ca = cluster.mass / (cd_sq * cd)
+                    rax -= cdx * ca
+                    ray -= cdy * ca
+            magnitude = math.hypot(rax, ray)
+            if magnitude < 0.16:
                 continue
             center = sample.position
-            sources.append((center, ax / magnitude, ay / magnitude, sample.path_ids))
+            sources.append((center, rax / magnitude, ray / magnitude, magnitude, sample.path_ids))
 
         votes: dict[tuple[int, int], tuple[set[int], int, float, float]] = {}
-        for source_index, (point, dx, dy, path_ids) in enumerate(sources):
-            for other, ox, oy, other_paths in sources[source_index + 1 :]:
+        for source_index, (point, dx, dy, _, path_ids) in enumerate(sources):
+            for other, ox, oy, _, other_paths in sources[source_index + 1 :]:
                 if len(path_ids | other_paths) < 3:
                     continue
                 denominator = dx * oy - dy * ox
-                if abs(denominator) < 0.1:
+                if abs(denominator) < 0.25:
                     continue
                 offset_x, offset_y = other.x - point.x, other.y - point.y
                 distance = (offset_x * oy - offset_y * ox) / denominator
                 other_distance = (offset_x * dy - offset_y * dx) / denominator
-                if distance <= 0.0 or other_distance <= 0.0:
+                if not (15.0 < distance <= 190.0 and 15.0 < other_distance <= 190.0):
                     continue
                 x, y = point.x + distance * dx, point.y + distance * dy
-                if x < 0.0 or x > 1885.0 or y < 0.0 or y > 1060.0:
+                if x < 20.0 or x > 1865.0 or y < 20.0 or y > 1040.0:
+                    continue
+                if self.max_clear_radius(x, y) < 22.0:
+                    continue
+                if any(
+                    math.hypot(x - existing.x, y - existing.y) < existing.radius + 55.0
+                    for existing in final_regions
+                ):
                     continue
                 if any(
                     math.hypot(x - player.x, y - player.y) <= PLANET_PLAYER_CLEARANCE
                     for player in player_positions
                 ):
                     continue
-                region = (math.floor(x / REGION_SIZE), math.floor(y / REGION_SIZE))
+                region = (math.floor(x / VOTE_BIN_SIZE), math.floor(y / VOTE_BIN_SIZE))
                 supporting_paths, intersections, x_total, y_total = votes.setdefault(region, (set(), 0, 0.0, 0.0))
                 supporting_paths.update(path_ids | other_paths)
                 votes[region] = supporting_paths, intersections + 1, x_total + x, y_total + y
 
-        regions = [
-            PlanetRegion(
-                x_total / intersections,
-                y_total / intersections,
-                len(paths),
-                intersections,
-                any(
-                    math.hypot(x_total / intersections - player.x, y_total / intersections - player.y)
-                    <= PLANET_PLAYER_CLEARANCE + CELL_SIZE
-                    for player in player_positions
-                ),
+        candidates: list[PlanetRegion] = []
+        for paths, intersections, x_total, y_total in votes.values():
+            if len(paths) < 3 or intersections < 3:
+                continue
+            xc = x_total / intersections
+            yc = y_total / intersections
+            clear_r = self.max_clear_radius(xc, yc)
+            if clear_r < 22.0:
+                continue
+
+            # Verify nearby residual cells pull inward toward (xc, yc)
+            inward_masses: list[float] = []
+            outward_count = 0
+            for center, ux, uy, mag, _ in sources:
+                dx = xc - center.x
+                dy = yc - center.y
+                d = math.hypot(dx, dy)
+                if 20.0 < d < 170.0:
+                    cos_align = (ux * dx + uy * dy) / d
+                    if cos_align >= 0.65:
+                        m = mag * (d * d)
+                        if 700.0 <= m <= 6800.0:
+                            inward_masses.append(m)
+                    elif cos_align < -0.10:
+                        outward_count += 1
+
+            if len(inward_masses) < 3 or len(inward_masses) <= outward_count * 2:
+                continue
+
+            inward_masses.sort()
+            est_m = max(800.0, min(6400.0, inward_masses[len(inward_masses) // 2]))
+            est_r = max(20.0, min(40.0, (10.0 * est_m) ** (1.0 / 3.0)))
+            est_r = min(est_r, max(20.0, clear_r - 2.0))
+            est_m = (est_r ** 3) / 10.0
+            near_spawn = any(
+                math.hypot(xc - player.x, yc - player.y) <= PLANET_PLAYER_CLEARANCE + 20.0
+                for player in player_positions
             )
-            for paths, intersections, x_total, y_total in votes.values()
-            if len(paths) >= 3 and intersections >= 3
-        ]
-        regions.sort(key=lambda region: (region.supporting_paths, region.ray_intersections), reverse=True)
-        distinct: list[PlanetRegion] = []
-        for region in regions:
-            if all(math.hypot(region.x - item.x, region.y - item.y) > REGION_SIZE for item in distinct):
-                distinct.append(region)
-        return tuple(distinct)
+            candidates.append(PlanetRegion(xc, yc, len(paths), intersections, near_spawn, est_m, est_r))
+
+        candidates.sort(key=lambda region: (region.supporting_paths, region.ray_intersections), reverse=True)
+        for cand in candidates:
+            # In NewtonWars, distance between 2 planets is >= (r1 + r2) (they do not overlap)
+            if all(
+                math.hypot(cand.x - existing.x, cand.y - existing.y) >= (cand.radius + existing.radius)
+                for existing in final_regions
+            ):
+                final_regions.append(cand)
+                if len(final_regions) >= 24:
+                    break
+
+        result = tuple(final_regions)
+        self._cached_planets = result
+        return result
 
     def acceleration_at(self, point: Point) -> tuple[float, float, float]:
         """Memoize the smoothed field on a 20-unit grid while evaluating shot candidates."""
-        key = (math.floor(point.x / 20.0), math.floor(point.y / 20.0))
-        cached = self.acceleration_cache.get(key)
-        if cached is None:
-            cached = self._estimate_at(Point((key[0] + 0.5) * 20, (key[1] + 0.5) * 20))
+        return self.acceleration_at_xy(point.x, point.y)
+
+    def acceleration_at_xy(self, px: float, py: float) -> tuple[float, float, float]:
+        key = (math.floor(px * 0.05), math.floor(py * 0.05))
+        try:
+            return self.acceleration_cache[key]
+        except KeyError:
+            cached = self._estimate_at_xy((key[0] + 0.5) * 20.0, (key[1] + 0.5) * 20.0)
             self.acceleration_cache[key] = cached
-        return cached
+            return cached
 
     def _estimate_at(self, point: Point) -> tuple[float, float, float]:
-        """Return smoothed acceleration and a 0..1 confidence estimate."""
-        cell_x = math.floor(point.x / CELL_SIZE)
-        cell_y = math.floor(point.y / CELL_SIZE)
-        weighted_x = weighted_y = total_weight = confidence_weight = 0.0
-        for x_index in range(cell_x - 2, cell_x + 3):
-            for y_index in range(cell_y - 2, cell_y + 3):
-                sample = self.cells.get((x_index, y_index))
-                if sample is None:
-                    continue
-                center_x, center_y = sample.position.x, sample.position.y
-                distance_sq = (point.x - center_x) ** 2 + (point.y - center_y) ** 2
-                kernel = 1.0 / (1.0 + distance_sq / (CELL_SIZE * CELL_SIZE))
-                weight = min(sample.count, 20) * kernel * sample.consistency
-                weighted_x += sample.x_total / sample.count * weight
-                weighted_y += sample.y_total / sample.count * weight
-                total_weight += weight
-                confidence_weight += kernel * sample.consistency * min(1.0, sample.count / 3.0)
-        if total_weight == 0.0:
-            return 0.0, 0.0, 0.0
-        confidence = min(1.0, confidence_weight / 2.0)
-        return weighted_x / total_weight, weighted_y / total_weight, confidence
+        return self._estimate_at_xy(point.x, point.y)
+
+    def _estimate_at_xy(self, px: float, py: float) -> tuple[float, float, float]:
+        """Return exact analytical acceleration from known planets plus smoothed residual from unexplained field."""
+        planets = self.planet_tuple()
+        pax = pay = 0.0
+        for cx, cy, r_sq, m in planets:
+            dx, dy = cx - px, cy - py
+            d_sq = dx * dx + dy * dy
+            if d_sq < r_sq:
+                d_sq = r_sq
+            f = m / (d_sq * math.sqrt(d_sq))
+            pax += dx * f
+            pay += dy * f
+        rax, ray, cov = self.residual_at_xy(px, py)
+        base_conf = min(0.55, 0.024 * len(planets))
+        confidence = min(1.0, base_conf + (1.0 - base_conf) * cov)
+        return pax + rax, pay + ray, confidence
