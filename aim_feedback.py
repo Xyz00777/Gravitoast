@@ -20,14 +20,14 @@ from strategy import (
 
 PROBE_OFFSETS: Final = (3.0, -3.0, 7.0, -7.0, 14.0, -14.0, 24.0, -24.0, 38.0, -38.0)
 ATTEMPT_MEMORY: Final = 16
-FEEDBACK_MATCH_RADIUS: Final = 0.6
+FEEDBACK_MATCH_RADIUS: Final = 1.4
 ANGLE_MATCH_RADIUS: Final = 0.5
-SECANT_MAX_STEP: Final = 3.5
-ENGAGE_RADIUS: Final = 18.0
+SECANT_MAX_STEP: Final = 2.2
+ENGAGE_RADIUS: Final = 22.0
 """A measured own-shot miss within this distance locks the bot onto that target and speed."""
 ENGAGE_MAX_STALL: Final = 3
 """Consecutive non-improving shots before an engagement is abandoned."""
-ENGAGE_MAX_STEP: Final = 4.0
+ENGAGE_MAX_STEP: Final = 2.8
 ENGAGE_HISTORY: Final = 10
 
 
@@ -92,8 +92,8 @@ def evaluate_miss(key: ShotKey, path: tuple[Point, ...]) -> tuple[tuple[float, f
     axial = ex * ux + ey * uy
     local_axial = ex * closest_sux + ey * closest_suy
     passed_target = closest_index < len(path) - 1 or closest_fraction < 0.98
-    tolerance = max(16.0, distance * 0.06)
-    curved_pass = passed_target and abs(local_axial) <= 4.0 and closest_distance <= max(60.0, distance * 0.18)
+    tolerance = max(32.0, distance * 0.12)
+    curved_pass = passed_target and abs(local_axial) <= 12.0 and closest_distance <= max(65.0, distance * 0.20)
     if abs(axial) > tolerance and not curved_pass and closest_distance > PLAYER_RADIUS + 2.0:
         where = "trace start" if closest_index == 0 else ("trace end" if closest_index >= len(path) - 2 else "mid-trace")
         return None, (
@@ -300,7 +300,7 @@ class AimFeedback:
     ) -> float:
         """Compute the angle step that cancels real_signed_miss using the learned physics field's local sensitivity."""
         lever = max(80.0, math.hypot(key.target.x - key.origin.x, key.target.y - key.origin.y))
-        step0 = 0.98 * math.degrees(math.atan2(real_signed_miss, lever))
+        step0 = 0.85 * math.degrees(math.atan2(real_signed_miss, lever))
         if abs(step0) < 0.04:
             step0 = 0.04 if real_signed_miss > 0.0 else -0.04
         step0 = max(-max_step, min(max_step, step0))
@@ -320,7 +320,7 @@ class AimFeedback:
         if not math.isinf(a0) and not math.isinf(a1):
             ds = s1 - s0
             if ds * real_signed_miss < -0.05:
-                step1 = -0.98 * real_signed_miss * (step0 / ds)
+                step1 = -0.90 * real_signed_miss * (step0 / ds)
                 step1 = max(-max_step, min(max_step, step1))
                 s2, a2, _, _ = _single_target_eval(
                     key.origin.x, key.origin.y, key.target.x, key.target.y,
@@ -400,7 +400,7 @@ class AimFeedback:
             if abs(d_miss) >= 0.3:
                 slope = d_miss / d_angle
                 if abs(slope) >= 0.4:
-                    return finalize(best.angle - 0.98 * best.signed_miss / slope)
+                    return finalize(best.angle - 0.88 * best.signed_miss / slope)
 
         # 3. First near-miss: physics-calibrated step using local trajectory sensitivity in the learned field.
         step = self._physics_calibrated_step(key, best.angle, best.signed_miss, ENGAGE_MAX_STEP, gravity, obstacles, min_slingshots)
@@ -435,7 +435,7 @@ class AimFeedback:
             ):
                 refined = secant_plan
                 secant_applied = True
-        elif len(outcomes) == 1 and PLAYER_RADIUS < outcomes[0].distance <= 28.0:
+        elif len(outcomes) == 1 and PLAYER_RADIUS < outcomes[0].distance <= 38.0:
             prop_plan = self._proportional_plan(key, plan, outcomes[0], gravity, obstacles, min_slingshots)
             if prop_plan is not None and not self._ray_hits_obstacle(
                 key.origin, prop_plan.angle, key.target, obstacles, plan.speed, gravity, min_slingshots
@@ -478,7 +478,7 @@ class AimFeedback:
         miss_delta = latest.signed_miss - previous.signed_miss
         if abs(angle_delta) < 0.05 or abs(angle_delta) > 8.0 or abs(miss_delta) < 0.5:
             return None
-        correction = -0.96 * latest.signed_miss * angle_delta / miss_delta
+        correction = -0.85 * latest.signed_miss * angle_delta / miss_delta
         # Clamp instead of rejecting: a rejected secant used to fall through to the wide probe.
         correction = max(-SECANT_MAX_STEP, min(SECANT_MAX_STEP, correction))
         return ShotPlan((latest.angle + correction) % 360.0, plan.speed, plan.learned_field, plan.target, plan.slingshots)

@@ -545,17 +545,28 @@ void eval_hidden_batch(
         if (gx0 >= 0 && gx0 < HID_GW && gy0 >= 0 && gy0 < HID_GH) {
             int idx0 = gy0 * HID_GW + gx0;
             if (exact) {
-                ax = g_hid_rax[idx0];
-                ay = g_hid_ray[idx0];
-                c = base_conf + conf_scale * g_hid_cov[idx0];
-                #pragma GCC ivdep
-                for (int p = 0; p < n_pad; ++p) {
+                int near_any = 0;
+                for (int p = 0; p < n_planets; ++p) {
                     double dx = l_px[p] - x, dy = l_py[p] - y;
-                    double d2 = dx*dx + dy*dy;
-                    if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
-                    double inv_d = 1.0 / sqrt(d2);
-                    double f = l_pm[p] * inv_d * inv_d * inv_d;
-                    ax += dx * f; ay += dy * f;
+                    if (dx*dx + dy*dy <= flyby_r_sq[p]) { near_any = 1; break; }
+                }
+                if (near_any) {
+                    ax = g_hid_rax[idx0];
+                    ay = g_hid_ray[idx0];
+                    c = base_conf + conf_scale * g_hid_cov[idx0];
+                    #pragma GCC ivdep
+                    for (int p = 0; p < n_pad; ++p) {
+                        double dx = l_px[p] - x, dy = l_py[p] - y;
+                        double d2 = dx*dx + dy*dy;
+                        if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
+                        double inv_d = 1.0 / sqrt(d2);
+                        double f = l_pm[p] * inv_d * inv_d * inv_d;
+                        ax += dx * f; ay += dy * f;
+                    }
+                } else {
+                    ax = g_hid_tax[idx0];
+                    ay = g_hid_tay[idx0];
+                    c = g_hid_conf[idx0];
                 }
             } else {
                 ax = g_hid_tax[idx0];
@@ -730,17 +741,28 @@ void eval_hidden_batch(
             if (gxn >= 0 && gxn < HID_GW && gyn >= 0 && gyn < HID_GH) {
                 int idxn = gyn * HID_GW + gxn;
                 if (exact) {
-                    nax = g_hid_rax[idxn];
-                    nay = g_hid_ray[idxn];
-                    c = base_conf + conf_scale * g_hid_cov[idxn];
-                    #pragma GCC ivdep
-                    for (int p = 0; p < n_pad; ++p) {
+                    int near_any = 0;
+                    for (int p = 0; p < n_planets; ++p) {
                         double dx = l_px[p] - nx, dy = l_py[p] - ny;
-                        double d2 = dx*dx + dy*dy;
-                        if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
-                        double inv_d = 1.0 / sqrt(d2);
-                        double f = l_pm[p] * inv_d * inv_d * inv_d;
-                        nax += dx * f; nay += dy * f;
+                        if (dx*dx + dy*dy <= flyby_r_sq[p]) { near_any = 1; break; }
+                    }
+                    if (near_any) {
+                        nax = g_hid_rax[idxn];
+                        nay = g_hid_ray[idxn];
+                        c = base_conf + conf_scale * g_hid_cov[idxn];
+                        #pragma GCC ivdep
+                        for (int p = 0; p < n_pad; ++p) {
+                            double dx = l_px[p] - nx, dy = l_py[p] - ny;
+                            double d2 = dx*dx + dy*dy;
+                            if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
+                            double inv_d = 1.0 / sqrt(d2);
+                            double f = l_pm[p] * inv_d * inv_d * inv_d;
+                            nax += dx * f; nay += dy * f;
+                        }
+                    } else {
+                        nax = g_hid_tax[idxn];
+                        nay = g_hid_tay[idxn];
+                        c = g_hid_conf[idxn];
                     }
                 } else {
                     nax = g_hid_tax[idxn];
@@ -1022,7 +1044,7 @@ def _candidate_angles(
     ox, oy = context.origin.x, context.origin.y
     if _FASTSIM is not None:
         step_deg = 0.40 if min_slingshots > 0 else 0.50
-        bin_size = 0.25 if min_slingshots > 0 else 0.35
+        bin_size = 0.25 if min_slingshots > 0 else 0.30
     else:
         step_deg = 1.5 if min_slingshots > 0 else 3.0
         bin_size = 0.8 if min_slingshots > 0 else 1.5
@@ -1036,13 +1058,13 @@ def _candidate_angles(
     if min_slingshots == 0:
         for target in context.enemies:
             bearing = math.degrees(math.atan2(oy - target.y, target.x - ox)) % 360.0
-            for offset in (-18, -15, -12, -9, -6, -4, -2.5, -1.2, 0.0, 1.2, 2.5, 4, 6, 9, 12, 15, 18):
+            for offset in (-18, -15, -12.5, -10.2, -8.2, -6.5, -5.0, -3.8, -2.8, -2.0, -1.3, -0.7, 0.0, 0.7, 1.3, 2.0, 2.8, 3.8, 5.0, 6.5, 8.2, 10.2, 12.5, 15, 18):
                 a = (bearing + offset) % 360.0
                 bins[int(a / bin_size)] = a
 
     pt_data = _normalize_planet_tuples(planets)
-    clearances = (3.5, 7.0, 12.0, 18.0, 26.0, 36.0, 48.0) if min_slingshots > 0 else (5.0, 12.0, 24.0, 38.0)
-    deltas = (-0.9, -0.4, 0.0, 0.4, 0.9) if min_slingshots > 0 else (-0.6, 0.0, 0.6)
+    clearances = (3.5, 7.0, 12.0, 18.0, 26.0, 36.0, 48.0) if min_slingshots > 0 else (6.0, 16.0, 32.0)
+    deltas = (-0.9, -0.4, 0.0, 0.4, 0.9) if min_slingshots > 0 else (0.0,)
     for px, py, pr, _, _, _ in pt_data:
         dist = math.hypot(px - ox, py - oy)
         if dist <= pr + 2.0:
@@ -1524,6 +1546,9 @@ def choose_hidden_shot(
     min_distance = min(distances) if distances else 0.0
     max_distance = max(distances) if distances else 0.0
 
+    if min_distance > 200.0 and max(speeds) < 10.0:
+        return None
+
     if min_slingshots > 0:
         preferred = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
@@ -1681,7 +1706,11 @@ def choose_hidden_shot(
 
     # Stage 2: Refine each finalist corridor with exact continuous planet gravity (dt=0.5)
     stage2_winners: list[tuple[float, float, float, float, int, int, list[tuple[float, float]]]] = []
-    s2_offsets = tuple(k * 0.16 for k in range(-14, 15)) if _FASTSIM is not None else (0.0, -0.5, 0.5, -1.1, 1.1, -1.8, 1.8, -2.6, 2.6)
+    s2_offsets = (
+        tuple(k * 0.04 for k in range(-15, 16))
+        + tuple(k * 0.12 for k in range(-14, -5))
+        + tuple(k * 0.12 for k in range(6, 15))
+    ) if _FASTSIM is not None else (0.0, -0.5, 0.5, -1.1, 1.1, -1.8, 1.8, -2.6, 2.6)
     for _, _, speed, base_angle, index, _, coarse_flight, coarse_slingshots in finalists:
         blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
         target_pt = context.enemies[index]
@@ -1781,8 +1810,8 @@ def choose_hidden_shot(
 
     stage2_winners.sort(key=_corridor_rank)
 
-    # Stage 3: High-precision dt=0.04 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
-    fine_dt = 0.04 if _FASTSIM is not None else 0.5
+    # Stage 3: High-precision dt=0.08 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
+    fine_dt = 0.08 if _FASTSIM is not None else 0.5
     best_overall: tuple[bool, float, float, float, int, int] | None = None
     for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:3]:
         if best_overall is not None and not best_overall[0]:
@@ -1801,7 +1830,7 @@ def choose_hidden_shot(
         fine_samples: list[tuple[float, float, float, float]] = []
 
         if _FASTSIM is not None:
-            fine_offsets = (0.0, -0.06, 0.06, -0.12, 0.12, -0.22, 0.22, -0.35, 0.35)
+            fine_offsets = (0.0, -0.012, 0.012, -0.025, 0.025, -0.045, 0.045, -0.075, 0.075, -0.12, 0.12, -0.18, 0.18, -0.26, 0.26)
             unwrapped_f = [
                 center_ang + off
                 for off in fine_offsets
@@ -1867,7 +1896,7 @@ def choose_hidden_shot(
             if not fine_samples:
                 break
             fine_samples.sort(key=lambda item: abs(item[1]))
-            if abs(fine_samples[0][1]) <= 0.10:
+            if abs(fine_samples[0][1]) <= PLAYER_RADIUS * 0.35:
                 break
             pos = [it for it in fine_samples if it[1] > 0.0]
             neg = [it for it in fine_samples if it[1] < 0.0]

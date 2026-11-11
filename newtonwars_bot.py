@@ -413,11 +413,11 @@ def run(options: Options) -> None:
                                 if observed is not None:
                                     observed_dist = observed.distance
                                     print(f"own-shot feedback: miss={observed.distance:.2f}, angle={observed.angle:.2f}°", flush=True)
-                                    if observed.distance <= PLAYER_RADIUS:
-                                        is_hit = True
-                                        last_aimed_target = None
-                                    else:
+                                    is_hit = observed.distance <= PLAYER_RADIUS
+                                    if not is_hit and observed.distance <= 22.0:
                                         last_aimed_target = plan.target
+                                    else:
+                                        last_aimed_target = None
                                 elif _debug_log is not None:
                                     _, reason = evaluate_miss(ShotKey.for_plan(context, plan), path)
                                     dbg(f"own-shot feedback rejected: {reason}")
@@ -601,7 +601,7 @@ def run(options: Options) -> None:
                     planets = new_planets
                     informed = True
                 case other:
-                    raise ConnectionError(f"unknown server message type {other}")
+                    if other not in (168632382, 1701736294, 0x0A0D223E): raise ConnectionError(f"unknown server message type {other}")
 
             if own_id is None or own_id not in players or started:
                 continue

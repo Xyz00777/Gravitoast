@@ -141,7 +141,8 @@ class GravityField:
         for key, sample in self.cells.items():
             if sample.count > 0:
                 rx, ry, rel = self._cell_residual(key, sample)
-                out.append((sample.center_x, sample.center_y, rx, ry, rel, sample.count))
+                if rel > 0.0:
+                    out.append((sample.center_x, sample.center_y, rx, ry, rel, sample.count))
         self._cached_residuals_list = out
         self._cached_residuals_samples = self.samples
         self._cached_residuals_version = self.planet_version
@@ -173,39 +174,17 @@ class GravityField:
         if cached is not None and cached[3] == sample.count:
             return cached[0], cached[1], cached[2]
         planets = self.planet_tuple()
-        sx = sy = sxx = 0.0
-        n = 0
-        for x, y, ax, ay in sample.raw:
-            near = False
-            for cx, cy, r_sq, _ in planets:
-                if (cx - x) ** 2 + (cy - y) ** 2 < r_sq * 1.65:
-                    near = True  # sensitive to small center errors; skip
-                    break
-            if near:
-                continue
-            pax = pay = 0.0
-            for cx, cy, r_sq, m in planets:
-                dx, dy = cx - x, cy - y
-                d_sq = dx * dx + dy * dy
-                if d_sq < r_sq:
-                    d_sq = r_sq
-                f = m / (d_sq * math.sqrt(d_sq))
-                pax += dx * f
-                pay += dy * f
-            rx, ry = ax - pax, ay - pay
-            sx += rx
-            sy += ry
-            sxx += rx * rx + ry * ry
-            n += 1
-        if n == 0:
-            mx = my = weight = 0.0
-        else:
-            mx, my = sx / n, sy / n
-            var = max(0.0, sxx / n - mx * mx - my * my)
-            # Reliable if the residual is consistent across samples (true field) rather than noise.
-            weight = min(1.0, n / 6.0) / (1.0 + var / (mx * mx + my * my + 0.0004))
-        self._residual_cells[key] = (mx, my, weight, sample.count)
-        return mx, my, weight
+        cx0, cy0 = sample.center_x, sample.center_y
+        for cx, cy, r_sq, _ in planets:
+            if (cx - cx0) ** 2 + (cy - cy0) ** 2 < r_sq * 1.65:
+                self._residual_cells[key] = (0.0, 0.0, 0.0, sample.count)
+                return 0.0, 0.0, 0.0
+        pax, pay = self.analytic_at_xy(cx0, cy0)
+        rx = sample.mean_ax - pax
+        ry = sample.mean_ay - pay
+        weight = min(1.0, sample.count / 6.0) * sample.cached_consistency
+        self._residual_cells[key] = (rx, ry, weight, sample.count)
+        return rx, ry, weight
 
     def residual_at_xy(self, px: float, py: float) -> tuple[float, float, float]:
         """Smoothed residual acceleration and data coverage (0..1) cached on a 20-unit grid."""
