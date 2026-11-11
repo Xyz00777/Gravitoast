@@ -1043,8 +1043,8 @@ def _candidate_angles(
     """Generate dense full-circle candidate angles plus planet-limb gravitational slingshot tangents."""
     ox, oy = context.origin.x, context.origin.y
     if _FASTSIM is not None:
-        step_deg = 0.40 if min_slingshots > 0 else 0.50
-        bin_size = 0.25 if min_slingshots > 0 else 0.30
+        step_deg = 0.35 if min_slingshots > 0 else 0.50
+        bin_size = 0.18 if min_slingshots > 0 else 0.30
     else:
         step_deg = 1.5 if min_slingshots > 0 else 3.0
         bin_size = 0.8 if min_slingshots > 0 else 1.5
@@ -1063,8 +1063,8 @@ def _candidate_angles(
                 bins[int(a / bin_size)] = a
 
     pt_data = _normalize_planet_tuples(planets)
-    clearances = (3.5, 7.0, 12.0, 18.0, 26.0, 36.0, 48.0) if min_slingshots > 0 else (6.0, 16.0, 32.0)
-    deltas = (-0.9, -0.4, 0.0, 0.4, 0.9) if min_slingshots > 0 else (0.0,)
+    clearances = (2.0, 4.5, 7.5, 11.5, 16.5, 22.5, 30.0, 40.0, 52.0) if min_slingshots > 0 else (6.0, 16.0, 32.0)
+    deltas = (-0.7, -0.35, -0.15, 0.0, 0.15, 0.35, 0.7) if min_slingshots > 0 else (0.0,)
     for px, py, pr, _, _, _ in pt_data:
         dist = math.hypot(px - ox, py - oy)
         if dist <= pr + 2.0:
@@ -1547,7 +1547,7 @@ def choose_hidden_shot(
     max_distance = max(distances) if distances else 0.0
 
     if min_slingshots > 0:
-        preferred = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds]
+        preferred = [s for s in (15.0, 20.0, 10.0, 5.0, 30.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
     elif max_distance < 550.0:
         preferred = [s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds]
@@ -1619,7 +1619,7 @@ def choose_hidden_shot(
                 ctypes.c_double(coarse_dt),
                 ctypes.c_int(max_steps),
                 ctypes.c_int(min_slingshots),
-                ctypes.c_int(0),
+                ctypes.c_int(1 if min_slingshots > 0 or np > 0 else 0),
                 res_arr,
             )
             for i in range(n_ang):
@@ -1639,11 +1639,13 @@ def choose_hidden_shot(
                 speed_scale = 18.0 / max(10.0, speed)
                 uncertainty = 18.0 * (1.0 - r.confidence) * speed_scale
                 speed_penalty = (40.0 - speed) * 0.08
-                flight_penalty = r.flight_frames * 0.07
+                ff_weight = 0.015 if min_slingshots > 0 else 0.07
+                flight_penalty = r.flight_frames * ff_weight
                 dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
                 dist_penalty = (dist_to_target / 100.0) * 0.35 * (1.0 - r.confidence)
-                cost = r.miss + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus
-                is_hit_cand = (r.miss <= PLAYER_RADIUS) and (r.confidence >= 0.60 or speed >= 20.0)
+                miss_pen = max(0.0, r.miss - PLAYER_RADIUS) + 0.35 * min(r.miss, PLAYER_RADIUS)
+                cost = miss_pen + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus
+                is_hit_cand = (r.miss <= PLAYER_RADIUS) and (min_slingshots > 0 or r.confidence >= 0.50 or speed >= 20.0)
                 if is_hit_cand:
                     direct_hit_count += 1
                 choices.append((not is_hit_cand, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
@@ -1677,9 +1679,11 @@ def choose_hidden_shot(
                 speed_scale = 18.0 / max(10.0, speed)
                 uncertainty = 18.0 * (1.0 - confidence) * speed_scale
                 speed_penalty = (40.0 - speed) * 0.08
-                flight_penalty = flight_time * 0.07
-                cost = miss + uncertainty + speed_penalty + flight_penalty - engagement_bonus
-                is_hit_cand = (miss <= PLAYER_RADIUS) and (confidence >= 0.60 or speed >= 20.0)
+                ff_weight = 0.015 if min_slingshots > 0 else 0.07
+                flight_penalty = flight_time * ff_weight
+                miss_pen = max(0.0, miss - PLAYER_RADIUS) + 0.35 * min(miss, PLAYER_RADIUS)
+                cost = miss_pen + uncertainty + speed_penalty + flight_penalty - engagement_bonus
+                is_hit_cand = (miss <= PLAYER_RADIUS) and (min_slingshots > 0 or confidence >= 0.50 or speed >= 20.0)
                 choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
@@ -1802,8 +1806,10 @@ def choose_hidden_shot(
         spd_scale = 18.0 / max(10.0, spd)
         unc = 18.0 * (1.0 - cert) * spd_scale
         spd_pen = (40.0 - spd) * 0.08
-        is_hit = (a_miss <= PLAYER_RADIUS + 1.0) and (cert >= 0.65 or spd >= 20.0)
-        return (not is_hit, a_miss + unc + spd_pen + flight * 0.07 - eng)
+        ff_weight = 0.015 if min_slingshots > 0 else 0.07
+        is_hit = (a_miss <= PLAYER_RADIUS + 1.0) and (min_slingshots > 0 or cert >= 0.55 or spd >= 20.0)
+        miss_pen = max(0.0, a_miss - PLAYER_RADIUS) + 0.35 * min(a_miss, PLAYER_RADIUS)
+        return (not is_hit, miss_pen + unc + spd_pen + flight * ff_weight - eng)
 
     stage2_winners.sort(key=_corridor_rank)
 
@@ -1939,7 +1945,7 @@ def choose_hidden_shot(
             + 0.35 * min(best_miss, PLAYER_RADIUS)
             + unc
             + spd_pen
-            + best_flight * 0.07
+            + best_flight * (0.015 if min_slingshots > 0 else 0.07)
             - engagement_bonus
         )
         cand_tuple = (best_miss > PLAYER_RADIUS, cost, speed, best_ang, index, s2_slingshots)

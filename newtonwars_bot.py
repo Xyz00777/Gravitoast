@@ -414,7 +414,7 @@ def run(options: Options) -> None:
                                     observed_dist = observed.distance
                                     print(f"own-shot feedback: miss={observed.distance:.2f}, angle={observed.angle:.2f}°", flush=True)
                                     is_hit = observed.distance <= PLAYER_RADIUS
-                                    if not is_hit and observed.distance <= 24.0:
+                                    if not is_hit and observed.distance <= (55.0 if context.min_slingshots > 0 else 24.0):
                                         last_aimed_target = plan.target
                                     else:
                                         last_aimed_target = None
