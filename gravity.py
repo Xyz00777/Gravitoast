@@ -117,16 +117,23 @@ class GravityField:
     # ── Physical planet model ────────────────────────────────────────────────
     def planet_tuple(self) -> tuple[tuple[float, float, float, float], ...]:
         """Confirmed planets as (x, y, radius_sq, mass); gravity from these is computed exactly (M/d²)."""
-        regions = self.planet_regions()
         if self._planet_tuple is None or self._planet_tuple_version != self.planet_version:
+            regions = self.planet_regions()
             new_tuple = tuple((r.x, r.y, r.radius * r.radius, r.mass) for r in regions)
             if new_tuple != self._planet_tuple:
                 self._planet_tuple = new_tuple
                 self._residual_cells.clear()
-                self.residual_cache.clear()
-                self.acceleration_cache.clear()
             self._planet_tuple_version = self.planet_version
         return self._planet_tuple
+
+    def cell_residuals_list(self) -> list[tuple[float, float, float, float, float, int]]:
+        """Return (center_x, center_y, rx, ry, reliability, count) for all observed cells."""
+        out: list[tuple[float, float, float, float, float, int]] = []
+        for key, sample in self.cells.items():
+            if sample.count > 0:
+                rx, ry, rel = self._cell_residual(key, sample)
+                out.append((sample.center_x, sample.center_y, rx, ry, rel, sample.count))
+        return out
 
     def _bump_planets(self) -> None:
         self.planet_version += 1
@@ -507,6 +514,7 @@ class GravityField:
             touched_cells.add(cell)
 
         # 3. Correlate terminal planet impact with pre-impact trajectory and free space
+        cluster_changed = False
         if 3 <= len(path) < 1999:
             end = path[-1]
             if 0.0 <= end.x <= 1885.0 and 0.0 <= end.y <= 1060.0:
@@ -617,6 +625,7 @@ class GravityField:
                             self._refit_cluster(matched_cluster)
                             self._merge_overlapping_clusters()
                         self._invalidate_cache_around(matched_cluster.center_x, matched_cluster.center_y)
+                        cluster_changed = True
                     else:
                         new_cluster = ImpactCluster(
                             center_x=est_cx,
@@ -634,9 +643,98 @@ class GravityField:
                         if len(self.impact_clusters) > 32:
                             self.impact_clusters.pop(0)
                         self._invalidate_cache_around(new_cluster.center_x, new_cluster.center_y)
+                        cluster_changed = True
 
-        self._cached_planets = None
-        self.planet_version += 1
+        # 4. Triangulate non-impacted planets from high-curvature slingshot periapsis peaks
+        if len(path) >= 8 and len(self.impact_clusters) < 24:
+            res_accs: list[tuple[float, float, float, float, float]] = []
+            for previous, current, following in zip(path[:-3], path[1:-2], path[2:-1]):
+                rax = following.x - 2.0 * current.x + previous.x
+                ray = following.y - 2.0 * current.y + previous.y
+                if abs(rax) > MAX_ACCELERATION or abs(ray) > MAX_ACCELERATION:
+                    res_accs.append((current.x, current.y, 0.0, 0.0, 0.0))
+                    continue
+                for cl in self.impact_clusters:
+                    cdx = cl.center_x - current.x
+                    cdy = cl.center_y - current.y
+                    cd_sq = cdx * cdx + cdy * cdy
+                    if cd_sq > cl.radius * cl.radius:
+                        cd = math.sqrt(cd_sq)
+                        ca = cl.mass / (cd_sq * cd)
+                        rax -= cdx * ca
+                        ray -= cdy * ca
+                rmag = math.hypot(rax, ray)
+                res_accs.append((current.x, current.y, rax, ray, rmag))
+
+            for idx in range(2, len(res_accs) - 2):
+                x0, y0, ax0, ay0, m0 = res_accs[idx]
+                if m0 < 0.45 or m0 < res_accs[idx - 1][4] or m0 < res_accs[idx + 1][4]:
+                    continue
+                x1, y1, ax1, ay1, m1 = res_accs[idx - 2]
+                x2, y2, ax2, ay2, m2 = res_accs[idx + 2]
+                if m1 < 0.22 or m2 < 0.22:
+                    continue
+                u1x, u1y = ax1 / m1, ay1 / m1
+                u2x, u2y = ax2 / m2, ay2 / m2
+                denom = u1x * u2y - u1y * u2x
+                if abs(denom) < 0.24:
+                    continue
+                ox_d, oy_d = x2 - x1, y2 - y1
+                s1 = (ox_d * u2y - oy_d * u2x) / denom
+                s2 = (ox_d * u1y - oy_d * u1x) / denom
+                if not (22.0 <= s1 <= 110.0 and 22.0 <= s2 <= 110.0):
+                    continue
+                cx = x1 + s1 * u1x
+                cy = y1 + s1 * u1y
+                if not (20.0 <= cx <= 1865.0 and 20.0 <= cy <= 1040.0):
+                    continue
+                pdx, pdy = cx - x0, cy - y0
+                d_peak = math.hypot(pdx, pdy)
+                if not (22.0 <= d_peak <= 92.0):
+                    continue
+                if (pdx * ax0 + pdy * ay0) / (d_peak * m0) < 0.95:
+                    continue
+                est_m = m0 * d_peak * d_peak
+                if not (750.0 <= est_m <= 6800.0):
+                    continue
+                est_r = max(20.0, min(40.0, (10.0 * est_m) ** (1.0 / 3.0)))
+                clear_r = self.max_clear_radius(cx, cy)
+                if clear_r < 20.0 or est_r > d_peak - 1.5:
+                    continue
+                est_r = min(est_r, max(20.0, clear_r - 1.0))
+                if any(math.hypot(cx - p.x, cy - p.y) <= PLANET_PLAYER_CLEARANCE for p in player_positions):
+                    continue
+                # Check against existing clusters
+                flyby_matched = False
+                for cl in self.impact_clusters:
+                    dist_cl = math.hypot(cx - cl.center_x, cy - cl.center_y)
+                    if dist_cl < cl.radius + est_r - 2.0:
+                        flyby_matched = True
+                        if not cl.contacts and dist_cl <= 28.0:
+                            w = 1.0 / (cl.hits + 1.0)
+                            cl.center_x = (1.0 - w) * cl.center_x + w * cx
+                            cl.center_y = (1.0 - w) * cl.center_y + w * cy
+                            cl.radius = max(20.0, min(40.0, (1.0 - w) * cl.radius + w * est_r))
+                            cl.mass = (cl.radius ** 3) / 10.0
+                            cl.hits += 1
+                            cluster_changed = True
+                        break
+                if not flyby_matched and len(self.impact_clusters) < 28:
+                    self.impact_clusters.append(
+                        ImpactCluster(
+                            center_x=cx,
+                            center_y=cy,
+                            radius=est_r,
+                            mass=(est_r ** 3) / 10.0,
+                            hits=1,
+                        )
+                    )
+                    self._invalidate_cache_around(cx, cy)
+                    cluster_changed = True
+
+        if cluster_changed or self.paths_seen <= 16 or self.paths_seen % 4 == 0:
+            self._cached_planets = None
+            self.planet_version += 1
         if touched_cells and (self.acceleration_cache or self.residual_cache or self._residual_cells):
             for cx, cy in touched_cells:
                 self._residual_cells.pop((cx, cy), None)

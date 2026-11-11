@@ -40,6 +40,7 @@ class VizShot:
     hit: bool = False
     crashed: bool = False
     correction: str | None = None
+    slingshots: int = 0
 
 
 @dataclass(slots=True)
@@ -1180,6 +1181,7 @@ class BotVisualizer:
             "hit": hit,
             "crashed": crashed,
             "correction": correction,
+            "slingshots": plan.slingshots,
         }
         self._queue.put_nowait(("shot", shot_dict))
 

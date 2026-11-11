@@ -51,6 +51,7 @@ class TrialConfig:
     bonus_frames: int
     seed: int = 42
     output_directory: Path = Path("trial-results")
+    min_slingshots: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,8 +166,11 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
         print(f"{config.variant.value}: {config.bot_count} isolated bots, seed={config.seed}; logs={log_directory}", flush=True)
         for index in range(config.bot_count):
             name = f"TrialBot{index + 1:02}"
+            bot_cmd = [sys.executable, str(config.bot_script), "127.0.0.1", "--port", str(port), "--name", name]
+            if config.min_slingshots > 0:
+                bot_cmd.extend(["--min-slingshots", str(config.min_slingshots)])
             child = launch(
-                [sys.executable, str(config.bot_script), "127.0.0.1", "--port", str(port), "--name", name],
+                bot_cmd,
                 log_directory / f"{name}.log", environment,
             )
             cleanup.callback(child.stop)
@@ -226,11 +230,19 @@ def main() -> int:
     parser.add_argument("--throttle-ms", type=int, default=5)
     parser.add_argument("--bonus-frames", type=int, default=64, help="test-only oldest-player bonus interval")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--min-slingshots",
+        "--slingshots",
+        type=int,
+        default=0,
+        dest="min_slingshots",
+        help="minimum planet slingshots required before bots may hit another player",
+    )
     parser.add_argument("--output-dir", type=Path, help="new directory for raw logs and summary.json")
     parser.add_argument("--bot-script", type=Path, help="alternative bot entrypoint, e.g. round_audit_bot.py")
     args = parser.parse_args()
-    if args.duration <= 0.0 or args.round_time <= 0 or args.throttle_ms < 0 or args.bonus_frames <= 0:
-        parser.error("duration and round/bonus frames must be positive; throttle-ms cannot be negative")
+    if args.duration <= 0.0 or args.round_time <= 0 or args.throttle_ms < 0 or args.bonus_frames <= 0 or args.min_slingshots < 0:
+        parser.error("duration and round/bonus frames must be positive; throttle-ms and min-slingshots cannot be negative")
     for executable in ("nix-shell", "Xvfb", "stdbuf"):
         if shutil.which(executable) is None:
             parser.error(f"required tool not found: {executable}")
@@ -246,7 +258,19 @@ def main() -> int:
         build_test_server(test_server)
         outcomes = tuple(
             run_trial(
-                TrialConfig(test_server, bot_script, variant, args.bots, args.duration, args.round_time, args.throttle_ms, args.bonus_frames, args.seed, output_directory),
+                TrialConfig(
+                    test_server,
+                    bot_script,
+                    variant,
+                    args.bots,
+                    args.duration,
+                    args.round_time,
+                    args.throttle_ms,
+                    args.bonus_frames,
+                    args.seed,
+                    output_directory,
+                    args.min_slingshots,
+                ),
                 test_server,
             )
             for variant in variants

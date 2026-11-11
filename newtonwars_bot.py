@@ -78,6 +78,7 @@ class Options:
     visualize: bool = False
     visualize_port: int = 8080
     export_viz: str | None = None
+    min_slingshots: int = 0
 
 
 def read_exact(connection: socket.socket, size: int) -> bytes:
@@ -404,7 +405,11 @@ def run(options: Options) -> None:
                                 and math.hypot(current_origin.x - context.origin.x, current_origin.y - context.origin.y) <= PLAYER_RADIUS
                                 and move_generations.get(target_pid, 0) == target_generation
                             ):
-                                observed = feedback.observe((context, plan), path)
+                                observed = feedback.observe(
+                                    (context, plan),
+                                    path,
+                                    planets if (informed and options.mode != "search") else gravity.planet_tuple(),
+                                )
                                 if observed is not None:
                                     observed_dist = observed.distance
                                     print(f"own-shot feedback: miss={observed.distance:.2f}, angle={observed.angle:.2f}°", flush=True)
@@ -421,7 +426,13 @@ def run(options: Options) -> None:
                                         p for pid, p in players.items() if pid != own_id and pid != target_pid
                                     )
                                     feedback.observe_opportunistic(
-                                        current_origin, plan.speed, plan.angle, opp_enemies, path
+                                        current_origin,
+                                        plan.speed,
+                                        plan.angle,
+                                        opp_enemies,
+                                        path,
+                                        context.min_slingshots,
+                                        planets if (informed and options.mode != "search") else gravity.planet_tuple(),
                                     )
                             elif _debug_log is not None:
                                 if target_pid is None:
@@ -557,7 +568,8 @@ def run(options: Options) -> None:
                                 waiting_for_energy = False
                                 print(
                                     f"aiming with {aiming_mode} at speed={plan.speed:.1f}, angle={plan.angle:.2f}° "
-                                    f"(energy={energy:.1f}, target={plan.target.x:.1f},{plan.target.y:.1f}, planning_ms={planning_ms:.2f})",
+                                    f"(energy={energy:.1f}, target={plan.target.x:.1f},{plan.target.y:.1f}, "
+                                    f"slingshots={plan.slingshots}, planning_ms={planning_ms:.2f})",
                                     flush=True,
                                 )
                 case 9:
@@ -610,6 +622,7 @@ def run(options: Options) -> None:
                 players[own_id],
                 enemies,
                 shot_number,
+                options.min_slingshots,
             )
             if not energy_request_pending and not waiting_for_energy:
                 send(b"u\n")
@@ -623,6 +636,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=3490)
     parser.add_argument("--mode", choices=("auto", "informed", "search"), default="auto")
     parser.add_argument("--name", default="NewtonBot")
+    parser.add_argument(
+        "--min-slingshots",
+        "--slingshots",
+        type=int,
+        default=0,
+        dest="min_slingshots",
+        metavar="X",
+        help="minimum number of planets the bot must slingshot around before hitting another player (default: 0)",
+    )
     parser.add_argument(
         "--animate-name",
         action="store_true",
@@ -670,6 +692,8 @@ def main() -> None:
         help="export interactive HTML visualizer to standalone HTML file upon updates/exit",
     )
     args = parser.parse_args()
+    if args.min_slingshots < 0:
+        parser.error("--min-slingshots must be non-negative")
     if args.name_animation is not None and args.name_animation_frames is not None:
         parser.error("--name-animation and --name-animation-frames are mutually exclusive")
     if args.animate_name and args.name_animation_frames is not None:
@@ -695,6 +719,7 @@ def main() -> None:
                 args.visualize,
                 args.visualize_port,
                 args.export_viz,
+                args.min_slingshots,
             )
         )
     except ConnectionError as error:

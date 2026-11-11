@@ -6,6 +6,12 @@ Run a bot against an existing server:
 uv run newtonwars_bot.py HOST --port 3490 --name NewtonBot
 ```
 
+To require the bot to slingshot around a minimum of `X` planets before it is allowed to hit another player, pass `--min-slingshots X` (or `--slingshots X`):
+
+```bash
+uv run newtonwars_bot.py HOST --port 3490 --name NewtonBot --min-slingshots 2
+```
+
 `--mode auto` uses the planet records if the server enables `sendplanets 1`.
 `--mode search` deliberately ignores those records and learns a gravity field
 from public shot-completion paths. Each bot owns its own in-memory observations;
@@ -166,6 +172,8 @@ To address planning latency, exploration stagnation, and hidden-planet obstacle 
 3. **Cell precomputation**: `AccelerationCell` caches running averages and consistency directly upon `add()`, eliminating property and math re-computation during candidate screening.
 4. **Impact extrapolation & planet detection**: Terminating shots inside the arena extrapolate the planet center 20 units deeper along the incoming velocity vector with radius 40.0. Ray-intersection thresholds were tuned (`intersections >= 2 and len(paths) >= 2`, `|denominator| >= 0.05`), allowing planets to be detected after just two curving trajectories.
 5. **Feedback & exploration rotation**: `ATTEMPT_MEMORY` expanded to 16 so probe sequences (`+2°, -2°, +4°, -4°, +7°, -7°, +10°, -10°`) do not discard the failed base angle prematurely, and exploration cyclically rotates offsets across targets to prevent repetitive probe cycles.
+6. **Multi-planet slingshot constraint (`--min-slingshots X`)**: Both informed and hidden planners track per-planet orbital flybys. A planet is counted as slingshotted once the missile approaches inside its flyby envelope ($R < d \le R + 65$), accumulates at least $0.85\text{ rad}$ ($\approx 48.7^\circ$) of angular sweep around the planet center and $0.22\text{ rad}$ ($\approx 12.6^\circ$) of gravitational velocity deflection, and passes periapsis (or completes a deep orbital turn $\ge 1.50\text{ rad}$ sweep and $\ge 0.35\text{ rad}$ bend). Any trajectory that approaches within $4.8$ units of any opponent before completing `min_slingshots` planet slingshots is rejected as an illegal premature hit, and own-shot feedback (`AimFeedback`) verifies `count_path_slingshots(path, planets, target) >= min_slingshots` on completed server traces.
+7. **High-resolution C-accelerated shot calculation**: `strategy.py` compiles a zero-dependency C batch trajectory engine via `ctypes` (falling back automatically to pure Python if no C compiler is present), combining a 0.4°–0.5° full-circle sweep with dense planet-limb grazing tangent fans (~830–1,150 angles per speed) and 3-stage refinement down to the server's exact `dt = 0.04` (`1/25` frame) Velocity Verlet step with secant root-finding. In hidden mode, `GravityField.observe_path` also triangulates non-colliding periapsis flybys from local curvature peaks.
 
 Local evidence is in `trial-results/improve-baseline-{42,7}/` and
 `trial-results/improve-final-{42,7}/`. The separate 60-second, seed-42 audit with

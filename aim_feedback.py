@@ -8,7 +8,15 @@ from itertools import pairwise
 from typing import Final
 
 from gravity import GravityField, Point
-from strategy import PLAYER_RADIUS, AimContext, ShotPlan, ShotTrajectory, _single_target_eval, _trajectory_score
+from strategy import (
+    PLAYER_RADIUS,
+    AimContext,
+    ShotPlan,
+    ShotTrajectory,
+    _single_target_eval,
+    _trajectory_score,
+    count_path_slingshots,
+)
 
 PROBE_OFFSETS: Final = (3.0, -3.0, 7.0, -7.0, 14.0, -14.0, 24.0, -24.0, 38.0, -38.0)
 ATTEMPT_MEMORY: Final = 16
@@ -150,7 +158,12 @@ class AimFeedback:
     def crashed_for_origin(self, origin: Point) -> tuple[tuple[float, float], ...]:
         return tuple(self.crashed_angles.get(origin, ()))
 
-    def observe(self, attempt: tuple[AimContext, ShotPlan], path: tuple[Point, ...]) -> ShotOutcome | None:
+    def observe(
+        self,
+        attempt: tuple[AimContext, ShotPlan],
+        path: tuple[Point, ...],
+        planets: tuple[object, ...] = (),
+    ) -> ShotOutcome | None:
         context, plan = attempt
         key = ShotKey.for_plan(context, plan)
         measured = measure_miss(key, path)
@@ -166,6 +179,11 @@ class AimFeedback:
             if key in self.best_outcome:
                 self.engage_stall[key] = self.engage_stall.get(key, 0) + 1
             return None
+        if context.min_slingshots > 0:
+            if not planets or count_path_slingshots(path, planets, key.target) < context.min_slingshots:
+                if key in self.best_outcome:
+                    self.engage_stall[key] = self.engage_stall.get(key, 0) + 1
+                return None
         signed_miss, distance = measured
         outcome = ShotOutcome(key, plan.angle, signed_miss, distance)
         self.observations[key] = (*self.observations.get(key, ()), outcome)[-2:]
@@ -198,6 +216,8 @@ class AimFeedback:
         angle: float,
         enemies: tuple[Point, ...],
         path: tuple[Point, ...],
+        min_slingshots: int = 0,
+        planets: tuple[object, ...] = (),
     ) -> None:
         """Record accidental near-misses against other enemies passed along the trajectory."""
         for enemy in enemies:
@@ -207,6 +227,8 @@ class AimFeedback:
                 continue
             signed_miss, distance = measured
             if distance > ENGAGE_RADIUS:
+                continue
+            if min_slingshots > 0 and (not planets or count_path_slingshots(path, planets, enemy) < min_slingshots):
                 continue
             outcome = ShotOutcome(key, angle, signed_miss, distance)
             self.observations[key] = (*self.observations.get(key, ()), outcome)[-2:]
@@ -252,14 +274,16 @@ class AimFeedback:
         engaged speed is not yet affordable (waiting keeps the trajectory family intact), or
         ``(None, False)`` when nothing is engaged.
         """
+        if context.min_slingshots > 0 and gravity is not None and len(gravity.planet_tuple()) < context.min_slingshots:
+            return None, False
         key = self.engaged_key(context)
         if key is None:
             return None, False
         if key.speed + reserve > energy:
             return None, True
-        angle = self._engage_angle(key, gravity, obstacles)
+        angle = self._engage_angle(key, gravity, obstacles, context.min_slingshots)
         self._record_attempt(key, angle)
-        return ShotPlan(angle % 360.0, key.speed, True, key.target), False
+        return ShotPlan(angle % 360.0, key.speed, True, key.target, context.min_slingshots), False
 
     def _physics_calibrated_step(
         self,
@@ -269,6 +293,7 @@ class AimFeedback:
         max_step: float,
         gravity: GravityField | None,
         obstacles: tuple[tuple[float, float, float], ...],
+        min_slingshots: int = 0,
     ) -> float:
         """Compute the angle step that cancels real_signed_miss using the learned physics field's local sensitivity."""
         lever = max(80.0, math.hypot(key.target.x - key.origin.x, key.target.y - key.origin.y))
@@ -280,14 +305,14 @@ class AimFeedback:
             return step0
 
         obs_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
-        max_steps = min(440, max(90, int((1.55 * lever / key.speed + 20.0) * 2.0)))
+        max_steps = min(900 if min_slingshots > 0 else 440, max(90 + min_slingshots * 250, int((1.55 * lever / key.speed + 20.0) * 2.0)))
         s0, a0, _, _ = _single_target_eval(
             key.origin.x, key.origin.y, key.target.x, key.target.y,
-            key.speed, base_angle % 360.0, 0.5, max_steps, gravity, obs_data,
+            key.speed, base_angle % 360.0, 0.5, max_steps, gravity, obs_data, min_slingshots,
         )
         s1, a1, _, _ = _single_target_eval(
             key.origin.x, key.origin.y, key.target.x, key.target.y,
-            key.speed, (base_angle + step0) % 360.0, 0.5, max_steps, gravity, obs_data,
+            key.speed, (base_angle + step0) % 360.0, 0.5, max_steps, gravity, obs_data, min_slingshots,
         )
         if not math.isinf(a0) and not math.isinf(a1):
             ds = s1 - s0
@@ -296,7 +321,7 @@ class AimFeedback:
                 step1 = max(-max_step, min(max_step, step1))
                 s2, a2, _, _ = _single_target_eval(
                     key.origin.x, key.origin.y, key.target.x, key.target.y,
-                    key.speed, (base_angle + step1) % 360.0, 0.5, max_steps, gravity, obs_data,
+                    key.speed, (base_angle + step1) % 360.0, 0.5, max_steps, gravity, obs_data, min_slingshots,
                 )
                 if not math.isinf(a2):
                     if abs((s2 - s0) + real_signed_miss) <= abs((s1 - s0) + real_signed_miss) + 0.5:
@@ -309,6 +334,7 @@ class AimFeedback:
         key: ShotKey,
         gravity: GravityField | None = None,
         obstacles: tuple[tuple[float, float, float], ...] = (),
+        min_slingshots: int = 0,
     ) -> float:
         best = self.best_outcome[key]
         if best.distance <= PLAYER_RADIUS:
@@ -335,13 +361,13 @@ class AimFeedback:
             chosen = best.angle + step
             tried = [rec.angle for rec in self.attempts.get(key, [])]
             if any(abs(_angle_delta(chosen, t)) <= 0.03 for t in tried) or (
-                obstacles and self._ray_hits_obstacle(key.origin, chosen % 360.0, key.target, obstacles, key.speed, gravity)
+                obstacles and self._ray_hits_obstacle(key.origin, chosen % 360.0, key.target, obstacles, key.speed, gravity, min_slingshots)
             ):
                 sign = 1.0 if step >= 0.0 else -1.0
                 for offset in (0.14, -0.14, 0.28, -0.28, 0.48, -0.48, 0.75, -0.75, 1.15, -1.15, 1.65, -1.65):
                     alt = best.angle + sign * offset
                     if not any(abs(_angle_delta(alt, t)) <= 0.03 for t in tried) and not (
-                        obstacles and self._ray_hits_obstacle(key.origin, alt % 360.0, key.target, obstacles, key.speed, gravity)
+                        obstacles and self._ray_hits_obstacle(key.origin, alt % 360.0, key.target, obstacles, key.speed, gravity, min_slingshots)
                     ):
                         chosen = alt
                         break
@@ -374,7 +400,7 @@ class AimFeedback:
                     return finalize(best.angle - 0.85 * best.signed_miss / slope)
 
         # 3. First near-miss: physics-calibrated step using local trajectory sensitivity in the learned field.
-        step = self._physics_calibrated_step(key, best.angle, best.signed_miss, ENGAGE_MAX_STEP, gravity, obstacles)
+        step = self._physics_calibrated_step(key, best.angle, best.signed_miss, ENGAGE_MAX_STEP, gravity, obstacles, min_slingshots)
         return finalize(best.angle + step)
 
     def is_exhausted(self, key: ShotKey) -> bool:
@@ -390,35 +416,36 @@ class AimFeedback:
     ) -> ShotPlan:
         """Stabilized feedback: proportional/secant correction when measurements exist, and a
         bounded obstacle-aware probe whenever the planner re-proposes an aim that already failed."""
+        min_slingshots = context.min_slingshots
         key = ShotKey.for_plan(context, plan)
         outcomes = self.observations.get(key, ())
         refined = plan
         secant_applied = False
         if outcomes and outcomes[-1].distance <= PLAYER_RADIUS:
-            if not self._ray_hits_obstacle(key.origin, outcomes[-1].angle, key.target, obstacles, plan.speed, gravity):
-                refined = ShotPlan(outcomes[-1].angle, plan.speed, plan.learned_field, plan.target)
+            if not self._ray_hits_obstacle(key.origin, outcomes[-1].angle, key.target, obstacles, plan.speed, gravity, min_slingshots):
+                refined = ShotPlan(outcomes[-1].angle, plan.speed, plan.learned_field, plan.target, plan.slingshots)
                 secant_applied = True
         elif len(outcomes) >= 2 and outcomes[-1].distance > PLAYER_RADIUS:
             secant_plan = self._secant_plan(plan, outcomes)
             if secant_plan is not None and not self._ray_hits_obstacle(
-                key.origin, secant_plan.angle, key.target, obstacles, plan.speed, gravity
+                key.origin, secant_plan.angle, key.target, obstacles, plan.speed, gravity, min_slingshots
             ):
                 refined = secant_plan
                 secant_applied = True
         elif len(outcomes) == 1 and PLAYER_RADIUS < outcomes[0].distance <= 28.0:
-            prop_plan = self._proportional_plan(key, plan, outcomes[0], gravity, obstacles)
+            prop_plan = self._proportional_plan(key, plan, outcomes[0], gravity, obstacles, min_slingshots)
             if prop_plan is not None and not self._ray_hits_obstacle(
-                key.origin, prop_plan.angle, key.target, obstacles, plan.speed, gravity
+                key.origin, prop_plan.angle, key.target, obstacles, plan.speed, gravity, min_slingshots
             ):
                 refined = prop_plan
                 secant_applied = True
 
         blocked_by_obstacle = self._ray_hits_obstacle(
-            key.origin, refined.angle, key.target, obstacles, refined.speed, gravity
+            key.origin, refined.angle, key.target, obstacles, refined.speed, gravity, min_slingshots
         )
         if (not secant_applied and self._already_failed(key, refined.angle)) or blocked_by_obstacle:
             if not self.is_exhausted(key):
-                refined = self._probe(key, refined, obstacles, gravity)
+                refined = self._probe(key, refined, obstacles, gravity, min_slingshots)
         elif not self._already_failed(key, refined.angle):
             self.probe_streak.pop(key, None)
         self._record_attempt(key, refined.angle)
@@ -431,13 +458,14 @@ class AimFeedback:
         outcome: ShotOutcome,
         gravity: GravityField | None = None,
         obstacles: tuple[tuple[float, float, float], ...] = (),
+        min_slingshots: int = 0,
     ) -> ShotPlan | None:
         if abs(_angle_delta(plan.angle, outcome.angle)) > 6.0:
             return None
-        step_deg = self._physics_calibrated_step(key, outcome.angle, outcome.signed_miss, 1.8, gravity, obstacles)
+        step_deg = self._physics_calibrated_step(key, outcome.angle, outcome.signed_miss, 1.8, gravity, obstacles, min_slingshots)
         if abs(step_deg) < 0.04:
             return None
-        return ShotPlan((outcome.angle + step_deg) % 360.0, plan.speed, plan.learned_field, plan.target)
+        return ShotPlan((outcome.angle + step_deg) % 360.0, plan.speed, plan.learned_field, plan.target, plan.slingshots)
 
     def _secant_plan(self, plan: ShotPlan, outcomes: tuple[ShotOutcome, ...]) -> ShotPlan | None:
         latest, previous = outcomes[-1], outcomes[-2]
@@ -450,7 +478,7 @@ class AimFeedback:
         correction = -0.8 * latest.signed_miss * angle_delta / miss_delta
         # Clamp instead of rejecting: a rejected secant used to fall through to the wide probe.
         correction = max(-SECANT_MAX_STEP, min(SECANT_MAX_STEP, correction))
-        return ShotPlan((latest.angle + correction) % 360.0, plan.speed, plan.learned_field, plan.target)
+        return ShotPlan((latest.angle + correction) % 360.0, plan.speed, plan.learned_field, plan.target, plan.slingshots)
 
     def _already_failed(self, key: ShotKey, angle: float) -> bool:
         return any(
@@ -467,14 +495,15 @@ class AimFeedback:
         obstacles: tuple[tuple[float, float, float], ...],
         speed: float = 10.0,
         gravity: GravityField | None = None,
+        min_slingshots: int = 0,
     ) -> bool:
         for c_spd, c_ang in self.crashed_angles.get(origin, ()):
             if abs(c_spd - speed) < 0.1 and abs(_angle_delta(angle, c_ang)) <= 1.6:
                 return True
-        if not obstacles:
+        if not obstacles and min_slingshots == 0:
             return False
-        if gravity is not None and (gravity.paths_seen > 0 or obstacles):
-            ctx = AimContext(origin, (target,), 0)
+        if gravity is not None and (gravity.paths_seen > 0 or obstacles or min_slingshots > 0):
+            ctx = AimContext(origin, (target,), 0, min_slingshots)
             obs_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
             miss, _, _, _ = _trajectory_score(
                 ShotTrajectory(ctx, speed),
@@ -482,10 +511,12 @@ class AimFeedback:
                 gravity,
                 obs_data,
                 ((target.x, target.y),),
-                max_steps=200,
+                max_steps=650 if min_slingshots > 0 else 200,
             )
             if math.isinf(miss):
                 return True
+        if min_slingshots > 0:
+            return False
         dist = math.hypot(target.x - origin.x, target.y - origin.y)
         rad = math.radians(angle)
         ray_dx = dist * math.cos(rad)
@@ -510,16 +541,18 @@ class AimFeedback:
         plan: ShotPlan,
         obstacles: tuple[tuple[float, float, float], ...] = (),
         gravity: GravityField | None = None,
+        min_slingshots: int = 0,
     ) -> ShotPlan:
         # Instead of fixed blind offsets (+3, -3, +7...), simulate fine physics trajectory steps
         # around the base plan angle to find an angle that passes closest to the target without crashing!
         if gravity is not None:
-            ctx = AimContext(key.origin, (key.target,), 0)
+            ctx = AimContext(key.origin, (key.target,), 0, min_slingshots)
             obs_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
             target_coord = ((key.target.x, key.target.y),)
             traj = ShotTrajectory(ctx, plan.speed, timestep=1.0)
             best_cand_angle = None
             best_cand_miss = math.inf
+            max_s = 650 if min_slingshots > 0 else 180
             # Try a fine sweep around plan.angle in 0.5-degree steps
             for delta in (
                 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5,
@@ -528,21 +561,21 @@ class AimFeedback:
                 cand = (plan.angle + delta) % 360.0
                 if self._already_failed(key, cand):
                     continue
-                miss, _, _, _ = _trajectory_score(traj, cand, gravity, obs_data, target_coord, max_steps=180)
+                miss, _, _, _ = _trajectory_score(traj, cand, gravity, obs_data, target_coord, max_steps=max_s)
                 if not math.isinf(miss) and miss < best_cand_miss:
                     best_cand_miss = miss
                     best_cand_angle = cand
             if best_cand_angle is not None:
-                return ShotPlan(best_cand_angle, plan.speed, plan.learned_field, plan.target)
+                return ShotPlan(best_cand_angle, plan.speed, plan.learned_field, plan.target, plan.slingshots)
 
         streak = self.probe_streak.get(key, 0)
         while streak < len(PROBE_OFFSETS):
             offset = PROBE_OFFSETS[streak]
             streak += 1
             cand_angle = (plan.angle + offset) % 360.0
-            if not self._ray_hits_obstacle(key.origin, cand_angle, key.target, obstacles, plan.speed, gravity):
+            if not self._ray_hits_obstacle(key.origin, cand_angle, key.target, obstacles, plan.speed, gravity, min_slingshots):
                 self.probe_streak[key] = streak
-                return ShotPlan(cand_angle, plan.speed, plan.learned_field, plan.target)
+                return ShotPlan(cand_angle, plan.speed, plan.learned_field, plan.target, plan.slingshots)
         self.probe_streak[key] = len(PROBE_OFFSETS)
         return plan
 
