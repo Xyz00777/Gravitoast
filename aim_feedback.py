@@ -23,11 +23,11 @@ ATTEMPT_MEMORY: Final = 16
 FEEDBACK_MATCH_RADIUS: Final = 1.4
 ANGLE_MATCH_RADIUS: Final = 0.5
 SECANT_MAX_STEP: Final = 2.2
-ENGAGE_RADIUS: Final = 22.0
+ENGAGE_RADIUS: Final = 24.0
 """A measured own-shot miss within this distance locks the bot onto that target and speed."""
 ENGAGE_MAX_STALL: Final = 3
 """Consecutive non-improving shots before an engagement is abandoned."""
-ENGAGE_MAX_STEP: Final = 2.8
+ENGAGE_MAX_STEP: Final = 3.0
 ENGAGE_HISTORY: Final = 10
 
 

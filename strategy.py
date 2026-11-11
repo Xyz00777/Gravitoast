@@ -1108,12 +1108,12 @@ def _exploration_shot(
         # When slingshots are required, never aim directly at an enemy during exploration;
         # fire grazing probes at wide angles to discover planet gravity wells safely.
         offsets = (-22.0, 22.0, -35.0, 35.0, -50.0, 50.0, -68.0, 68.0, -90.0, 90.0, -115.0, 115.0, -145.0, 145.0, 180.0)
+        offset_index = context.shot_number % 7
+        rotated_offsets = offsets[offset_index:7] + offsets[:offset_index] + offsets[7:]
+        candidate_speeds = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds] or [speeds[-1]]
     else:
-        offsets = (0.0, -1.8, 1.8, -3.8, 3.8, -6.5, 6.5, -10.0, 10.0, -15.0, 15.0, -22.0, 22.0, -32.0, 32.0)
-    offset_index = context.shot_number % 7
-    rotated_offsets = offsets[offset_index:7] + offsets[:offset_index] + offsets[7:]
-
-    candidate_speeds = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds] or [speeds[-1]]
+        rotated_offsets = (0.0, -1.2, 1.2, -2.5, 2.5, -4.5, 4.5, -7.5, 7.5, -12.0, 12.0, -18.0, 18.0, -26.0, 26.0)
+        candidate_speeds = [s for s in (20.0, 15.0, 30.0) if s in speeds] or [speeds[-1]]
     sim_obstacles = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
     enemy_bearings = tuple(math.degrees(math.atan2(origin_y - e.y, e.x - origin_x)) % 360.0 for e in context.enemies)
@@ -1643,7 +1643,7 @@ def choose_hidden_shot(
                 dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
                 dist_penalty = (dist_to_target / 100.0) * 0.35 * (1.0 - r.confidence)
                 cost = r.miss + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus
-                is_hit_cand = (r.miss <= PLAYER_RADIUS) and (r.confidence >= 0.70 or speed >= 25.0)
+                is_hit_cand = (r.miss <= PLAYER_RADIUS) and (r.confidence >= 0.60 or speed >= 20.0)
                 if is_hit_cand:
                     direct_hit_count += 1
                 choices.append((not is_hit_cand, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
@@ -1679,11 +1679,11 @@ def choose_hidden_shot(
                 speed_penalty = (40.0 - speed) * 0.08
                 flight_penalty = flight_time * 0.07
                 cost = miss + uncertainty + speed_penalty + flight_penalty - engagement_bonus
-                is_hit_cand = (miss <= PLAYER_RADIUS) and (confidence >= 0.70 or speed >= 25.0)
+                is_hit_cand = (miss <= PLAYER_RADIUS) and (confidence >= 0.60 or speed >= 20.0)
                 choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
-        if max(speeds) < (15.0 if min_slingshots > 0 else 10.0) and obstacles:
+        if max(speeds) < 15.0 and obstacles:
             return None
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
 

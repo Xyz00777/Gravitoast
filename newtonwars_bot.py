@@ -414,7 +414,7 @@ def run(options: Options) -> None:
                                     observed_dist = observed.distance
                                     print(f"own-shot feedback: miss={observed.distance:.2f}, angle={observed.angle:.2f}°", flush=True)
                                     is_hit = observed.distance <= PLAYER_RADIUS
-                                    if not is_hit and observed.distance <= 22.0:
+                                    if not is_hit and observed.distance <= 24.0:
                                         last_aimed_target = plan.target
                                     else:
                                         last_aimed_target = None
@@ -498,7 +498,7 @@ def run(options: Options) -> None:
                                 hold_for_engaged = (
                                     wait_for_engaged_speed
                                     and engaged_key is not None
-                                    and (engaged_key.speed + ENERGY_RESERVE - energy) <= 4.0
+                                    and (engaged_key.speed + ENERGY_RESERVE - energy) <= 7.0
                                 )
                                 if engaged:
                                     aiming_mode = "engaged"
@@ -519,8 +519,8 @@ def run(options: Options) -> None:
 
                                     exhausted = {
                                         (k.target, k.speed)
-                                        for k in feedback.probe_streak
-                                        if feedback.is_exhausted(k) and k.origin == pending_context.origin
+                                        for k, b in feedback.best_outcome.items()
+                                        if b.distance > 28.0 and k.origin == pending_context.origin
                                     }
                                     plan = choose_hidden_shot(
                                         pending_context,
