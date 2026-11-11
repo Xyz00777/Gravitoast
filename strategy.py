@@ -2140,7 +2140,8 @@ def choose_informed_shot(
         context = AimContext(context.origin, context.enemies, context.shot_number, req_slingshots)
 
     speeds = _available_speeds(energy)
-    if not speeds or max(speeds) < 10.0:
+    min_speed = 15.0 if req_slingshots > 0 else 10.0
+    if not speeds or max(speeds) < min_speed:
         return None
 
     if req_slingshots > 0:
