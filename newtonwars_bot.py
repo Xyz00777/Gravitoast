@@ -288,14 +288,14 @@ def run(options: Options) -> None:
                 pending_context = None
 
             if energy_request_pending or waiting_for_energy:
-                timeout = max(0.0, energy_retry_at - now)
+                timeout = max(0.0, energy_retry_at - time.monotonic())
                 readable, _, _ = select.select([connection], [], [], timeout)
-                if not readable or now >= energy_retry_at:
+                if not readable:
                     send(b"u\n")
                     energy_request_pending = True
                     waiting_for_energy = False
-                    energy_retry_at = now + 0.25
-                    if not readable: continue
+                    energy_retry_at = time.monotonic() + 0.25
+                    continue
             message_type, player_id = HEADER.unpack(read_exact(connection, HEADER.size))
             if message_type != 3:
                 position_changes.clear()
@@ -414,7 +414,7 @@ def run(options: Options) -> None:
                                     observed_dist = observed.distance
                                     print(f"own-shot feedback: miss={observed.distance:.2f}, angle={observed.angle:.2f}°", flush=True)
                                     is_hit = observed.distance <= PLAYER_RADIUS
-                                    if not is_hit and observed.distance <= 38.0:
+                                    if not is_hit and observed.distance <= 22.0:
                                         last_aimed_target = plan.target
                                     else:
                                         last_aimed_target = None
