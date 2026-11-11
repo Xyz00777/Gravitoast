@@ -1514,16 +1514,16 @@ def choose_hidden_shot(
     max_distance = max(distances) if distances else 0.0
 
     if min_slingshots > 0:
-        preferred = [s for s in (10.0, 15.0, 20.0, 5.0, 30.0) if s in speeds]
+        preferred = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
     elif max_distance < 550.0:
-        preferred = [s for s in (10.0, 15.0, 20.0, 5.0) if s in speeds]
+        preferred = [s for s in (20.0, 30.0, 15.0, 40.0, 10.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
     elif min_distance < 450.0:
-        preferred = [s for s in (10.0, 15.0, 20.0, 30.0) if s in speeds]
+        preferred = [s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
     else:
-        preferred = [s for s in (15.0, 20.0, 30.0, 10.0) if s in speeds]
+        preferred = [s for s in (30.0, 40.0, 20.0, 15.0, 10.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
 
     candidates = _candidate_angles(context, planets_tuple, min_slingshots)
@@ -1602,7 +1602,7 @@ def choose_hidden_shot(
                     and math.hypot(target_pt.x - engaged_target.x, target_pt.y - engaged_target.y) <= PLAYER_RADIUS
                 )
                 engagement_bonus = 8.0 if is_engaged else 0.0
-                cost = r.miss + 16.0 * (1.0 - r.confidence) + speed * 0.10 + r.flight_frames * 0.06 - engagement_bonus
+                cost = r.miss + 16.0 * (1.0 - r.confidence) + (50.0 - speed) * 0.02 + r.flight_frames * 0.06 - engagement_bonus
                 choices.append((r.miss > PLAYER_RADIUS, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
     else:
         for speed in eval_speeds:
@@ -1629,7 +1629,7 @@ def choose_hidden_shot(
                 )
                 engagement_bonus = 8.0 if is_engaged else 0.0
                 flight_time = steps * coarse_dt
-                cost = miss + 16.0 * (1.0 - confidence) + speed * 0.10 + flight_time * 0.06 - engagement_bonus
+                cost = miss + 16.0 * (1.0 - confidence) + (50.0 - speed) * 0.02 + flight_time * 0.06 - engagement_bonus
                 choices.append((miss > PLAYER_RADIUS, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
@@ -1745,7 +1745,7 @@ def choose_hidden_shot(
         a_miss, cert, flight, spd, idx, _, _ = item
         t_pt = context.enemies[idx]
         eng = 12.0 if (engaged_target is not None and math.hypot(t_pt.x - engaged_target.x, t_pt.y - engaged_target.y) <= PLAYER_RADIUS) else 0.0
-        return (a_miss > PLAYER_RADIUS + 4.0, a_miss + 16.0 * (1.0 - cert) + spd * 0.10 + flight * 0.06 - eng)
+        return (a_miss > PLAYER_RADIUS + 4.0, a_miss + 16.0 * (1.0 - cert) + (50.0 - spd) * 0.02 + flight * 0.06 - eng)
 
     stage2_winners.sort(key=_corridor_rank)
 
@@ -1877,7 +1877,7 @@ def choose_hidden_shot(
             max(0.0, best_miss - PLAYER_RADIUS)
             + 0.35 * min(best_miss, PLAYER_RADIUS)
             + 16.0 * (1.0 - best_cert)
-            + speed * 0.10
+            + (50.0 - speed) * 0.02
             + best_flight * 0.06
             - engagement_bonus
         )
@@ -2076,10 +2076,11 @@ def choose_informed_shot(
         return None
 
     if req_slingshots > 0:
-        # Lower/medium speeds deflect much more strongly around planet gravity wells (deflection ~ M / (r * v^2))
-        ordered_speeds = tuple(s for s in (10.0, 15.0, 20.0, 5.0, 30.0, 40.0) if s in speeds) or speeds
+        # Medium-high speeds (20, 15, 30) deflect around planets while arriving fast
+        ordered_speeds = tuple(s for s in (20.0, 15.0, 30.0, 10.0, 5.0, 40.0) if s in speeds) or speeds
     else:
-        ordered_speeds = tuple(s for s in (10.0, 15.0, 20.0, 30.0, 5.0, 40.0, 50.0) if s in speeds) or speeds
+        # High speeds arrive in 1-2s, preventing targets from dodging or dying before bullet arrives
+        ordered_speeds = tuple(s for s in (30.0, 20.0, 40.0, 15.0, 50.0, 10.0, 5.0) if s in speeds) or speeds
 
     candidates = _candidate_angles(context, planets, req_slingshots)
     ox, oy = context.origin.x, context.origin.y
@@ -2102,6 +2103,7 @@ def choose_informed_shot(
         corridors: list[tuple[bool, float, float, float, int, int, float]] = []
         best_safe_slingshot: tuple[int, float, float, int] | None = None
         direct_hit_count = 0
+        ff_weight = 0.02 if req_slingshots > 0 else 0.05
 
         for s_idx, speed in enumerate(ordered_speeds):
             max_f = float(_planning_frames(ShotTrajectory(context, speed)))
@@ -2132,15 +2134,15 @@ def choose_informed_shot(
             for i in range(n_ang):
                 r = res_arr[i]
                 if r.max_slingshots >= 0:
-                    cand_safe = (r.max_slingshots, -speed, candidates[i], r.target_index)
+                    cand_safe = (r.max_slingshots, speed, candidates[i], r.target_index)
                     if best_safe_slingshot is None or cand_safe > best_safe_slingshot:
                         best_safe_slingshot = cand_safe
                 if r.miss < miss_cap:
                     if r.miss <= PLAYER_RADIUS:
                         direct_hit_count += 1
-                    cost = max(0.0, r.miss - PLAYER_RADIUS) + speed * 0.1 + r.flight_frames * 0.005
+                    cost = max(0.0, r.miss - PLAYER_RADIUS) + (50.0 - speed) * 0.02 + r.flight_frames * ff_weight
                     corridors.append((r.miss > PLAYER_RADIUS, cost, speed, candidates[i], r.target_index, r.slingshots, r.flight_frames))
-            if s_idx >= 2 and direct_hit_count >= 4:
+            if s_idx >= 3 and direct_hit_count >= 4:
                 break
 
         if not corridors:
@@ -2208,7 +2210,7 @@ def choose_informed_shot(
                 if m_res[k].miss < 1e20:
                     cand_m = (
                         m_res[k].miss > PLAYER_RADIUS,
-                        m_res[k].miss + m_res[k].flight_frames * 0.005,
+                        m_res[k].miss + m_res[k].flight_frames * ff_weight,
                         m_res[k].miss,
                         med_unwrapped[k],
                         m_res[k].flight_frames,
@@ -2304,7 +2306,7 @@ def choose_informed_shot(
             if samples:
                 samples.sort(key=lambda s: s[2])
                 win_ang, _, win_miss, win_s, win_f = samples[0]
-                cost = max(0.0, win_miss - PLAYER_RADIUS) + 0.25 * min(win_miss, PLAYER_RADIUS) + spd * 0.1 + win_f * 0.005
+                cost = max(0.0, win_miss - PLAYER_RADIUS) + 0.25 * min(win_miss, PLAYER_RADIUS) + (50.0 - spd) * 0.02 + win_f * ff_weight
                 cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, focus_tidx, win_s)
                 if best_exact is None or cand_e < best_exact:
                     best_exact = cand_e
