@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from gravity import GravityField, Point
 
@@ -101,13 +101,18 @@ static void ensure_informed_grid(int n_planets, const double* px, const double* 
     g_inf_sig = sig;
     g_inf_valid = 1;
 
-    double close_r_sq[64];
-    double flyby_grid_r_sq[64];
+    __attribute__((aligned(32))) double l_px[64] = {0};
+    __attribute__((aligned(32))) double l_py[64] = {0};
+    __attribute__((aligned(32))) double l_pm[64] = {0};
+    __attribute__((aligned(32))) double l_close_sq[64] = {0};
+    __attribute__((aligned(32))) double l_flyby_sq[64] = {0};
+    int n_pad = (n_planets + 3) & ~3;
     for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i]; l_py[i] = py[i]; l_pm[i] = pm[i];
         double cr = pr[i] + 34.0;
-        close_r_sq[i] = cr * cr;
+        l_close_sq[i] = cr * cr;
         double fr = pr[i] + 78.0;
-        flyby_grid_r_sq[i] = fr * fr;
+        l_flyby_sq[i] = fr * fr;
     }
     for (int gy = 0; gy < INF_GH; ++gy) {
         double y = INF_YMIN + gy * 10.0;
@@ -117,17 +122,22 @@ static void ensure_informed_grid(int n_planets, const double* px, const double* 
             double ax = 0.0, ay = 0.0;
             unsigned long long cmask = 0ULL;
             unsigned long long fmask = 0ULL;
-            for (int i = 0; i < n_planets; ++i) {
-                double dx = px[i] - x, dy = py[i] - y;
+            #pragma GCC ivdep
+            for (int i = 0; i < n_pad; ++i) {
+                double dx = l_px[i] - x, dy = l_py[i] - y;
                 double d2 = dx*dx + dy*dy;
-                if (d2 <= flyby_grid_r_sq[i]) {
-                    fmask |= (1ULL << i);
-                    if (d2 <= close_r_sq[i]) cmask |= (1ULL << i);
-                }
                 if (d2 < 100.0) d2 = 100.0;
                 double inv_d = 1.0 / sqrt(d2);
-                double f = pm[i] * inv_d * inv_d * inv_d;
+                double f = l_pm[i] * inv_d * inv_d * inv_d;
                 ax += dx * f; ay += dy * f;
+            }
+            for (int i = 0; i < n_planets; ++i) {
+                double dx = l_px[i] - x, dy = l_py[i] - y;
+                double d2 = dx*dx + dy*dy;
+                if (d2 <= l_flyby_sq[i]) {
+                    fmask |= (1ULL << i);
+                    if (d2 <= l_close_sq[i]) cmask |= (1ULL << i);
+                }
             }
             g_inf_ax[row + gx] = (float)ax;
             g_inf_ay[row + gx] = (float)ay;
@@ -149,13 +159,24 @@ void eval_informed_batch(
     if (use_grid) {
         ensure_informed_grid(n_planets, px, py, pr, pm);
     }
-    double flyby_r_sq[64];
-    double close_step_r_sq[64];
+    __attribute__((aligned(32))) double l_px[64] = {0};
+    __attribute__((aligned(32))) double l_py[64] = {0};
+    __attribute__((aligned(32))) double l_pr[64] = {0};
+    __attribute__((aligned(32))) double l_pr_sq[64] = {0};
+    __attribute__((aligned(32))) double l_pm[64] = {0};
+    __attribute__((aligned(32))) double l_fly_sq[64] = {0};
+    __attribute__((aligned(32))) double l_close_sq[64] = {0};
+    int n_pad = (n_planets + 3) & ~3;
     for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i];
+        l_py[i] = py[i];
+        l_pr[i] = pr[i];
+        l_pr_sq[i] = pr_sq[i];
+        l_pm[i] = pm[i];
         double fr = pr[i] + 65.0;
-        flyby_r_sq[i] = fr * fr;
+        l_fly_sq[i] = fr * fr;
         double cr = pr[i] + 24.0;
-        close_step_r_sq[i] = cr * cr;
+        l_close_sq[i] = cr * cr;
     }
 
     for (int a = 0; a < n_angles; ++a) {
@@ -165,13 +186,18 @@ void eval_informed_batch(
         double x = ox, y = oy;
         double ax = 0.0, ay = 0.0;
         int near_planet = 0;
-        for (int i = 0; i < n_planets; ++i) {
-            double dx = px[i] - x, dy = py[i] - y;
+        #pragma GCC ivdep
+        for (int i = 0; i < n_pad; ++i) {
+            double dx = l_px[i] - x, dy = l_py[i] - y;
             double d2 = dx*dx + dy*dy;
-            if (d2 <= close_step_r_sq[i]) near_planet = 1;
             double inv_d = 1.0 / sqrt(d2);
-            double f = pm[i] * inv_d * inv_d * inv_d;
+            double f = l_pm[i] * inv_d * inv_d * inv_d;
             ax += dx * f; ay += dy * f;
+        }
+        for (int i = 0; i < n_planets; ++i) {
+            double dx = l_px[i] - x, dy = l_py[i] - y;
+            double d2 = dx*dx + dy*dy;
+            if (d2 <= l_close_sq[i]) near_planet = 1;
         }
 
         double swept[64] = {0};
@@ -222,32 +248,35 @@ void eval_informed_batch(
                 nay = w00 * g_inf_ay[cell_idx] + w10 * g_inf_ay[cell_idx + 1] + w01 * g_inf_ay[cell_idx + INF_GW] + w11 * g_inf_ay[cell_idx + INF_GW + 1];
             } else {
                 near_planet = 0;
-                for (int i = 0; i < n_planets; ++i) {
-                    double dx = px[i] - nx, dy = py[i] - ny;
+                #pragma GCC ivdep
+                for (int i = 0; i < n_pad; ++i) {
+                    double dx = l_px[i] - nx, dy = l_py[i] - ny;
                     double d2 = dx*dx + dy*dy;
-                    if (d2 <= close_step_r_sq[i]) {
+                    double inv_d = 1.0 / sqrt(d2);
+                    double f = l_pm[i] * inv_d * inv_d * inv_d;
+                    nax += dx * f; nay += dy * f;
+                }
+                for (int i = 0; i < n_planets; ++i) {
+                    double dx = l_px[i] - nx, dy = l_py[i] - ny;
+                    double d2 = dx*dx + dy*dy;
+                    if (d2 <= l_close_sq[i]) {
                         near_planet = 1;
-                        if (d2 <= pr_sq[i]) {
+                        if (d2 <= l_pr_sq[i]) {
                             crashed = 1;
                             break;
                         }
                         if (dt >= 0.2 && seg_sq > 0.0) {
-                            double u = ((px[i] - x)*sdx + (py[i] - y)*sdy) / seg_sq;
+                            double u = ((l_px[i] - x)*sdx + (l_py[i] - y)*sdy) / seg_sq;
                             double frac = u < 0.0 ? 0.0 : (u > 1.0 ? 1.0 : u);
-                            double cdx = x + frac*sdx - px[i];
-                            double cdy = y + frac*sdy - py[i];
-                            if (cdx*cdx + cdy*cdy <= pr_sq[i]) {
+                            double cdx = x + frac*sdx - l_px[i];
+                            double cdy = y + frac*sdy - l_py[i];
+                            if (cdx*cdx + cdy*cdy <= l_pr_sq[i]) {
                                 crashed = 1;
                                 break;
                             }
                         }
                     }
-                    double inv_d = 1.0 / sqrt(d2);
-                    double f = pm[i] * inv_d * inv_d * inv_d;
-                    double pax = dx * f, pay = dy * f;
-                    nax += pax; nay += pay;
-
-                    if (d2 <= flyby_r_sq[i] && !(completed_mask & (1ULL << i))) {
+                    if (min_slingshots > 0 && !(completed_mask & (1ULL << i)) && d2 <= l_fly_sq[i]) {
                         double rx = -dx, ry = -dy;
                         double radial_dot = rx * sdx + ry * sdy;
                         if (radial_dot < 0.0) {
@@ -256,6 +285,9 @@ void eval_informed_batch(
                         if (approached[i]) {
                             double d_theta = (rx * sdy - ry * sdx) / d2;
                             swept[i] += d_theta;
+                            double inv_d = 1.0 / sqrt(d2);
+                            double f = l_pm[i] * inv_d * inv_d * inv_d;
+                            double pax = dx * f, pay = dy * f;
                             double d_psi = fabs(vx * pay - vy * pax) * dt / v_sq;
                             bent[i] += d_psi;
                             if ((fabs(swept[i]) >= 0.85 && bent[i] >= 0.22 && radial_dot > 0.0) ||
@@ -379,6 +411,16 @@ void build_hidden_grid(
     g_hid_ver = planet_version;
     g_hid_samples = total_samples;
 
+    if (n_planets > 64) n_planets = 64;
+    __attribute__((aligned(32))) double l_px[64] = {0};
+    __attribute__((aligned(32))) double l_py[64] = {0};
+    __attribute__((aligned(32))) double l_pr_sq[64] = {0};
+    __attribute__((aligned(32))) double l_pm[64] = {0};
+    int n_pad = (n_planets + 3) & ~3;
+    for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i]; l_py[i] = py[i]; l_pr_sq[i] = pr_sq[i]; l_pm[i] = pm[i];
+    }
+
     /* Index 100x100 cells covering xi in [-6..24], yi in [-6..16] */
     int bucket_head[32 * 24];
     int bucket_next[512];
@@ -438,12 +480,13 @@ void build_hidden_grid(
                 if (rcov > 1.0) rcov = 1.0;
             }
             double pax = 0.0, pay = 0.0;
-            for (int p = 0; p < n_planets; ++p) {
-                double dx = px[p] - qx, dy = py[p] - qy;
+            #pragma GCC ivdep
+            for (int p = 0; p < n_pad; ++p) {
+                double dx = l_px[p] - qx, dy = l_py[p] - qy;
                 double d2 = dx*dx + dy*dy;
-                if (d2 < pr_sq[p]) d2 = pr_sq[p];
+                if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
                 double inv_d = 1.0 / sqrt(d2);
-                double f = pm[p] * inv_d * inv_d * inv_d;
+                double f = l_pm[p] * inv_d * inv_d * inv_d;
                 pax += dx * f; pay += dy * f;
             }
             int cell = row + gx;
@@ -469,8 +512,17 @@ void eval_hidden_batch(
     EvalResult* results
 ) {
     if (n_planets > 64) n_planets = 64;
-    double flyby_r_sq[64];
+    __attribute__((aligned(32))) double l_px[64] = {0};
+    __attribute__((aligned(32))) double l_py[64] = {0};
+    __attribute__((aligned(32))) double l_pr_sq[64] = {0};
+    __attribute__((aligned(32))) double l_pm[64] = {0};
+    __attribute__((aligned(32))) double flyby_r_sq[64] = {0};
+    int n_pad = (n_planets + 3) & ~3;
     for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i];
+        l_py[i] = py[i];
+        l_pr_sq[i] = pr_sq[i];
+        l_pm[i] = pm[i];
         double pr_i = sqrt(pr_sq[i]);
         double fr = pr_i + 65.0;
         flyby_r_sq[i] = fr * fr;
@@ -496,12 +548,13 @@ void eval_hidden_batch(
                 ax = g_hid_rax[idx0];
                 ay = g_hid_ray[idx0];
                 c = base_conf + conf_scale * g_hid_cov[idx0];
-                for (int p = 0; p < n_planets; ++p) {
-                    double dx = px[p] - x, dy = py[p] - y;
+                #pragma GCC ivdep
+                for (int p = 0; p < n_pad; ++p) {
+                    double dx = l_px[p] - x, dy = l_py[p] - y;
                     double d2 = dx*dx + dy*dy;
-                    if (d2 < pr_sq[p]) d2 = pr_sq[p];
+                    if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
                     double inv_d = 1.0 / sqrt(d2);
-                    double f = pm[p] * inv_d * inv_d * inv_d;
+                    double f = l_pm[p] * inv_d * inv_d * inv_d;
                     ax += dx * f; ay += dy * f;
                 }
             } else {
@@ -575,26 +628,28 @@ void eval_hidden_batch(
             }
 
             /* 2. Track slingshots around confirmed/inferred planets */
-            for (int i = 0; i < n_planets; ++i) {
-                if (completed[i]) continue;
-                double dx = px[i] - nx, dy = py[i] - ny;
-                double d2 = dx*dx + dy*dy;
-                if (d2 <= flyby_r_sq[i] && d2 > pr_sq[i]) {
-                    double rx = -dx, ry = -dy;
-                    double radial_dot = rx * sdx + ry * sdy;
-                    if (radial_dot < 0.0) approached[i] = 1;
-                    if (approached[i]) {
-                        double d_theta = (rx * sdy - ry * sdx) / d2;
-                        swept[i] += d_theta;
-                        double inv_d = 1.0 / sqrt(d2);
-                        double f = pm[i] * inv_d * inv_d * inv_d;
-                        double pax = dx * f, pay = dy * f;
-                        double d_psi = fabs(vx * pay - vy * pax) * dt / v_sq;
-                        bent[i] += d_psi;
-                        if ((fabs(swept[i]) >= 0.85 && bent[i] >= 0.22 && radial_dot > 0.0) ||
-                            (fabs(swept[i]) >= 1.50 && bent[i] >= 0.35)) {
-                            completed[i] = 1;
-                            slingshots++;
+            if (min_slingshots > 0) {
+                for (int i = 0; i < n_planets; ++i) {
+                    if (completed[i]) continue;
+                    double dx = l_px[i] - nx, dy = l_py[i] - ny;
+                    double d2 = dx*dx + dy*dy;
+                    if (d2 <= flyby_r_sq[i] && d2 > l_pr_sq[i]) {
+                        double rx = -dx, ry = -dy;
+                        double radial_dot = rx * sdx + ry * sdy;
+                        if (radial_dot < 0.0) approached[i] = 1;
+                        if (approached[i]) {
+                            double d_theta = (rx * sdy - ry * sdx) / d2;
+                            swept[i] += d_theta;
+                            double inv_d = 1.0 / sqrt(d2);
+                            double f = l_pm[i] * inv_d * inv_d * inv_d;
+                            double pax = dx * f, pay = dy * f;
+                            double d_psi = fabs(vx * pay - vy * pax) * dt / v_sq;
+                            bent[i] += d_psi;
+                            if ((fabs(swept[i]) >= 0.85 && bent[i] >= 0.22 && radial_dot > 0.0) ||
+                                (fabs(swept[i]) >= 1.50 && bent[i] >= 0.35)) {
+                                completed[i] = 1;
+                                slingshots++;
+                            }
                         }
                     }
                 }
@@ -670,12 +725,13 @@ void eval_hidden_batch(
                     nax = g_hid_rax[idxn];
                     nay = g_hid_ray[idxn];
                     c = base_conf + conf_scale * g_hid_cov[idxn];
-                    for (int p = 0; p < n_planets; ++p) {
-                        double dx = px[p] - nx, dy = py[p] - ny;
+                    #pragma GCC ivdep
+                    for (int p = 0; p < n_pad; ++p) {
+                        double dx = l_px[p] - nx, dy = l_py[p] - ny;
                         double d2 = dx*dx + dy*dy;
-                        if (d2 < pr_sq[p]) d2 = pr_sq[p];
+                        if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
                         double inv_d = 1.0 / sqrt(d2);
-                        double f = pm[p] * inv_d * inv_d * inv_d;
+                        double f = l_pm[p] * inv_d * inv_d * inv_d;
                         nax += dx * f; nay += dy * f;
                     }
                 } else {
@@ -746,13 +802,20 @@ def _load_fastsim() -> ctypes.CDLL | None:
         tmp_so = cache_dir / f"nwbot_fastsim_{digest}_{os.getpid()}.so"
         try:
             c_path.write_text(_C_SOURCE, encoding="utf-8")
-            subprocess.run(
-                [compiler, "-O3", "-ffast-math", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
-                check=True,
+            res = subprocess.run(
+                [compiler, "-O3", "-ffast-math", "-mavx2", "-mfma", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
             )
+            if res.returncode != 0:
+                subprocess.run(
+                    [compiler, "-O3", "-ffast-math", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
             tmp_so.replace(so_path)
         except Exception:
             return None
@@ -767,6 +830,8 @@ def _load_fastsim() -> ctypes.CDLL | None:
 
 _FASTSIM: Final = _load_fastsim()
 
+_HIDDEN_GRID_CACHE: tuple[int, int, int, tuple[int, Any, Any, Any, Any]] | None = None
+
 
 def _sync_hidden_grid_c(gravity: GravityField) -> tuple[
     int,
@@ -776,6 +841,11 @@ def _sync_hidden_grid_c(gravity: GravityField) -> tuple[
     ctypes.Array[ctypes.c_double],
 ]:
     """Ensure the C 20-unit hidden-mode gravity grid is synchronized with GravityField."""
+    global _HIDDEN_GRID_CACHE
+    version_key = (gravity.planet_version, gravity.samples, len(gravity.cells))
+    if _HIDDEN_GRID_CACHE is not None and _HIDDEN_GRID_CACHE[:3] == version_key:
+        return _HIDDEN_GRID_CACHE[3]
+
     planets = gravity.planet_tuple()
     np = len(planets)
     D_NP = ctypes.c_double * max(1, np)
@@ -815,7 +885,9 @@ def _sync_hidden_grid_c(gravity: GravityField) -> tuple[
             c_rel,
             c_cnt,
         )
-    return np, px, py, pr_sq, pm
+    result = (np, px, py, pr_sq, pm)
+    _HIDDEN_GRID_CACHE = (gravity.planet_version, gravity.samples, len(gravity.cells), result)
+    return result
 
 
 # ── Slingshot Verification & Geometry Helpers ────────────────────────────────
@@ -1695,16 +1767,69 @@ def choose_hidden_shot(
         samples_s2.sort(key=lambda pair: abs(pair[1]))
         center_ang = samples_s2[0][0]
         fine_samples: list[tuple[float, float, float, float]] = []
-        for fine_off in (0.0, -0.12, 0.12, -0.25, 0.25):
-            cand_unwrapped = center_ang + fine_off
-            candidate = cand_unwrapped % 360.0
-            if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed):
-                continue
-            s_m, a_m, cert, flight = _single_target_eval(
-                origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots
-            )
-            if not math.isinf(a_m):
-                fine_samples.append((cand_unwrapped, s_m, cert, flight))
+
+        if _FASTSIM is not None:
+            fine_offsets = (0.0, -0.06, 0.06, -0.12, 0.12, -0.22, 0.22, -0.35, 0.35)
+            unwrapped_f = [
+                center_ang + off
+                for off in fine_offsets
+                if not any(abs(((center_ang + off) % 360.0 - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed)
+            ]
+            if unwrapped_f:
+                np, px, py, pr_sq, pm = _sync_hidden_grid_c(gravity)
+                no = len(obstacle_data)
+                D_NO = ctypes.c_double * max(1, no)
+                obx = D_NO(*(o[0] for o in obstacle_data))
+                oby = D_NO(*(o[1] for o in obstacle_data))
+                obr = D_NO(*(o[2] for o in obstacle_data))
+                obr_sq = D_NO(*(o[3] for o in obstacle_data))
+                ex1 = (ctypes.c_double * 1)(target_pt.x)
+                ey1 = (ctypes.c_double * 1)(target_pt.y)
+                max_ef1 = (ctypes.c_double * 1)(fine_steps * fine_dt + 10.0)
+                nf = len(unwrapped_f)
+                ang_arr = (ctypes.c_double * nf)(*(u % 360.0 for u in unwrapped_f))
+                res_arr = (_CEvalResult * nf)()
+                _FASTSIM.eval_hidden_batch(
+                    ctypes.c_double(origin_x),
+                    ctypes.c_double(origin_y),
+                    ctypes.c_int(np),
+                    px,
+                    py,
+                    pr_sq,
+                    pm,
+                    ctypes.c_int(no),
+                    obx,
+                    oby,
+                    obr,
+                    obr_sq,
+                    ctypes.c_int(1),
+                    ex1,
+                    ey1,
+                    max_ef1,
+                    ctypes.c_int(nf),
+                    ang_arr,
+                    ctypes.c_double(speed),
+                    ctypes.c_double(fine_dt),
+                    ctypes.c_int(fine_steps),
+                    ctypes.c_int(min_slingshots),
+                    ctypes.c_int(1),
+                    res_arr,
+                )
+                for k, cand_u in enumerate(unwrapped_f):
+                    rk = res_arr[k]
+                    if rk.miss < 1e29:
+                        fine_samples.append((cand_u, rk.signed_miss, rk.confidence, rk.flight_frames))
+        else:
+            for fine_off in (0.0, -0.12, 0.12, -0.25, 0.25):
+                cand_unwrapped = center_ang + fine_off
+                candidate = cand_unwrapped % 360.0
+                if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed):
+                    continue
+                s_m, a_m, cert, flight = _single_target_eval(
+                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots
+                )
+                if not math.isinf(a_m):
+                    fine_samples.append((cand_unwrapped, s_m, cert, flight))
 
         for _ in range(4):
             if not fine_samples:
@@ -2015,7 +2140,7 @@ def choose_informed_shot(
                         direct_hit_count += 1
                     cost = max(0.0, r.miss - PLAYER_RADIUS) + speed * 0.1 + r.flight_frames * 0.005
                     corridors.append((r.miss > PLAYER_RADIUS, cost, speed, candidates[i], r.target_index, r.slingshots, r.flight_frames))
-            if s_idx >= 3 and direct_hit_count >= 4:
+            if s_idx >= 2 and direct_hit_count >= 4:
                 break
 
         if not corridors:
@@ -2027,7 +2152,7 @@ def choose_informed_shot(
             return None
 
         corridors.sort()
-        max_finalists = 7 if req_slingshots > 0 else 5
+        max_finalists = 5 if req_slingshots > 0 else 4
         finalists: list[tuple[bool, float, float, float, int, int, float]] = []
         for c in corridors:
             if all(c[4] != f[4] for f in finalists):
@@ -2183,7 +2308,9 @@ def choose_informed_shot(
                 cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, focus_tidx, win_s)
                 if best_exact is None or cand_e < best_exact:
                     best_exact = cand_e
-                if win_miss <= 1.2:
+                if win_miss <= 0.8:
+                    break
+                if win_miss <= 1.4 and win_f <= 450.0:
                     break
 
         if best_exact is not None:
