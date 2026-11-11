@@ -59,6 +59,7 @@ class BotOutcome:
     name: str
     points: int
     kills: int
+    deaths: int
     aims: int
     speed_min: float
     speed_max: float
@@ -94,7 +95,7 @@ def prepare_test_server(source: Path, destination: Path, bonus_frames: int) -> N
     score_probe = (
         "int awarded = player[p2].extrapoints + 1;\n"
         "      player[p].kills += awarded;\n"
-        '      printf("BOTTEST_SCORE %s %d %d\\n", player[p].name, awarded, player[p].kills);'
+        '      printf("BOTTEST_SCORE %s %d %d %s\\n", player[p].name, awarded, player[p].kills, player[p2].name);'
     )
     bonus_line = "p->extrapoints = p->framesalive/1024;"
     planet_line = 'printf("pmin: %.2lf pmax: %.2lf (%d tries)\\n", pmin, pmax, tries);'
@@ -180,9 +181,15 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
     server_output = server.text()
     points: dict[str, int] = {}
     kills: dict[str, int] = {}
-    for name, award, _ in re.findall(r"BOTTEST_SCORE (\S+) (\d+) (\d+)", server_output):
-        points[name] = points.get(name, 0) + int(award)
+    deaths: dict[str, int] = {}
+    for match in re.finditer(r"BOTTEST_SCORE (\S+) (\d+) (\d+)(?: (\S+))?", server_output):
+        name = match.group(1)
+        award = int(match.group(2))
+        victim = match.group(4)
+        points[name] = points.get(name, 0) + award
         kills[name] = kills.get(name, 0) + 1
+        if victim:
+            deaths[victim] = deaths.get(victim, 0) + 1
     bot_outcomes: list[BotOutcome] = []
     for name, output in outputs:
         speed_angles = re.findall(r"aiming with .* at speed=([0-9.]+), angle=([-0-9.]+)", output)
@@ -198,6 +205,7 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
                 name,
                 points.get(name, 0),
                 kills.get(name, 0),
+                deaths.get(name, 0),
                 output.count("aiming with"),
                 min(speeds, default=0.0),
                 max(speeds, default=0.0),
@@ -278,12 +286,12 @@ def main() -> int:
     failed = False
     for result in outcomes:
         print(f"{result.variant.value}: {len(result.bots)} isolated bots; observed {result.planet_layouts} layouts")
-        print("  bot             points  kills  aims  speed-range  angle-range  traces  regions  errors resets shots adjusts")
+        print("  bot             points  kills deaths  aims  speed-range  angle-range  traces  regions  errors resets shots adjusts")
         for bot in result.bots:
             speed_range = f"{bot.speed_min:.0f}-{bot.speed_max:.0f}" if bot.aims else "-"
             angle_range = f"{bot.angle_min:.0f}-{bot.angle_max:.0f}" if bot.aims else "-"
             print(
-                f"  {bot.name:<15} {bot.points:>6} {bot.kills:>6} {bot.aims:>5} "
+                f"  {bot.name:<15} {bot.points:>6} {bot.kills:>6} {bot.deaths:>6} {bot.aims:>5} "
                 f"{speed_range:>12} {angle_range:>12} {bot.paths:>7} "
                 f"{bot.planet_regions:>8} {bot.failures:>7} {bot.resets:>6} {bot.accepted_shots:>5} {bot.feedback_corrections:>7}"
             )
