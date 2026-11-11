@@ -113,6 +113,9 @@ class GravityField:
     residual_cache: dict[tuple[int, int], tuple[float, float, float]] = field(default_factory=dict)
     _residual_cells: dict[tuple[int, int], tuple[float, float, float, int]] = field(default_factory=dict)
     _residual_version: int = -1
+    _cached_residuals_list: list[tuple[float, float, float, float, float, int]] | None = None
+    _cached_residuals_samples: int = -1
+    _cached_residuals_version: int = -1
 
     # ── Physical planet model ────────────────────────────────────────────────
     def planet_tuple(self) -> tuple[tuple[float, float, float, float], ...]:
@@ -128,11 +131,20 @@ class GravityField:
 
     def cell_residuals_list(self) -> list[tuple[float, float, float, float, float, int]]:
         """Return (center_x, center_y, rx, ry, reliability, count) for all observed cells."""
+        if (
+            self._cached_residuals_list is not None
+            and self._cached_residuals_samples == self.samples
+            and self._cached_residuals_version == self.planet_version
+        ):
+            return self._cached_residuals_list
         out: list[tuple[float, float, float, float, float, int]] = []
         for key, sample in self.cells.items():
             if sample.count > 0:
                 rx, ry, rel = self._cell_residual(key, sample)
                 out.append((sample.center_x, sample.center_y, rx, ry, rel, sample.count))
+        self._cached_residuals_list = out
+        self._cached_residuals_samples = self.samples
+        self._cached_residuals_version = self.planet_version
         return out
 
     def _bump_planets(self) -> None:
@@ -761,6 +773,9 @@ class GravityField:
         self.free_space.clear()
         self._cached_planets = None
         self._planet_tuple = None
+        self._cached_residuals_list = None
+        self._cached_residuals_samples = -1
+        self._cached_residuals_version = -1
         self.planet_version += 1
 
     def obstacles(self, player_positions: tuple[Point, ...] = ()) -> tuple[tuple[float, float, float], ...]:
