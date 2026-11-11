@@ -2210,8 +2210,8 @@ def choose_informed_shot(
             if req_slingshots > 0 and max(speeds) < 30.0:
                 return None
             if best_safe_slingshot is not None:
-                s_cnt, neg_spd, s_ang, s_idx = best_safe_slingshot
-                return ShotPlan(s_ang % 360.0, -neg_spd, False, context.enemies[s_idx], max(0, s_cnt))
+                s_cnt, safe_spd, s_ang, s_idx = best_safe_slingshot
+                return ShotPlan(s_ang % 360.0, abs(safe_spd), False, context.enemies[s_idx], max(0, s_cnt))
             return None
 
         corridors.sort()
