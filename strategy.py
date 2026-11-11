@@ -61,6 +61,7 @@ class ShotPlan:
     learned_field: bool
     target: Point
     slingshots: int = 0
+    flight_frames: float = 0.0
 
 
 # ── Optional C Batch Trajectory Accelerator (via standard library ctypes) ────
@@ -1649,7 +1650,7 @@ def choose_hidden_shot(
                 if is_hit_cand:
                     direct_hit_count += 1
                 choices.append((not is_hit_cand, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
-            if direct_hit_count >= 3:
+            if direct_hit_count >= 2:
                 break
     else:
         for speed in eval_speeds:
@@ -2139,15 +2140,17 @@ def choose_informed_shot(
         context = AimContext(context.origin, context.enemies, context.shot_number, req_slingshots)
 
     speeds = _available_speeds(energy)
-    if not speeds or (req_slingshots == 0 and max(speeds) < 10.0):
+    if not speeds or max(speeds) < 10.0:
         return None
 
     if req_slingshots > 0:
-        # Medium-high speeds (20, 15, 30) deflect around planets while arriving fast
-        ordered_speeds = tuple(s for s in (20.0, 15.0, 30.0, 10.0, 5.0, 40.0) if s in speeds) or speeds
+        # Fast speeds (20, 15, 10) deflect around planets while arriving fast
+        ordered_speeds = tuple(s for s in (20.0, 15.0, 10.0) if s in speeds)
+        if not ordered_speeds:
+            return None
     else:
         # High speeds arrive in 1-2s, preventing targets from dodging or dying before bullet arrives
-        ordered_speeds = tuple(s for s in (30.0, 20.0, 40.0, 15.0, 10.0, 5.0) if s in speeds) or speeds
+        ordered_speeds = tuple(s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds) or speeds
 
     candidates = _candidate_angles(context, planets, req_slingshots)
     ox, oy = context.origin.x, context.origin.y
@@ -2170,7 +2173,7 @@ def choose_informed_shot(
         corridors: list[tuple[bool, float, float, float, int, int, float]] = []
         best_safe_slingshot: tuple[int, float, float, int] | None = None
         direct_hit_count = 0
-        ff_weight = 0.02 if req_slingshots > 0 else 0.05
+        ff_weight = 0.05 if req_slingshots > 0 else 0.05
 
         for s_idx, speed in enumerate(ordered_speeds):
             max_f = float(_planning_frames(ShotTrajectory(context, speed)))
@@ -2209,7 +2212,7 @@ def choose_informed_shot(
                         direct_hit_count += 1
                     cost = max(0.0, r.miss - PLAYER_RADIUS) + (50.0 - speed) * 0.02 + r.flight_frames * ff_weight
                     corridors.append((r.miss > PLAYER_RADIUS, cost, speed, candidates[i], r.target_index, r.slingshots, r.flight_frames))
-            if direct_hit_count >= 3:
+            if direct_hit_count >= 2:
                 break
 
         if not corridors:
@@ -2376,19 +2379,21 @@ def choose_informed_shot(
                 samples.sort(key=lambda s: s[2])
                 win_ang, _, win_miss, win_s, win_f = samples[0]
                 cost = max(0.0, win_miss - PLAYER_RADIUS) + 0.25 * min(win_miss, PLAYER_RADIUS) + (50.0 - spd) * 0.02 + win_f * ff_weight
-                cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, focus_tidx, win_s)
+                cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, focus_tidx, win_s, win_f)
                 if best_exact is None or cand_e < best_exact:
                     best_exact = cand_e
-                if win_miss <= 0.8:
-                    break
-                if win_miss <= 1.4 and win_f <= 450.0:
+                if win_miss <= 0.8 and win_f <= 300.0:
                     break
 
         if best_exact is not None:
-            _, _, spd, ang, tidx, s_cnt = best_exact
-            return ShotPlan(ang % 360.0, spd, False, context.enemies[tidx], s_cnt)
+            is_miss, _, spd, ang, tidx, s_cnt, f_f = best_exact
+            if req_slingshots > 0 and is_miss:
+                return None
+            return ShotPlan(ang % 360.0, spd, False, context.enemies[tidx], s_cnt, f_f)
+        if req_slingshots > 0:
+            return None
         top_c = corridors[0]
-        return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5])
+        return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5], top_c[6])
 
     # Pure-Python fallback
     choices = [

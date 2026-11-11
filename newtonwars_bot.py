@@ -253,7 +253,7 @@ def run(options: Options) -> None:
         started = False
         active_shot: tuple[float, float] | None = None
         active_attempt: tuple[AimContext, ShotPlan, int | None, int] | None = None
-        last_aimed_target: Point | None = None
+        last_aimed_target: Point | None = None; in_flight_targets: dict[int, float] = {}
         joined = False
         position_reset_done = False
         shot_number = 0
@@ -314,11 +314,11 @@ def run(options: Options) -> None:
                     if previous is not None and math.hypot(previous.x - x, previous.y - y) > 1.0:
                         position_changes[player_id] = position
                         move_generations[player_id] = move_generations.get(player_id, 0) + 1
-                        feedback.discard_position(previous)
+                        feedback.discard_position(previous); in_flight_targets.pop(player_id, None)
                         if player_id == own_id:
                             # We were killed and respawned: any shot previously in flight was terminated or
                             # overwritten by debris on the server. Unlock started immediately so we don't stall!
-                            started = False
+                            started = False; in_flight_targets.clear()
                             active_shot = None
                             active_attempt = None
                             pending_context = None
@@ -336,7 +336,7 @@ def run(options: Options) -> None:
                         if visualizer is not None:
                             visualizer.clear()
                         spawn_points.update(position_changes.values())
-                        started = False
+                        started = False; in_flight_targets.clear()
                         active_shot = None
                         active_attempt = None
                         shot_number = 0
@@ -359,7 +359,7 @@ def run(options: Options) -> None:
                     launches_seen += 1
                     dbg(f"player {player_id} shot begin: speed={speed:.1f}, angle={angle:.2f}°")
                     if player_id == own_id and speed >= 5.0:
-                        print(f"shot accepted: speed={speed:.1f}, angle={angle:.2f}°", flush=True)
+                        print(f"shot accepted: speed={speed:.1f}, angle={angle:.2f}°", flush=True); started = False if informed else started
                 case 6:
                     angle, speed, count = DOUBLE_HEADER.unpack(read_exact(connection, DOUBLE_HEADER.size))
                     raw_path = read_exact(connection, count * FLOATS.size)
@@ -538,7 +538,7 @@ def run(options: Options) -> None:
                                 energy_retry_at = time.monotonic() + 0.25
                             else:
                                 if use_planets:
-                                    active_attempt = None
+                                    active_attempt = None; tpid = next((pid for pid, pt in players.items() if pid != own_id and math.hypot(pt.x - plan.target.x, pt.y - plan.target.y) <= PLAYER_RADIUS), None); (in_flight_targets.__setitem__(tpid, time.monotonic() + max(4.0, plan.flight_frames / 35.0)) if tpid is not None else None)
                                 else:
                                     if not engaged:
                                         corrected = feedback.correct(pending_context, plan, obstacles, gravity)
@@ -586,7 +586,7 @@ def run(options: Options) -> None:
                         move_generations.clear()
                         if visualizer is not None:
                             visualizer.clear()
-                        started = False
+                        started = False; in_flight_targets.clear()
                         active_shot = None
                         active_attempt = None
                         shot_number = 0
@@ -605,7 +605,10 @@ def run(options: Options) -> None:
 
             if own_id is None or own_id not in players or started:
                 continue
-            enemies = tuple(point for pid, point in players.items() if pid != own_id)
+            now_m = time.monotonic()
+            in_flight_targets = {pid: t for pid, t in in_flight_targets.items() if t > now_m and pid in players}
+            unengaged = tuple(point for pid, point in players.items() if pid != own_id and pid not in in_flight_targets)
+            enemies = unengaged
             if not enemies:
                 pending_context = None
                 energy_request_pending = False
