@@ -1546,7 +1546,7 @@ def choose_hidden_shot(
     min_distance = min(distances) if distances else 0.0
     max_distance = max(distances) if distances else 0.0
 
-    if min_distance > 200.0 and max(speeds) < 10.0:
+    if min_distance > 100.0 and max(speeds) < 10.0:
         return None
 
     if min_slingshots > 0:
@@ -1810,8 +1810,8 @@ def choose_hidden_shot(
 
     stage2_winners.sort(key=_corridor_rank)
 
-    # Stage 3: High-precision dt=0.08 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
-    fine_dt = 0.08 if _FASTSIM is not None else 0.5
+    # Stage 3: High-precision dt=0.04 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
+    fine_dt = 0.04 if _FASTSIM is not None else 0.5
     best_overall: tuple[bool, float, float, float, int, int] | None = None
     for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:3]:
         if best_overall is not None and not best_overall[0]:
@@ -2322,7 +2322,7 @@ def choose_informed_shot(
                 if not samples:
                     break
                 samples.sort(key=lambda s: s[2])
-                if samples[0][2] <= 0.04:
+                if samples[0][2] <= 1.5:
                     break
                 pos = [s for s in samples if s[1] > 0.0]
                 neg = [s for s in samples if s[1] < 0.0]
