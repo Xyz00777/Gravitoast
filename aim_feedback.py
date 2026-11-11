@@ -23,9 +23,9 @@ ATTEMPT_MEMORY: Final = 16
 FEEDBACK_MATCH_RADIUS: Final = 0.6
 ANGLE_MATCH_RADIUS: Final = 0.5
 SECANT_MAX_STEP: Final = 2.0
-ENGAGE_RADIUS: Final = 45.0
+ENGAGE_RADIUS: Final = 18.0
 """A measured own-shot miss within this distance locks the bot onto that target and speed."""
-ENGAGE_MAX_STALL: Final = 6
+ENGAGE_MAX_STALL: Final = 3
 """Consecutive non-improving shots before an engagement is abandoned."""
 ENGAGE_MAX_STEP: Final = 2.5
 ENGAGE_HISTORY: Final = 10
@@ -279,6 +279,9 @@ class AimFeedback:
         key = self.engaged_key(context)
         if key is None:
             return None, False
+        best = self.best_outcome.get(key)
+        if key.speed < 15.0 and energy >= 21.0 and (best is None or best.distance > 8.0):
+            return None, False
         if key.speed + reserve > energy:
             return None, True
         angle = self._engage_angle(key, gravity, obstacles, context.min_slingshots)
@@ -530,7 +533,9 @@ class AimFeedback:
             cap_r = r * math.sqrt(1.0 + (r * r) / (5.0 * spd_sq)) + 4.0
             r_sq = cap_r * cap_r
             u = ((ox - origin.x) * ray_dx + (oy - origin.y) * ray_dy) / seg_sq
-            frac = 0.0 if u <= 0.0 else (1.0 if u >= 1.0 else u)
+            if u <= 0.0:
+                continue
+            frac = min(1.0, u)
             if (origin.x + frac * ray_dx - ox) ** 2 + (origin.y + frac * ray_dy - oy) ** 2 <= r_sq:
                 return True
         return False

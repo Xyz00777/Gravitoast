@@ -611,8 +611,16 @@ void eval_hidden_batch(
                     d_obs_sq = cx_o*cx_o + cy_o*cy_o;
                 }
                 if (d_obs_sq <= obr_sq[o]) {
-                    hit_obs = 1;
-                    break;
+                    double src_to_obs = (ox - obx[o])*(ox - obx[o]) + (oy - oby[o])*(oy - oby[o]);
+                    if (src_to_obs <= obr_sq[o] + 0.5) {
+                        if (d_obs_sq < src_to_obs - 4.0) {
+                            hit_obs = 1;
+                            break;
+                        }
+                    } else {
+                        hit_obs = 1;
+                        break;
+                    }
                 }
                 double graze_r = obr[o] + 3.0;
                 if (d_obs_sq <= graze_r * graze_r) {
@@ -1067,8 +1075,9 @@ def _exploration_shot(
 ) -> ShotPlan:
     min_slingshots = context.min_slingshots
     ordered = sorted(context.enemies, key=lambda enemy: math.hypot(enemy.x - context.origin.x, enemy.y - context.origin.y))
-    enemy_index = context.shot_number % len(ordered)
-    rotated_enemies = ordered[enemy_index:] + ordered[:enemy_index]
+    target_pool = ordered[:min(3, len(ordered))] if min_slingshots == 0 else ordered
+    enemy_index = context.shot_number % len(target_pool)
+    rotated_enemies = target_pool[enemy_index:] + target_pool[:enemy_index]
     target = rotated_enemies[0]
     origin_x, origin_y = context.origin.x, context.origin.y
     bearing = math.degrees(math.atan2(origin_y - target.y, target.x - origin_x))
@@ -1078,11 +1087,11 @@ def _exploration_shot(
         # fire grazing probes at wide angles to discover planet gravity wells safely.
         offsets = (-22.0, 22.0, -35.0, 35.0, -50.0, 50.0, -68.0, 68.0, -90.0, 90.0, -115.0, 115.0, -145.0, 145.0, 180.0)
     else:
-        offsets = (0.0, -12.0, 12.0, -24.0, 24.0, -38.0, 38.0, -55.0, 55.0, -75.0, 75.0, -100.0, 100.0, -130.0, 130.0)
+        offsets = (0.0, -1.8, 1.8, -3.8, 3.8, -6.5, 6.5, -10.0, 10.0, -15.0, 15.0, -22.0, 22.0, -32.0, 32.0)
     offset_index = context.shot_number % 7
     rotated_offsets = offsets[offset_index:7] + offsets[:offset_index] + offsets[7:]
 
-    candidate_speeds = [s for s in (10.0, 15.0, 20.0, 5.0) if s in speeds] or [speeds[-1]]
+    candidate_speeds = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds] or [speeds[-1]]
     sim_obstacles = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
     enemy_bearings = tuple(math.degrees(math.atan2(origin_y - e.y, e.x - origin_x)) % 360.0 for e in context.enemies)
@@ -1118,7 +1127,9 @@ def _exploration_shot(
                         min_obstacle_clearance = min(min_obstacle_clearance, math.sqrt(d_sq) - cap_r)
                         continue
                     u = ((ox - origin_x) * ray_dx + (oy - origin_y) * ray_dy) / seg_sq
-                    frac = 0.0 if u <= 0.0 else (1.0 if u >= 1.0 else u)
+                    if u <= 0.0:
+                        continue
+                    frac = min(1.0, u)
                     d_sq = (origin_x + frac * ray_dx - ox) ** 2 + (origin_y + frac * ray_dy - oy) ** 2
                     if d_sq <= r_sq:
                         clear = False
@@ -1517,7 +1528,7 @@ def choose_hidden_shot(
         preferred = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
     elif max_distance < 550.0:
-        preferred = [s for s in (20.0, 30.0, 15.0, 40.0, 10.0) if s in speeds]
+        preferred = [s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
     elif min_distance < 450.0:
         preferred = [s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds]
@@ -1542,7 +1553,8 @@ def choose_hidden_shot(
         ex = D_NE(*(e[0] for e in enemy_coords))
         ey = D_NE(*(e[1] for e in enemy_coords))
 
-        for speed in eval_speeds:
+        direct_hit_count = 0
+        for s_idx, speed in enumerate(eval_speeds):
             blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
             valid_angs = [
                 angle
@@ -1601,9 +1613,20 @@ def choose_hidden_shot(
                     engaged_target is not None
                     and math.hypot(target_pt.x - engaged_target.x, target_pt.y - engaged_target.y) <= PLAYER_RADIUS
                 )
-                engagement_bonus = 8.0 if is_engaged else 0.0
-                cost = r.miss + 16.0 * (1.0 - r.confidence) + (50.0 - speed) * 0.02 + r.flight_frames * 0.06 - engagement_bonus
-                choices.append((r.miss > PLAYER_RADIUS, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
+                engagement_bonus = 6.0 if is_engaged else 0.0
+                speed_scale = 18.0 / max(10.0, speed)
+                uncertainty = 18.0 * (1.0 - r.confidence) * speed_scale
+                speed_penalty = (40.0 - speed) * 0.08
+                flight_penalty = r.flight_frames * 0.07
+                dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
+                dist_penalty = (dist_to_target / 100.0) * 0.35 * (1.0 - r.confidence)
+                cost = r.miss + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus
+                is_hit_cand = (r.miss <= PLAYER_RADIUS) and (r.confidence >= 0.70 or speed >= 25.0)
+                if is_hit_cand:
+                    direct_hit_count += 1
+                choices.append((not is_hit_cand, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
+            if s_idx >= 2 and direct_hit_count >= 4:
+                break
     else:
         for speed in eval_speeds:
             blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
@@ -1627,10 +1650,15 @@ def choose_hidden_shot(
                     engaged_target is not None
                     and math.hypot(target_pt.x - engaged_target.x, target_pt.y - engaged_target.y) <= PLAYER_RADIUS
                 )
-                engagement_bonus = 8.0 if is_engaged else 0.0
+                engagement_bonus = 6.0 if is_engaged else 0.0
                 flight_time = steps * coarse_dt
-                cost = miss + 16.0 * (1.0 - confidence) + (50.0 - speed) * 0.02 + flight_time * 0.06 - engagement_bonus
-                choices.append((miss > PLAYER_RADIUS, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
+                speed_scale = 18.0 / max(10.0, speed)
+                uncertainty = 18.0 * (1.0 - confidence) * speed_scale
+                speed_penalty = (40.0 - speed) * 0.08
+                flight_penalty = flight_time * 0.07
+                cost = miss + uncertainty + speed_penalty + flight_penalty - engagement_bonus
+                is_hit_cand = (miss <= PLAYER_RADIUS) and (confidence >= 0.70 or speed >= 25.0)
+                choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
         if max(speeds) < (15.0 if min_slingshots > 0 else 10.0) and obstacles:
@@ -1744,13 +1772,17 @@ def choose_hidden_shot(
     def _corridor_rank(item: tuple[float, float, float, float, int, int, list[tuple[float, float]]]) -> tuple[bool, float]:
         a_miss, cert, flight, spd, idx, _, _ = item
         t_pt = context.enemies[idx]
-        eng = 12.0 if (engaged_target is not None and math.hypot(t_pt.x - engaged_target.x, t_pt.y - engaged_target.y) <= PLAYER_RADIUS) else 0.0
-        return (a_miss > PLAYER_RADIUS + 4.0, a_miss + 16.0 * (1.0 - cert) + (50.0 - spd) * 0.02 + flight * 0.06 - eng)
+        eng = 8.0 if (engaged_target is not None and math.hypot(t_pt.x - engaged_target.x, t_pt.y - engaged_target.y) <= PLAYER_RADIUS) else 0.0
+        spd_scale = 18.0 / max(10.0, spd)
+        unc = 18.0 * (1.0 - cert) * spd_scale
+        spd_pen = (40.0 - spd) * 0.08
+        is_hit = (a_miss <= PLAYER_RADIUS + 1.0) and (cert >= 0.65 or spd >= 20.0)
+        return (not is_hit, a_miss + unc + spd_pen + flight * 0.07 - eng)
 
     stage2_winners.sort(key=_corridor_rank)
 
-    # Stage 3: High-precision dt=0.25 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
-    fine_dt = 0.25 if _FASTSIM is not None else 0.5
+    # Stage 3: High-precision dt=0.04 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
+    fine_dt = 0.04 if _FASTSIM is not None else 0.5
     best_overall: tuple[bool, float, float, float, int, int] | None = None
     for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:3]:
         if best_overall is not None and not best_overall[0]:
@@ -1873,12 +1905,15 @@ def choose_hidden_shot(
             best_miss = a_miss
             best_ang = center_ang % 360.0
 
+        spd_scale = 18.0 / max(10.0, speed)
+        unc = 18.0 * (1.0 - best_cert) * spd_scale
+        spd_pen = (40.0 - speed) * 0.08
         cost = (
             max(0.0, best_miss - PLAYER_RADIUS)
             + 0.35 * min(best_miss, PLAYER_RADIUS)
-            + 16.0 * (1.0 - best_cert)
-            + (50.0 - speed) * 0.02
-            + best_flight * 0.06
+            + unc
+            + spd_pen
+            + best_flight * 0.07
             - engagement_bonus
         )
         cand_tuple = (best_miss > PLAYER_RADIUS, cost, speed, best_ang, index, s2_slingshots)

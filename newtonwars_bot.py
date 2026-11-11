@@ -294,7 +294,7 @@ def run(options: Options) -> None:
                     send(b"u\n")
                     energy_request_pending = True
                     waiting_for_energy = False
-                    energy_retry_at = time.monotonic() + 1.0
+                    energy_retry_at = time.monotonic() + 0.25
                     continue
             message_type, player_id = HEADER.unpack(read_exact(connection, HEADER.size))
             if message_type != 3:
@@ -454,7 +454,7 @@ def run(options: Options) -> None:
                                 if 0.0 <= end.x <= 1885.0 and 0.0 <= end.y <= 1060.0:
                                     if all(math.hypot(end.x - p.x, end.y - p.y) > 12.0 for p in players.values()):
                                         is_crashed = True
-                                        if feedback.is_exhausted(ShotKey.for_plan(context, plan)):
+                                        if True:  # clear target bias on crash so bot targets open corridors
                                             last_aimed_target = None
 
                             if visualizer is not None:
@@ -535,7 +535,7 @@ def run(options: Options) -> None:
                             planning_ms = (time.monotonic() - planning_started) * 1000.0
                             if plan is None:
                                 waiting_for_energy = True
-                                energy_retry_at = time.monotonic() + 1.0
+                                energy_retry_at = time.monotonic() + 0.25
                             else:
                                 if use_planets:
                                     active_attempt = None

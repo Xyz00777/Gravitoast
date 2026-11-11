@@ -781,15 +781,17 @@ class GravityField:
     def obstacles(self, player_positions: tuple[Point, ...] = ()) -> tuple[tuple[float, float, float], ...]:
         """Return inferred planet obstacles as (x, y, radius) spheres with safety margin to avoid."""
         regions = self.planet_regions(player_positions)
-        return tuple(
-            (
-                region.x,
-                region.y,
-                region.radius + (6.0 if region.hits <= 1 else (4.5 if region.hits == 2 else 3.5)),
-            )
-            for region in regions
-            if all(math.hypot(region.x - player.x, region.y - player.y) > PLANET_PLAYER_CLEARANCE for player in player_positions)
-        )
+        result: list[tuple[float, float, float]] = []
+        for region in regions:
+            margin = 6.0 if region.hits <= 1 else (4.5 if region.hits == 2 else 3.5)
+            r_obs = region.radius + margin
+            min_p_dist = min((math.hypot(region.x - p.x, region.y - p.y) for p in player_positions), default=math.inf)
+            if min_p_dist <= region.radius - 2.0:
+                continue
+            if min_p_dist < r_obs + 2.0:
+                r_obs = max(region.radius, min_p_dist - 2.0)
+            result.append((region.x, region.y, r_obs))
+        return tuple(result)
 
     def planet_regions(self, player_positions: tuple[Point, ...] = ()) -> tuple[PlanetRegion, ...]:
         """Correlate physical collision clusters, free-space flight paths, and residual gravity rays into planets."""
