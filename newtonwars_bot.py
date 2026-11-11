@@ -231,7 +231,7 @@ def run(options: Options) -> None:
         read_welcome(connection); send(f"n {options.name}\n".encode())
         read_welcome(connection)
         send(b"b 9\n")
-        while (pk := connection.recv(1, socket.MSG_PEEK)) in (b">", b" ", b"\r", b"\n"): connection.recv(1)
+        while connection.recv(4, socket.MSG_PEEK) != b"\x01\x00\x00\x00": (time.sleep(0.001) if (pk := connection.recv(4, socket.MSG_PEEK)) and b"\x01\x00\x00\x00".startswith(pk) else connection.recv(1))
         if options.name_animation is not None or options.name_animation_frames is not None:
             interval = options.name_animation_interval or name_animation_interval(options.host, options.port)
             frames = name_animation_frames(options.name, options.name_animation, options.name_animation_frames)
@@ -257,7 +257,7 @@ def run(options: Options) -> None:
         joined = False
         position_reset_done = False
         shot_number = 0
-        shot_started_at = 0.0; max_shot_duration = 3.0
+        shot_started_at = 0.0
         pending_context: AimContext | None = None
         energy_request_pending = False
         waiting_for_energy = False
@@ -280,7 +280,7 @@ def run(options: Options) -> None:
 
         while True:
             now = time.monotonic()
-            if started and shot_started_at > 0.0 and now - shot_started_at > max_shot_duration:
+            if started and shot_started_at > 0.0 and now - shot_started_at > 12.0:
                 dbg(f"shot in flight timed out after {now - shot_started_at:.1f}s without server completion; unlocking")
                 started = False
                 active_shot = None
@@ -390,7 +390,7 @@ def run(options: Options) -> None:
                             f"{gravity.coverage} cells, {len(reported_regions)} regions, {launches_seen} launches",
                             flush=True,
                         )
-                    if player_id == own_id and active_shot is not None and math.isclose(angle, active_shot[0], abs_tol=0.2) and math.isclose(speed, active_shot[1], abs_tol=0.2):
+                    if player_id == own_id and active_shot is not None and math.isclose(angle, active_shot[0], abs_tol=1e-4) and math.isclose(speed, active_shot[1], abs_tol=1e-4):
                         is_hit = False
                         is_crashed = False
                         observed_dist = None
@@ -562,7 +562,7 @@ def run(options: Options) -> None:
                                     )
                                 send(f"v {plan.speed:.8f}\n{plan.angle:.8f}\n".encode())
                                 started = True
-                                shot_started_at = time.monotonic(); max_shot_duration = max(1.8, min(4.8, math.hypot(plan.target.x - players[own_id].x, plan.target.y - players[own_id].y) / (plan.speed * 25.0) + 0.6))
+                                shot_started_at = time.monotonic()
                                 active_shot = (plan.angle, plan.speed)
                                 pending_context = None
                                 waiting_for_energy = False
@@ -601,7 +601,7 @@ def run(options: Options) -> None:
                     planets = new_planets
                     informed = True
                 case other:
-                    if other not in (168632382, 1701736294, 0x0A0D223E, 73790): raise ConnectionError(f"unknown server message type {other}")
+                    if other not in (168632382, 1701736294, 0x0A0D223E, 73790, 1634300500): raise ConnectionError(f"unknown server message type {other}")
 
             if own_id is None or own_id not in players or started:
                 continue
