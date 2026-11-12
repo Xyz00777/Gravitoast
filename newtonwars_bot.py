@@ -538,7 +538,7 @@ def run(options: Options) -> None:
                                 energy_retry_at = time.monotonic() + 0.25
                             else:
                                 if use_planets:
-                                    active_attempt = None; tpid = next((pid for pid, pt in players.items() if pid != own_id and math.hypot(pt.x - plan.target.x, pt.y - plan.target.y) <= PLAYER_RADIUS), None); (in_flight_targets.__setitem__(tpid, time.monotonic() + max(4.0, plan.flight_frames / 35.0)) if tpid is not None else None)
+                                    active_attempt = None; tpid = next((pid for pid, pt in players.items() if pid != own_id and math.hypot(pt.x - plan.target.x, pt.y - plan.target.y) <= PLAYER_RADIUS), None); (in_flight_targets.__setitem__(tpid, time.monotonic() + max(1.0, plan.flight_frames / 40.0)) if tpid is not None else None)
                                 else:
                                     if not engaged:
                                         corrected = feedback.correct(pending_context, plan, obstacles, gravity)
@@ -608,7 +608,7 @@ def run(options: Options) -> None:
             now_m = time.monotonic()
             in_flight_targets = {pid: t for pid, t in in_flight_targets.items() if t > now_m and pid in players}
             unengaged = tuple(point for pid, point in players.items() if pid != own_id and pid not in in_flight_targets)
-            enemies = unengaged
+            enemies = unengaged if unengaged else tuple(point for pid, point in players.items() if pid != own_id)
             if not enemies:
                 pending_context = None
                 energy_request_pending = False

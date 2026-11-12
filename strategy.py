@@ -110,9 +110,9 @@ static void ensure_informed_grid(int n_planets, const double* px, const double* 
     int n_pad = (n_planets + 3) & ~3;
     for (int i = 0; i < n_planets; ++i) {
         l_px[i] = px[i]; l_py[i] = py[i]; l_pm[i] = pm[i];
-        double cr = pr[i] + 34.0;
+        double cr = pr[i] + 90.0;
         l_close_sq[i] = cr * cr;
-        double fr = pr[i] + 78.0;
+        double fr = pr[i] + 90.0;
         l_flyby_sq[i] = fr * fr;
     }
     for (int gy = 0; gy < INF_GH; ++gy) {
@@ -174,9 +174,9 @@ void eval_informed_batch(
         l_pr[i] = pr[i];
         l_pr_sq[i] = pr_sq[i];
         l_pm[i] = pm[i];
-        double fr = pr[i] + 65.0;
+        double fr = pr[i] + 90.0;
         l_fly_sq[i] = fr * fr;
-        double cr = pr[i] + 24.0;
+        double cr = pr[i] + 90.0;
         l_close_sq[i] = cr * cr;
     }
 
@@ -1044,8 +1044,8 @@ def _candidate_angles(
     """Generate dense full-circle candidate angles plus planet-limb gravitational slingshot tangents."""
     ox, oy = context.origin.x, context.origin.y
     if _FASTSIM is not None:
-        step_deg = 0.35 if min_slingshots > 0 else 0.50
-        bin_size = 0.18 if min_slingshots > 0 else 0.30
+        step_deg = 0.08 if min_slingshots >= 4 else (0.10 if min_slingshots == 3 else (0.15 if min_slingshots >= 2 else 0.35))
+        bin_size = 0.04 if min_slingshots >= 4 else (0.05 if min_slingshots == 3 else (0.07 if min_slingshots >= 2 else 0.18))
     else:
         step_deg = 1.5 if min_slingshots > 0 else 3.0
         bin_size = 0.8 if min_slingshots > 0 else 1.5
@@ -2140,13 +2140,15 @@ def choose_informed_shot(
         context = AimContext(context.origin, context.enemies, context.shot_number, req_slingshots)
 
     speeds = _available_speeds(energy)
-    min_speed = 15.0 if req_slingshots > 0 else 10.0
+    min_speed = 10.0
     if not speeds or max(speeds) < min_speed:
         return None
 
     if req_slingshots > 0:
-        # Fast speeds (20, 15, 10) deflect around planets while arriving fast
-        ordered_speeds = tuple(s for s in (20.0, 15.0, 10.0) if s in speeds)
+        if req_slingshots >= 4:
+            ordered_speeds = tuple(s for s in (10.0, 15.0, 20.0) if s in speeds)
+        else:
+            ordered_speeds = tuple(s for s in (20.0, 15.0, 10.0) if s in speeds)
         if not ordered_speeds:
             return None
     else:
@@ -2177,8 +2179,10 @@ def choose_informed_shot(
         ff_weight = 0.05 if req_slingshots > 0 else 0.05
 
         for s_idx, speed in enumerate(ordered_speeds):
-            max_f = float(_planning_frames(ShotTrajectory(context, speed)))
+            max_f = min(500.0, float(_planning_frames(ShotTrajectory(context, speed)))) if req_slingshots >= 4 else float(_planning_frames(ShotTrajectory(context, speed)))
             res_arr = (_CEvalResult * n_ang)()
+            stage1_dt = 0.50 if req_slingshots >= 4 else 1.0
+            stage1_grid = 0 if req_slingshots >= 3 else 1
             _FASTSIM.eval_informed_batch(
                 ctypes.c_double(ox),
                 ctypes.c_double(oy),
@@ -2195,10 +2199,10 @@ def choose_informed_shot(
                 ctypes.c_int(n_ang),
                 ang_arr,
                 ctypes.c_double(speed),
-                ctypes.c_double(1.0),
+                ctypes.c_double(stage1_dt),
                 ctypes.c_double(max_f),
                 ctypes.c_int(req_slingshots),
-                ctypes.c_int(1),
+                ctypes.c_int(stage1_grid),
                 res_arr,
             )
             miss_cap = 160.0 if req_slingshots > 0 else 90.0
@@ -2213,7 +2217,7 @@ def choose_informed_shot(
                         direct_hit_count += 1
                     cost = max(0.0, r.miss - PLAYER_RADIUS) + (50.0 - speed) * 0.02 + r.flight_frames * ff_weight
                     corridors.append((r.miss > PLAYER_RADIUS, cost, speed, candidates[i], r.target_index, r.slingshots, r.flight_frames))
-            if direct_hit_count >= 2:
+            if direct_hit_count >= 1:
                 break
 
         if not corridors:
@@ -2225,7 +2229,7 @@ def choose_informed_shot(
             return None
 
         corridors.sort()
-        max_finalists = 5 if req_slingshots > 0 else 4
+        max_finalists = 8 if req_slingshots > 0 else 4
         finalists: list[tuple[bool, float, float, float, int, int, float]] = []
         for c in corridors:
             if all(c[4] != f[4] for f in finalists):
@@ -2244,7 +2248,10 @@ def choose_informed_shot(
             + tuple(k * 0.08 for k in range(-18, -5))
             + tuple(k * 0.08 for k in range(6, 19))
         )
-        fine_offs = (0.0, -0.008, 0.008, -0.018, 0.018, -0.032, 0.032, -0.05, 0.05, -0.08, 0.08, -0.12, 0.12)
+        fine_offs = (
+            tuple(k * 0.001 for k in range(-5, 6))
+            + (-0.015, -0.010, -0.007, 0.007, 0.010, 0.015, -0.03, 0.03, -0.06, 0.06, -0.10, 0.10, -0.15, 0.15)
+        )
         nf = len(fine_offs)
 
         for _, _, spd, base_ang, tidx, coarse_s, coarse_f in finalists:
@@ -2392,6 +2399,9 @@ def choose_informed_shot(
                 return None
             return ShotPlan(ang % 360.0, spd, False, context.enemies[tidx], s_cnt, f_f)
         if req_slingshots > 0:
+            if corridors and not corridors[0][0]:
+                top_c = corridors[0]
+                return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5], top_c[6])
             return None
         top_c = corridors[0]
         return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5], top_c[6])
