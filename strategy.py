@@ -10,18 +10,35 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 from gravity import GravityField, Point
+from visible_refinement import (
+    EvaluationInput,
+    EvaluationResult,
+    RefinementRequest,
+    affordable_speed_tiers,
+    constrained_horizon_frames,
+    preserve_seed_angles,
+    refine_wire_speed,
+)
 
 SHOT_SPEEDS: Final = (5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0)
+BATTLEFIELD_W: Final = math.sqrt(2_000_000.0 * 16.0 / 9.0)
+BATTLEFIELD_H: Final = math.sqrt(2_000_000.0 * 9.0 / 16.0)
+ARENA_MARGIN: Final = 500.0
 ENERGY_RESERVE: Final = 0.0
 PLAYER_RADIUS: Final = 4.0
 PLAYER_RADIUS_SQ: Final = 16.0
 EARLY_HIT_RADIUS_SQ: Final = 23.04  # 4.8 ** 2 safety margin against premature enemy hits
 LEARNED_MIN_PATHS: Final = 12
+_WINDOW_BRACKET_OFFSETS: Final[tuple[float, ...]] = (
+    -0.70, -0.48, -0.32, -0.20, -0.12, -0.07, -0.035, -0.015,
+    0.015, 0.035, 0.07, 0.12, 0.20, 0.32, 0.48, 0.70,
+)
 LEARNED_MIN_CONFIDENCE: Final = 0.65
 
 SLINGSHOT_FLYBY_MARGIN: Final = 65.0
@@ -52,6 +69,7 @@ class ShotTrajectory:
     context: AimContext
     speed: float
     timestep: float = 1.0
+    max_frames: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +87,16 @@ class ShotPlan:
 _C_SOURCE: Final = r"""
 #include <math.h>
 #include <string.h>
+#include <fenv.h>
+#if defined(__i386__) || defined(__x86_64__)
+#include <cpuid.h>
+#endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 typedef struct {
     double miss;
@@ -79,6 +107,33 @@ typedef struct {
     int slingshots;
     int max_slingshots;
 } EvalResult;
+
+#define IDENTICAL_REUSE_X_MAX 2385
+#define IDENTICAL_REUSE_Y_MAX 1560
+
+typedef struct {
+    double x, y;
+    double vx, vy;
+    double ax, ay;
+    double t_frame;
+    int near_planet;
+    int left_source;
+    double best_sq;
+    double best_signed_sq;
+    int best_signed_positive;
+    int best_signed_valid;
+    int best_target;
+    double best_frame;
+    int best_slingshots;
+    int slingshots;
+    int active;
+    int finished;
+} GridTrajectoryLane;
+
+static unsigned long long g_grid_trajectory_eval_calls = 0;
+
+void reset_grid_trajectory_eval_calls(void) { g_grid_trajectory_eval_calls = 0; }
+unsigned long long get_grid_trajectory_eval_calls(void) { return g_grid_trajectory_eval_calls; }
 
 #define INF_GW 290
 #define INF_GH 208
@@ -91,26 +146,840 @@ static float g_inf_ay[INF_GW * INF_GH];
 static unsigned long long g_inf_close_mask[INF_GW * INF_GH];
 static unsigned long long g_inf_flyby_mask[INF_GW * INF_GH];
 static int g_inf_valid = 0;
-static double g_inf_sig = 0.0;
+static int g_inf_key_n = 0;
+static double g_inf_key_px[64] = {0.0}, g_inf_key_py[64] = {0.0};
+static double g_inf_key_pr[64] = {0.0}, g_inf_key_pm[64] = {0.0};
+static unsigned long long g_informed_grid_rebuild_calls = 0;
+static unsigned long long g_informed_grid_simd_builder_calls = 0;
 
-static void ensure_informed_grid(int n_planets, const double* px, const double* py, const double* pr, const double* pm) {
-    double sig = n_planets * 1337.0;
-    for (int i = 0; i < n_planets; ++i) {
-        sig += px[i] * (i + 1) + py[i] * (i + 2) * 0.7 + pr[i] * 3.1;
+void reset_informed_grid_rebuild_calls(void) { g_informed_grid_rebuild_calls = 0; }
+unsigned long long get_informed_grid_rebuild_calls(void) { return g_informed_grid_rebuild_calls; }
+void reset_informed_grid_simd_builder_calls(void) { g_informed_grid_simd_builder_calls = 0ULL; }
+unsigned long long get_informed_grid_simd_builder_calls(void) { return g_informed_grid_simd_builder_calls; }
+
+static inline double closest_segment_sq(double x, double y, double sdx, double sdy,
+                                        double seg_sq, double tx, double ty,
+                                        double* dx_out, double* dy_out) {
+    double dx = x - tx, dy = y - ty;
+    if (seg_sq > 0.0) {
+        double u = ((tx - x) * sdx + (ty - y) * sdy) / seg_sq;
+        double frac = u < 0.0 ? 0.0 : (u > 1.0 ? 1.0 : u);
+        dx = x + frac * sdx - tx;
+        dy = y + frac * sdy - ty;
     }
-    if (g_inf_valid && fabs(sig - g_inf_sig) < 1e-6) return;
-    g_inf_sig = sig;
-    g_inf_valid = 1;
+    if (dx_out) *dx_out = dx;
+    if (dy_out) *dy_out = dy;
+    return dx * dx + dy * dy;
+}
 
-    __attribute__((aligned(32))) double l_px[64] = {0};
-    __attribute__((aligned(32))) double l_py[64] = {0};
-    __attribute__((aligned(32))) double l_pm[64] = {0};
+static inline void planet_accel(double x, double y, int n_pad,
+                                const double* px, const double* py,
+                                const double* pm, double min_d2,
+                                double* ax, double* ay,
+                                double* out_dx, double* out_dy,
+                                double* out_d2, double* out_inv_d) {
+    *ax = 0.0;
+    *ay = 0.0;
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128d x_v = _mm_set1_pd(x);
+    const __m128d floor_v = _mm_set1_pd(1e-6);
+    for (; i + 1 < n_pad; i += 2) {
+        __m128d dx_v = _mm_sub_pd(_mm_loadu_pd(px + i), x_v);
+        __m128d dy_v = _mm_sub_pd(_mm_loadu_pd(py + i), _mm_set1_pd(y));
+        __m128d d2_v = _mm_add_pd(_mm_mul_pd(dx_v, dx_v), _mm_mul_pd(dy_v, dy_v));
+        __m128d raw_d2_v = d2_v;
+        if (min_d2 > 0.0) {
+            __m128d clamp_v = _mm_cmplt_pd(d2_v, _mm_set1_pd(min_d2));
+            d2_v = _mm_or_pd(_mm_and_pd(clamp_v, _mm_set1_pd(min_d2)), _mm_andnot_pd(clamp_v, d2_v));
+        }
+        d2_v = _mm_max_pd(d2_v, floor_v);
+        __m128d inv_v = _mm_div_pd(_mm_set1_pd(1.0), _mm_sqrt_pd(d2_v));
+        __m128d f_v = _mm_mul_pd(_mm_loadu_pd(pm + i), inv_v);
+        f_v = _mm_mul_pd(f_v, inv_v);
+        f_v = _mm_mul_pd(f_v, inv_v);
+        double dx_lane[2], dy_lane[2], d2_lane[2], inv_lane[2], f_lane[2];
+        _mm_storeu_pd(dx_lane, dx_v);
+        _mm_storeu_pd(dy_lane, dy_v);
+        _mm_storeu_pd(d2_lane, raw_d2_v);
+        _mm_storeu_pd(inv_lane, inv_v);
+        _mm_storeu_pd(f_lane, f_v);
+        for (int lane = 0; lane < 2; ++lane) {
+            int j = i + lane;
+            if (out_dx) out_dx[j] = dx_lane[lane];
+            if (out_dy) out_dy[j] = dy_lane[lane];
+            if (out_d2) out_d2[j] = d2_lane[lane];
+            if (out_inv_d) out_inv_d[j] = inv_lane[lane];
+            *ax += dx_lane[lane] * f_lane[lane];
+            *ay += dy_lane[lane] * f_lane[lane];
+        }
+    }
+#endif
+    for (; i < n_pad; ++i) {
+        double dx = px[i] - x, dy = py[i] - y;
+        double d2 = dx*dx + dy*dy;
+        if (d2 < min_d2) d2 = min_d2;
+        double floor_d2 = d2 > 1e-6 ? d2 : 1e-6;
+        double inv_d = 1.0 / sqrt(floor_d2);
+        double f = pm[i] * inv_d * inv_d * inv_d;
+        if (out_dx) out_dx[i] = dx;
+        if (out_dy) out_dy[i] = dy;
+        if (out_d2) out_d2[i] = d2;
+        if (out_inv_d) out_inv_d[i] = inv_d;
+        *ax += dx * f;
+        *ay += dy * f;
+    }
+}
+
+static inline void planet_accel_radii(double x, double y, int n_pad,
+                                      const double* px, const double* py,
+                                      const double* pr_sq, const double* pm,
+                                      double* ax, double* ay) {
+    *ax = 0.0;
+    *ay = 0.0;
+    for (int i = 0; i < n_pad; ++i) {
+        double dx = px[i] - x, dy = py[i] - y;
+        double d2 = dx*dx + dy*dy;
+        if (d2 < pr_sq[i]) d2 = pr_sq[i];
+        double inv_d = 1.0 / sqrt(fmax(d2, 1e-6));
+        double f = pm[i] * inv_d * inv_d * inv_d;
+        *ax += dx * f;
+        *ay += dy * f;
+    }
+}
+
+static inline void grid_lane_init(
+    GridTrajectoryLane* lane, double ox, double oy, double angle, double speed,
+    int n_planets, int n_pad, const double* px, const double* py,
+    const double* pm, const double* close_sq, double max_frames
+) {
+    double rad = angle * (3.14159265358979323846 / 180.0);
+    lane->x = ox;
+    lane->y = oy;
+    lane->vx = speed * cos(rad);
+    lane->vy = -speed * sin(rad);
+    lane->ax = 0.0;
+    lane->ay = 0.0;
+    lane->t_frame = 0.0;
+    lane->near_planet = 0;
+    lane->left_source = 0;
+    lane->best_sq = 1e30;
+    lane->best_signed_sq = 0.0;
+    lane->best_signed_positive = 1;
+    lane->best_signed_valid = 0;
+    lane->best_target = 0;
+    lane->best_frame = 1.0;
+    lane->best_slingshots = 0;
+    lane->slingshots = 0;
+    lane->active = max_frames > 0.0;
+    lane->finished = 0;
+    planet_accel(ox, oy, n_pad, px, py, pm, 0.0,
+                 &lane->ax, &lane->ay, NULL, NULL, NULL, NULL);
+    for (int i = 0; i < n_planets; ++i) {
+        double dx = px[i] - ox, dy = py[i] - oy;
+        if (dx * dx + dy * dy <= close_sq[i]) lane->near_planet = 1;
+    }
+}
+
+static inline int informed_update_slingshots(double rx, double ry, double sdx, double sdy,
+                                     double d2, double dx, double dy, double mass,
+                                     double inv_d, double vx, double vy, double dt, double v_sq,
+                                     double* swept, double* bent, int* approached);
+
+static inline void grid_lane_finish_step(
+    GridTrajectoryLane* lane, double ox, double oy, double nx, double ny,
+    double sampled_ax, double sampled_ay, int sampled_eligible, double dt,
+    double arena_xmin, double arena_xmax, double arena_ymin, double arena_ymax,
+    int n_planets, int n_pad, const double* px, const double* py,
+    const double* pr_sq, const double* pm, const double* close_sq,
+    const double* fly_sq, int n_enemies, const double* ex, const double* ey,
+    int min_slingshots, double* swept, double* bent, int* approached,
+    unsigned long long* completed_mask, double max_frames
+) {
+    if (!lane->active || lane->finished) return;
+
+    const double old_x = lane->x, old_y = lane->y;
+    const double sdx = nx - old_x, sdy = ny - old_y;
+    const double seg_sq = sdx * sdx + sdy * sdy;
+    double v_sq = lane->vx * lane->vx + lane->vy * lane->vy;
+    if (v_sq < 1e-6) v_sq = 1e-6;
+    const double old_ax = lane->ax, old_ay = lane->ay;
+    double nax = sampled_ax, nay = sampled_ay;
+    int crashed = 0;
+    lane->t_frame += dt;
+
+    if (sampled_eligible) {
+        lane->near_planet = 0;
+    } else {
+        double step_dx[64], step_dy[64], step_d2[64], step_inv_d[64];
+        lane->near_planet = 0;
+        planet_accel(nx, ny, n_pad, px, py, pm, 0.0, &nax, &nay,
+                     min_slingshots > 0 ? step_dx : NULL,
+                     min_slingshots > 0 ? step_dy : NULL,
+                     step_d2, min_slingshots > 0 ? step_inv_d : NULL);
+        for (int i = 0; i < n_planets; ++i) {
+            const double d2 = step_d2[i];
+            if (d2 <= close_sq[i]) {
+                lane->near_planet = 1;
+                if (d2 <= pr_sq[i]) crashed = 1;
+                if (dt >= 0.2 && seg_sq > 0.0 &&
+                    closest_segment_sq(old_x, old_y, sdx, sdy, seg_sq,
+                                       px[i], py[i], NULL, NULL) <= pr_sq[i])
+                    crashed = 1;
+            }
+            if (min_slingshots > 0 && !(*completed_mask & (1ULL << i)) &&
+                d2 <= fly_sq[i] && informed_update_slingshots(
+                    -step_dx[i], -step_dy[i], sdx, sdy, d2, step_dx[i], step_dy[i],
+                    pm[i], step_inv_d[i], lane->vx, lane->vy, dt, v_sq,
+                    &swept[i], &bent[i], &approached[i])) {
+                *completed_mask |= 1ULL << i;
+                ++lane->slingshots;
+            }
+        }
+    }
+
+    if (nx < arena_xmin || nx > arena_xmax || ny < arena_ymin || ny > arena_ymax) {
+        lane->active = 0;
+        lane->finished = 1;
+        return;
+    }
+    const double nvx = lane->vx + (old_ax + nax) * (0.5 * dt);
+    const double nvy = lane->vy + (old_ay + nay) * (0.5 * dt);
+    if (crashed) {
+        const double passed_dot = (nx - ex[lane->best_target]) * lane->vx +
+                                  (ny - ey[lane->best_target]) * lane->vy;
+        if (!(lane->best_sq <= 16.0 && lane->slingshots >= min_slingshots) &&
+            !((lane->best_sq <= 225.0 && passed_dot > 0.0) &&
+              lane->slingshots >= min_slingshots)) lane->best_sq = 1e30;
+        lane->active = 0;
+        lane->finished = 1;
+        return;
+    }
+
+    const double src_dx = nx - ox, src_dy = ny - oy;
+    const double src_d2 = src_dx * src_dx + src_dy * src_dy;
+    if (lane->left_source && src_d2 <= 16.0) {
+        if (lane->best_sq > 16.0 || lane->slingshots < min_slingshots)
+            lane->best_sq = 1e30;
+        lane->active = 0;
+        lane->finished = 1;
+        return;
+    }
+    if (src_d2 > 25.0) lane->left_source = 1;
+
+    if (lane->slingshots < min_slingshots) {
+        for (int e = 0; e < n_enemies; ++e) {
+            const double edx = nx - ex[e], edy = ny - ey[e];
+            if (edx * edx + edy * edy > 3600.0) continue;
+            if (closest_segment_sq(old_x, old_y, sdx, sdy, seg_sq,
+                                   ex[e], ey[e], NULL, NULL) <= 23.04) {
+                lane->best_sq = 1e30;
+                lane->slingshots = -1;
+                lane->active = 0;
+                lane->finished = 1;
+                return;
+            }
+        }
+    } else {
+        for (int e = 0; e < n_enemies; ++e) {
+            double dx = nx - ex[e], dy = ny - ey[e];
+            const double endpoint_d2 = dx * dx + dy * dy;
+            if (endpoint_d2 > lane->best_sq + 3600.0) continue;
+            double d2 = endpoint_d2;
+            if (dt >= 0.2 && seg_sq > 0.0 && endpoint_d2 < 3600.0)
+                d2 = closest_segment_sq(old_x, old_y, sdx, sdy, seg_sq,
+                                        ex[e], ey[e], &dx, &dy);
+            if (d2 < lane->best_sq) {
+                lane->best_sq = d2;
+                lane->best_target = e;
+                lane->best_frame = lane->t_frame;
+                lane->best_slingshots = lane->slingshots;
+                lane->best_signed_sq = d2;
+                lane->best_signed_positive = (sdx * dy - sdy * dx) >= 0.0;
+                lane->best_signed_valid = 1;
+            }
+        }
+        if (lane->best_sq <= 16.0 && lane->best_frame < lane->t_frame) {
+            lane->active = 0;
+            lane->finished = 1;
+            return;
+        }
+    }
+
+    lane->x = nx; lane->y = ny;
+    lane->vx = nvx; lane->vy = nvy;
+    lane->ax = nax; lane->ay = nay;
+    if (lane->t_frame >= max_frames) {
+        lane->active = 0;
+        lane->finished = 1;
+    }
+}
+
+int gravity_pair_uses_sse2(void) {
+#if defined(__SSE2__)
+    unsigned int eax, ebx, ecx, edx;
+    return __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (edx & bit_SSE2) != 0;
+#else
+    return 0;
+#endif
+}
+
+static void gravity_pair_accel_impl(double x0, double y0, double x1, double y1,
+                                    int n_planets, const double* px, const double* py,
+                                    const double* pr_sq, const double* pm,
+                                    double min_d2, int clamp_radius,
+                                    double* out_ax, double* out_ay) {
+    double ax0 = 0.0, ay0 = 0.0, ax1 = 0.0, ay1 = 0.0;
+#if defined(__SSE2__)
+    const __m128d x = _mm_set_pd(x1, x0), y = _mm_set_pd(y1, y0);
+    __m128d ax = _mm_setzero_pd(), ay = _mm_setzero_pd();
+    const __m128d floor_v = _mm_set1_pd(1e-6);
+    for (int i = 0; i < n_planets; ++i) {
+        const __m128d dx = _mm_sub_pd(_mm_set1_pd(px[i]), x);
+        const __m128d dy = _mm_sub_pd(_mm_set1_pd(py[i]), y);
+        __m128d d2 = _mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy));
+        if (clamp_radius) {
+            const __m128d radius = _mm_set1_pd(pr_sq[i]);
+            const __m128d use_radius = _mm_cmplt_pd(d2, radius);
+            d2 = _mm_or_pd(_mm_and_pd(use_radius, radius), _mm_andnot_pd(use_radius, d2));
+        }
+        if (min_d2 > 0.0) {
+            const __m128d use_min = _mm_cmplt_pd(d2, _mm_set1_pd(min_d2));
+            const __m128d min_v = _mm_set1_pd(min_d2);
+            d2 = _mm_or_pd(_mm_and_pd(use_min, min_v), _mm_andnot_pd(use_min, d2));
+        }
+        d2 = _mm_max_pd(d2, floor_v);
+        const __m128d inv_d = _mm_div_pd(_mm_set1_pd(1.0), _mm_sqrt_pd(d2));
+        __m128d factor = _mm_mul_pd(_mm_set1_pd(pm[i]), inv_d);
+        factor = _mm_mul_pd(factor, inv_d);
+        factor = _mm_mul_pd(factor, inv_d);
+        ax = _mm_add_pd(ax, _mm_mul_pd(dx, factor));
+        ay = _mm_add_pd(ay, _mm_mul_pd(dy, factor));
+    }
+    double ax_lane[2], ay_lane[2];
+    _mm_storeu_pd(ax_lane, ax); _mm_storeu_pd(ay_lane, ay);
+    ax0 = ax_lane[0]; ax1 = ax_lane[1]; ay0 = ay_lane[0]; ay1 = ay_lane[1];
+#else
+    for (int i = 0; i < n_planets; ++i) {
+        double dx0 = px[i] - x0, dy0 = py[i] - y0;
+        double dx1 = px[i] - x1, dy1 = py[i] - y1;
+        double d20 = dx0 * dx0 + dy0 * dy0, d21 = dx1 * dx1 + dy1 * dy1;
+        if (clamp_radius && d20 < pr_sq[i]) d20 = pr_sq[i];
+        if (clamp_radius && d21 < pr_sq[i]) d21 = pr_sq[i];
+        if (d20 < min_d2) d20 = min_d2;
+        if (d21 < min_d2) d21 = min_d2;
+        double floor_d20 = d20 > 1e-6 ? d20 : 1e-6;
+        double floor_d21 = d21 > 1e-6 ? d21 : 1e-6;
+        double inv_d0 = 1.0 / sqrt(floor_d20);
+        double inv_d1 = 1.0 / sqrt(floor_d21);
+        double f0 = pm[i] * inv_d0;
+        f0 *= inv_d0;
+        f0 *= inv_d0;
+        double f1 = pm[i] * inv_d1;
+        f1 *= inv_d1;
+        f1 *= inv_d1;
+        ax0 += dx0 * f0; ay0 += dy0 * f0;
+        ax1 += dx1 * f1; ay1 += dy1 * f1;
+    }
+#endif
+    out_ax[0] = ax0; out_ax[1] = ax1;
+    out_ay[0] = ay0; out_ay[1] = ay1;
+}
+
+void gravity_pair_accel(double x0, double y0, double x1, double y1,
+                        int n_planets, const double* px, const double* py,
+                        const double* pr_sq, const double* pm,
+                        double min_d2, double* out_ax, double* out_ay) {
+    gravity_pair_accel_impl(x0, y0, x1, y1, n_planets, px, py, pr_sq, pm,
+                            min_d2, 1, out_ax, out_ay);
+}
+
+void eval_informed_scalar(
+    double ox, double oy, int n_planets,
+    const double* px, const double* py, const double* pr, const double* pr_sq,
+    const double* pm, int n_enemies, const double* ex, const double* ey,
+    int focus_target, int n_angles, const double* angles,
+    double speed, double base_dt, double max_frames,
+    int min_slingshots, int use_grid, EvalResult* results);
+
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma")))
+int gravity_octet_uses_avx512(void) {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512vl");
+}
+
+static unsigned long long g_octet_eval_calls = 0;
+void reset_octet_eval_calls(void) { g_octet_eval_calls = 0; }
+unsigned long long get_octet_eval_calls(void) { return g_octet_eval_calls; }
+static unsigned long long g_octet_dt004_calls = 0;
+void reset_octet_dt004_calls(void) { g_octet_dt004_calls = 0; }
+unsigned long long get_octet_dt004_calls(void) { return g_octet_dt004_calls; }
+static unsigned long long g_octet_refill_calls = 0;
+void reset_octet_refill_calls(void) { g_octet_refill_calls = 0; }
+unsigned long long get_octet_refill_calls(void) { return g_octet_refill_calls; }
+static unsigned long long g_identical_angle_reuse_calls = 0;
+void reset_identical_angle_reuse_calls(void) { g_identical_angle_reuse_calls = 0; }
+unsigned long long get_identical_angle_reuse_calls(void) { return g_identical_angle_reuse_calls; }
+
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma")))
+static void gravity_octet(__m512d x, __m512d y, int n_planets,
+                          const double* px, const double* py, const double* pr_sq,
+                          const double* pm, const double* close_sq, int* collisions,
+                          __mmask8 active_mask,
+                           __m512d* out_ax, __m512d* out_ay) {
+    const __m512d zero = _mm512_setzero_pd();
+    x = _mm512_mask_mov_pd(zero, active_mask, x);
+    y = _mm512_mask_mov_pd(zero, active_mask, y);
+    __m512d ax = _mm512_setzero_pd(), ay = _mm512_setzero_pd();
+    __mmask8 collision_mask = 0;
+    const __m512d floor_v = _mm512_set1_pd(1e-6);
+    for (int i = 0; i + 1 < n_planets; i += 2) {
+        const int j0 = i;
+        const __m512d dx0 = _mm512_sub_pd(_mm512_set1_pd(px[j0]), x);
+        const __m512d dy0 = _mm512_sub_pd(_mm512_set1_pd(py[j0]), y);
+        const __m512d raw0 = _mm512_add_pd(_mm512_mul_pd(dx0, dx0), _mm512_mul_pd(dy0, dy0));
+        if (collisions) {
+            const __mmask8 close = active_mask & _mm512_cmp_pd_mask(raw0, _mm512_set1_pd(close_sq[j0]), _CMP_LE_OQ);
+            const __mmask8 inside = active_mask & _mm512_cmp_pd_mask(raw0, _mm512_set1_pd(pr_sq[j0]), _CMP_LE_OQ);
+            collision_mask |= close & inside;
+        }
+        const __m512d d2_0 = _mm512_max_pd(raw0, floor_v);
+        const __m512d inv0 = _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(d2_0));
+        __m512d factor0 = _mm512_mul_pd(_mm512_set1_pd(pm[j0]), inv0);
+        factor0 = _mm512_mul_pd(factor0, inv0);
+        factor0 = _mm512_mul_pd(factor0, inv0);
+        ax = _mm512_add_pd(ax, _mm512_mul_pd(dx0, factor0));
+        ay = _mm512_add_pd(ay, _mm512_mul_pd(dy0, factor0));
+
+        const int j1 = i + 1;
+        const __m512d dx1 = _mm512_sub_pd(_mm512_set1_pd(px[j1]), x);
+        const __m512d dy1 = _mm512_sub_pd(_mm512_set1_pd(py[j1]), y);
+        const __m512d raw1 = _mm512_add_pd(_mm512_mul_pd(dx1, dx1), _mm512_mul_pd(dy1, dy1));
+        if (collisions) {
+            const __mmask8 close = active_mask & _mm512_cmp_pd_mask(raw1, _mm512_set1_pd(close_sq[j1]), _CMP_LE_OQ);
+            const __mmask8 inside = active_mask & _mm512_cmp_pd_mask(raw1, _mm512_set1_pd(pr_sq[j1]), _CMP_LE_OQ);
+            collision_mask |= close & inside;
+        }
+        const __m512d d2_1 = _mm512_max_pd(raw1, floor_v);
+        const __m512d inv1 = _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(d2_1));
+        __m512d factor1 = _mm512_mul_pd(_mm512_set1_pd(pm[j1]), inv1);
+        factor1 = _mm512_mul_pd(factor1, inv1);
+        factor1 = _mm512_mul_pd(factor1, inv1);
+        ax = _mm512_add_pd(ax, _mm512_mul_pd(dx1, factor1));
+        ay = _mm512_add_pd(ay, _mm512_mul_pd(dy1, factor1));
+    }
+    for (int j = n_planets - (n_planets % 2); j < n_planets; ++j) {
+        const __m512d dx = _mm512_sub_pd(_mm512_set1_pd(px[j]), x);
+        const __m512d dy = _mm512_sub_pd(_mm512_set1_pd(py[j]), y);
+        const __m512d raw_d2 = _mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy));
+        if (collisions) {
+            const __mmask8 close = active_mask & _mm512_cmp_pd_mask(raw_d2, _mm512_set1_pd(close_sq[j]), _CMP_LE_OQ);
+            const __mmask8 inside = active_mask & _mm512_cmp_pd_mask(raw_d2, _mm512_set1_pd(pr_sq[j]), _CMP_LE_OQ);
+            collision_mask |= close & inside;
+        }
+        const __m512d d2 = _mm512_max_pd(raw_d2, floor_v);
+        const __m512d inv_d = _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(d2));
+        __m512d factor = _mm512_mul_pd(_mm512_set1_pd(pm[j]), inv_d);
+        factor = _mm512_mul_pd(factor, inv_d);
+        factor = _mm512_mul_pd(factor, inv_d);
+        ax = _mm512_add_pd(ax, _mm512_mul_pd(dx, factor));
+        ay = _mm512_add_pd(ay, _mm512_mul_pd(dy, factor));
+    }
+    if (collisions) *collisions = (int)collision_mask;
+    *out_ax = _mm512_mask_mov_pd(zero, active_mask, ax);
+    *out_ay = _mm512_mask_mov_pd(zero, active_mask, ay);
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma")))
+#endif
+static void eval_informed_octet_core(double ox, double oy, int n_planets,
+        const double* px, const double* py, const double* pr, const double* pr_sq,
+    const double* pm, int n_enemies, const double* ex, const double* ey,
+    const double* angles, double speed, double dt, double horizon, int n_angles,
+    EvalResult* results) {
+    ++g_octet_eval_calls;
+    if (n_planets > 64) n_planets = 64;
+    double xmin = -500.0, xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double ymin = -500.0, ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    double close_sq[64];
+    for (int i = 0; i < n_planets; ++i) {
+        xmin = fmin(xmin, px[i] - 500.0); xmax = fmax(xmax, px[i] + 500.0);
+        ymin = fmin(ymin, py[i] - 500.0); ymax = fmax(ymax, py[i] + 500.0);
+        const double cr = pr[i] + 28.0; close_sq[i] = cr * cr;
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        xmin = fmin(xmin, ex[i] - 500.0); xmax = fmax(xmax, ex[i] + 500.0);
+        ymin = fmin(ymin, ey[i] - 500.0); ymax = fmax(ymax, ey[i] + 500.0);
+    }
+    double x0[8], y0[8], vx0[8], vy0[8];
+    int original_index[8];
+    int next_angle = 0;
+    const double rad_scale = 3.14159265358979323846 / 180.0;
+    const int real_lanes = n_angles < 8 ? n_angles : 8;
+    for (int lane = 0; lane < 8; ++lane) {
+        x0[lane] = ox; y0[lane] = oy;
+        if (lane < real_lanes) {
+            original_index[lane] = lane;
+            vx0[lane] = speed * cos(angles[lane] * rad_scale);
+            vy0[lane] = -speed * sin(angles[lane] * rad_scale);
+        } else {
+            original_index[lane] = -1;
+            vx0[lane] = 0.0; vy0[lane] = 0.0;
+        }
+    }
+    next_angle = real_lanes;
+    __m512d x = _mm512_loadu_pd(x0), y = _mm512_loadu_pd(y0);
+    __m512d vx = _mm512_loadu_pd(vx0), vy = _mm512_loadu_pd(vy0);
+    __m512d ax, ay;
+    gravity_octet(_mm512_set1_pd(ox), _mm512_set1_pd(oy), n_planets,
+                  px, py, pr_sq, pm, NULL, NULL, 1, &ax, &ay);
+    ax = _mm512_set1_pd(_mm_cvtsd_f64(_mm512_castpd512_pd128(ax)));
+    ay = _mm512_set1_pd(_mm_cvtsd_f64(_mm512_castpd512_pd128(ay)));
+    double initial_ax[8], initial_ay[8];
+    _mm512_storeu_pd(initial_ax, ax); _mm512_storeu_pd(initial_ay, ay);
+    double best[8] = {1e30,1e30,1e30,1e30,1e30,1e30,1e30,1e30};
+    double signed_best[8] = {0}, best_frame[8] = {1,1,1,1,1,1,1,1};
+    int target[8] = {0}, sign[8] = {1,1,1,1,1,1,1,1}, valid[8] = {0};
+    int active = (1 << real_lanes) - 1, left_source = 0;
+    __mmask8 active_mask = (__mmask8)active;
+    const __m512d dtv = _mm512_set1_pd(dt), halfdt = _mm512_set1_pd(0.5 * dt * dt);
+    const __m512d half = _mm512_set1_pd(0.5 * dt);
+    __m512d best_v = _mm512_loadu_pd(best);
+    __m512d best_frame_v = _mm512_loadu_pd(best_frame);
+    __m512d time_v = _mm512_setzero_pd();
+    while (active) {
+        __m512d nxv = _mm512_add_pd(_mm512_add_pd(x, _mm512_mul_pd(vx, dtv)), _mm512_mul_pd(ax, halfdt));
+        __m512d nyv = _mm512_add_pd(_mm512_add_pd(y, _mm512_mul_pd(vy, dtv)), _mm512_mul_pd(ay, halfdt));
+        double nx[8], ny[8], oldx[8], oldy[8];
+        _mm512_storeu_pd(nx, nxv); _mm512_storeu_pd(ny, nyv);
+        _mm512_storeu_pd(oldx, x); _mm512_storeu_pd(oldy, y);
+        int collision = 0;
+        __m512d nax, nay;
+        gravity_octet(nxv, nyv, n_planets, px, py, pr_sq, pm, close_sq, &collision,
+                      (__mmask8)active, &nax, &nay);
+        __m512d nvx = _mm512_add_pd(vx, _mm512_mul_pd(_mm512_add_pd(ax, nax), half));
+        __m512d nvy = _mm512_add_pd(vy, _mm512_mul_pd(_mm512_add_pd(ay, nay), half));
+        active_mask = (__mmask8)active;
+        const __m512d xmin_v = _mm512_set1_pd(xmin), xmax_v = _mm512_set1_pd(xmax);
+        const __m512d ymin_v = _mm512_set1_pd(ymin), ymax_v = _mm512_set1_pd(ymax);
+        const __mmask8 outside = _mm512_cmp_pd_mask(nxv, xmin_v, _CMP_LT_OQ) |
+            _mm512_cmp_pd_mask(nxv, xmax_v, _CMP_GT_OQ) |
+            _mm512_cmp_pd_mask(nyv, ymin_v, _CMP_LT_OQ) |
+            _mm512_cmp_pd_mask(nyv, ymax_v, _CMP_GT_OQ);
+        __mmask8 out_lanes = active_mask & outside;
+        __mmask8 collided = dt < 0.2 ? (__mmask8)collision & active_mask & ~out_lanes : 0;
+        double vx_lanes[8], vy_lanes[8];
+        _mm512_storeu_pd(vx_lanes, vx); _mm512_storeu_pd(vy_lanes, vy);
+        if (dt >= 0.2) {
+            const __m512d sdx_v = _mm512_sub_pd(nxv, _mm512_loadu_pd(oldx));
+            const __m512d sdy_v = _mm512_sub_pd(nyv, _mm512_loadu_pd(oldy));
+            const __m512d seg_sq_v = _mm512_add_pd(_mm512_mul_pd(sdx_v, sdx_v), _mm512_mul_pd(sdy_v, sdy_v));
+            for (int planet = 0; planet < n_planets; ++planet) {
+                const __m512d dx_v = _mm512_sub_pd(_mm512_set1_pd(px[planet]), nxv);
+                const __m512d dy_v = _mm512_sub_pd(_mm512_set1_pd(py[planet]), nyv);
+                const __m512d endpoint_d2 = _mm512_add_pd(_mm512_mul_pd(dx_v, dx_v), _mm512_mul_pd(dy_v, dy_v));
+                const __mmask8 close = active_mask & ~out_lanes & _mm512_cmp_pd_mask(endpoint_d2, _mm512_set1_pd(close_sq[planet]), _CMP_LE_OQ);
+                if (!close) continue;
+                const __mmask8 endpoint_hit = close & _mm512_cmp_pd_mask(endpoint_d2, _mm512_set1_pd(pr_sq[planet]), _CMP_LE_OQ);
+                const __mmask8 segment_possible = close & _mm512_cmp_pd_mask(seg_sq_v, _mm512_setzero_pd(), _CMP_GT_OQ);
+                const __m512d numerator = _mm512_add_pd(
+                    _mm512_mul_pd(_mm512_sub_pd(_mm512_set1_pd(px[planet]), _mm512_loadu_pd(oldx)), sdx_v),
+                    _mm512_mul_pd(_mm512_sub_pd(_mm512_set1_pd(py[planet]), _mm512_loadu_pd(oldy)), sdy_v));
+                const __m512d safe_seg_sq = _mm512_mask_mov_pd(_mm512_set1_pd(1.0), segment_possible, seg_sq_v);
+                const __m512d u = _mm512_div_pd(numerator, safe_seg_sq);
+                const __m512d fraction = _mm512_min_pd(_mm512_max_pd(u, _mm512_setzero_pd()), _mm512_set1_pd(1.0));
+                const __m512d seg_dx = _mm512_sub_pd(
+                    _mm512_add_pd(_mm512_loadu_pd(oldx), _mm512_mul_pd(fraction, sdx_v)), _mm512_set1_pd(px[planet]));
+                const __m512d seg_dy = _mm512_sub_pd(
+                    _mm512_add_pd(_mm512_loadu_pd(oldy), _mm512_mul_pd(fraction, sdy_v)), _mm512_set1_pd(py[planet]));
+                const __m512d segment_d2 = _mm512_add_pd(_mm512_mul_pd(seg_dx, seg_dx), _mm512_mul_pd(seg_dy, seg_dy));
+                const __mmask8 segment_hit = segment_possible & _mm512_cmp_pd_mask(segment_d2, _mm512_set1_pd(pr_sq[planet]), _CMP_LE_OQ);
+                const __mmask8 planet_hit = (endpoint_hit | segment_hit) & ~collided;
+                if (!planet_hit) continue;
+                double d2_lane[8]; _mm512_storeu_pd(d2_lane, endpoint_d2);
+                for (int lane = 0; lane < 8; ++lane) {
+                    const __mmask8 lane_mask = (__mmask8)(1U << lane);
+                    if (!(planet_hit & lane_mask)) continue;
+                    const double passed_dot = (nx[lane] - ex[target[lane]]) * vx_lanes[lane] +
+                                              (ny[lane] - ey[target[lane]]) * vy_lanes[lane];
+                    if (!(best[lane] <= 16.0 || (best[lane] <= 225.0 && passed_dot > 0.0))) {
+                        best[lane] = 1e30;
+                        best_v = _mm512_mask_mov_pd(best_v, lane_mask, _mm512_set1_pd(1e30));
+                    }
+                }
+                collided |= planet_hit;
+            }
+        }
+        if (dt < 0.2) {
+            collided |= (__mmask8)collision & active_mask & ~out_lanes;
+        }
+        active &= ~(int)out_lanes;
+        active &= ~(int)collided;
+
+        const __m512d src_dx_v = _mm512_sub_pd(nxv, _mm512_set1_pd(ox));
+        const __m512d src_dy_v = _mm512_sub_pd(nyv, _mm512_set1_pd(oy));
+        const __m512d src2_v = _mm512_add_pd(_mm512_mul_pd(src_dx_v, src_dx_v),
+                                              _mm512_mul_pd(src_dy_v, src_dy_v));
+        const __mmask8 returned = (__mmask8)left_source & (__mmask8)active &
+            _mm512_cmp_pd_mask(src2_v, _mm512_set1_pd(16.0), _CMP_LE_OQ);
+        const __mmask8 reset_best = (returned | (dt < 0.2 ? collided : 0)) &
+            _mm512_cmp_pd_mask(best_v, _mm512_set1_pd(16.0), _CMP_GT_OQ);
+        best_v = _mm512_mask_mov_pd(best_v, reset_best, _mm512_set1_pd(1e30));
+        active &= ~(int)returned;
+        left_source |= (int)((__mmask8)active &
+            _mm512_cmp_pd_mask(src2_v, _mm512_set1_pd(25.0), _CMP_GT_OQ));
+        const int enemy_active_mask = active;
+        time_v = _mm512_mask_add_pd(time_v, (__mmask8)active_mask, time_v, _mm512_set1_pd(dt));
+        const __m512d now_v = time_v;
+        double frame_lanes[8];
+        _mm512_storeu_pd(frame_lanes, now_v);
+        const __mmask8 eligible_lanes = (__mmask8)enemy_active_mask;
+        for (int enemy = 0; enemy < n_enemies; ++enemy) {
+            if (dt < 0.2) {
+                const __m512d dx_v = _mm512_sub_pd(nxv, _mm512_set1_pd(ex[enemy]));
+                const __m512d dy_v = _mm512_sub_pd(nyv, _mm512_set1_pd(ey[enemy]));
+                const __m512d d2_v = _mm512_add_pd(_mm512_mul_pd(dx_v, dx_v), _mm512_mul_pd(dy_v, dy_v));
+                const __mmask8 eligible = eligible_lanes &
+                    _mm512_cmp_pd_mask(d2_v, _mm512_add_pd(best_v, _mm512_set1_pd(3600.0)), _CMP_LE_OQ);
+                const __mmask8 update = eligible & _mm512_cmp_pd_mask(d2_v, best_v, _CMP_LT_OQ);
+                if (!update) continue;
+                best_v = _mm512_mask_mov_pd(best_v, update, d2_v);
+                best_frame_v = _mm512_mask_mov_pd(best_frame_v, update, now_v);
+                double candidate_dx[8], candidate_dy[8], candidate_d2_lanes[8], frame_values[8];
+                _mm512_storeu_pd(candidate_dx, dx_v);
+                _mm512_storeu_pd(candidate_dy, dy_v);
+                _mm512_storeu_pd(candidate_d2_lanes, d2_v);
+                _mm512_storeu_pd(frame_values, now_v);
+                for (int lane = 0; lane < 8; ++lane) {
+                    const __mmask8 lane_mask = (__mmask8)(1U << lane);
+                    if (!(update & lane_mask)) continue;
+                    best[lane] = candidate_d2_lanes[lane]; best_frame[lane] = frame_values[lane];
+                    target[lane] = enemy; signed_best[lane] = candidate_d2_lanes[lane];
+                    sign[lane] = ((nx[lane] - oldx[lane]) * candidate_dy[lane] -
+                                  (ny[lane] - oldy[lane]) * candidate_dx[lane]) >= 0.0;
+                    valid[lane] = 1;
+                }
+                continue;
+            } else {
+                const __m512d dx_v = _mm512_sub_pd(nxv, _mm512_set1_pd(ex[enemy]));
+                const __m512d dy_v = _mm512_sub_pd(nyv, _mm512_set1_pd(ey[enemy]));
+                const __m512d endpoint_d2_v = _mm512_add_pd(_mm512_mul_pd(dx_v, dx_v), _mm512_mul_pd(dy_v, dy_v));
+                const __mmask8 eligible = eligible_lanes & _mm512_cmp_pd_mask(endpoint_d2_v, _mm512_add_pd(best_v, _mm512_set1_pd(3600.0)), _CMP_LE_OQ);
+                const __m512d sdx_v = _mm512_sub_pd(nxv, _mm512_loadu_pd(oldx));
+                const __m512d sdy_v = _mm512_sub_pd(nyv, _mm512_loadu_pd(oldy));
+                const __m512d seg_sq_v = _mm512_add_pd(_mm512_mul_pd(sdx_v, sdx_v), _mm512_mul_pd(sdy_v, sdy_v));
+                const __mmask8 segment_possible = eligible &
+                    _mm512_cmp_pd_mask(endpoint_d2_v, _mm512_set1_pd(3600.0), _CMP_LT_OQ) &
+                    _mm512_cmp_pd_mask(seg_sq_v, _mm512_setzero_pd(), _CMP_GT_OQ);
+                const __m512d numerator = _mm512_add_pd(
+                    _mm512_mul_pd(_mm512_sub_pd(_mm512_set1_pd(ex[enemy]), _mm512_loadu_pd(oldx)), sdx_v),
+                    _mm512_mul_pd(_mm512_sub_pd(_mm512_set1_pd(ey[enemy]), _mm512_loadu_pd(oldy)), sdy_v));
+                const __m512d safe_seg_sq = _mm512_mask_mov_pd(_mm512_set1_pd(1.0), segment_possible, seg_sq_v);
+                const __m512d u = _mm512_div_pd(numerator, safe_seg_sq);
+                const __m512d fraction = _mm512_min_pd(_mm512_max_pd(u, _mm512_setzero_pd()), _mm512_set1_pd(1.0));
+                const __m512d seg_dx = _mm512_sub_pd(_mm512_add_pd(_mm512_loadu_pd(oldx), _mm512_mul_pd(fraction, sdx_v)), _mm512_set1_pd(ex[enemy]));
+                const __m512d seg_dy = _mm512_sub_pd(_mm512_add_pd(_mm512_loadu_pd(oldy), _mm512_mul_pd(fraction, sdy_v)), _mm512_set1_pd(ey[enemy]));
+                const __m512d segment_d2 = _mm512_add_pd(_mm512_mul_pd(seg_dx, seg_dx), _mm512_mul_pd(seg_dy, seg_dy));
+                const __m512d candidate_d2 = _mm512_mask_mov_pd(endpoint_d2_v, segment_possible, segment_d2);
+                const __mmask8 update = eligible & _mm512_cmp_pd_mask(candidate_d2, best_v, _CMP_LT_OQ);
+                if (!update) continue;
+                best_v = _mm512_mask_mov_pd(best_v, update, candidate_d2);
+                best_frame_v = _mm512_mask_mov_pd(best_frame_v, update, now_v);
+                double candidate_dx[8], candidate_dy[8], candidate_d2_lanes[8], frame_values[8];
+                _mm512_storeu_pd(candidate_dx, _mm512_mask_mov_pd(dx_v, segment_possible, seg_dx));
+                _mm512_storeu_pd(candidate_dy, _mm512_mask_mov_pd(dy_v, segment_possible, seg_dy));
+                _mm512_storeu_pd(candidate_d2_lanes, candidate_d2);
+                _mm512_storeu_pd(frame_values, now_v);
+                for (int lane = 0; lane < 8; ++lane) {
+                    const __mmask8 lane_mask = (__mmask8)(1U << lane);
+                    if (!(update & lane_mask)) continue;
+                    best[lane] = candidate_d2_lanes[lane]; best_frame[lane] = frame_values[lane];
+                    target[lane] = enemy; signed_best[lane] = candidate_d2_lanes[lane];
+                    sign[lane] = ((nx[lane] - oldx[lane]) * candidate_dy[lane] - (ny[lane] - oldy[lane]) * candidate_dx[lane]) >= 0.0;
+                    valid[lane] = 1;
+                }
+                continue;
+            }
+        }
+        const __m512d horizon_v = _mm512_set1_pd(horizon);
+        const __mmask8 hit_terminal = _mm512_cmp_pd_mask(best_v, _mm512_set1_pd(16.0), _CMP_LE_OQ) &
+            _mm512_cmp_pd_mask(best_frame_v, now_v, _CMP_LT_OQ);
+        const __mmask8 time_terminal = _mm512_cmp_pd_mask(now_v, horizon_v, _CMP_GE_OQ);
+        const __mmask8 terminal = eligible_lanes & (hit_terminal | time_terminal);
+        const __mmask8 finished = out_lanes | collided | returned | terminal;
+        active &= ~(int)terminal;
+        const __mmask8 update = eligible_lanes & ~terminal;
+        x = _mm512_mask_mov_pd(x, update, nxv); y = _mm512_mask_mov_pd(y, update, nyv);
+        vx = _mm512_mask_mov_pd(vx, update, nvx); vy = _mm512_mask_mov_pd(vy, update, nvy);
+        ax = _mm512_mask_mov_pd(ax, update, nax); ay = _mm512_mask_mov_pd(ay, update, nay);
+
+        if (finished) {
+            double best_lanes[8], frame_lanes[8];
+            _mm512_storeu_pd(best_lanes, best_v);
+            _mm512_storeu_pd(frame_lanes, best_frame_v);
+            double refill_vx[8], refill_vy[8], refill_ax[8], refill_ay[8];
+            __mmask8 refill_mask = 0;
+            for (int lane = 0; lane < 8; ++lane) {
+                if (!(finished & (1U << lane))) continue;
+                if (original_index[lane] < 0) continue;
+                EvalResult* result = &results[original_index[lane]];
+                result->miss = best_lanes[lane] < 1e29 ? sqrt(best_lanes[lane]) : 1e30;
+                result->signed_miss = valid[lane] ? (sign[lane] ? sqrt(signed_best[lane]) : -sqrt(signed_best[lane])) : 1e30;
+                result->confidence = 1.0; result->flight_frames = frame_lanes[lane];
+                result->target_index = target[lane]; result->slingshots = 0; result->max_slingshots = 0;
+                best[lane] = best_lanes[lane]; best_frame[lane] = frame_lanes[lane];
+                if (next_angle >= n_angles) continue;
+                const int index = next_angle++;
+                const double rad = angles[index] * rad_scale;
+                refill_vx[lane] = speed * cos(rad); refill_vy[lane] = -speed * sin(rad);
+                refill_ax[lane] = initial_ax[lane]; refill_ay[lane] = initial_ay[lane];
+                original_index[lane] = index;
+                best[lane] = 1e30; signed_best[lane] = 0.0; best_frame[lane] = 1.0;
+                target[lane] = 0; sign[lane] = 1; valid[lane] = 0;
+                best_v = _mm512_mask_mov_pd(best_v, (__mmask8)(1U << lane), _mm512_set1_pd(1e30));
+                best_frame_v = _mm512_mask_mov_pd(best_frame_v, (__mmask8)(1U << lane), _mm512_set1_pd(1.0));
+                time_v = _mm512_mask_mov_pd(time_v, (__mmask8)(1U << lane), _mm512_setzero_pd());
+                left_source &= ~(1U << lane);
+                active |= 1U << lane;
+                refill_mask |= (__mmask8)(1U << lane);
+                ++g_octet_refill_calls;
+            }
+            const __m512d origin_x = _mm512_set1_pd(ox), origin_y = _mm512_set1_pd(oy);
+            x = _mm512_mask_mov_pd(x, refill_mask, origin_x);
+            y = _mm512_mask_mov_pd(y, refill_mask, origin_y);
+            vx = _mm512_mask_loadu_pd(vx, refill_mask, refill_vx);
+            vy = _mm512_mask_loadu_pd(vy, refill_mask, refill_vy);
+            ax = _mm512_mask_loadu_pd(ax, refill_mask, refill_ax);
+            ay = _mm512_mask_loadu_pd(ay, refill_mask, refill_ay);
+        }
+    }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract=off")))
+#else
+__attribute__((noinline, target("avx512f,avx512dq,avx512vl,no-fma")))
+#endif
+static void eval_informed_octet(double ox, double oy, int n_planets,
+        const double* px, const double* py, const double* pr, const double* pr_sq,
+    const double* pm, int n_enemies, const double* ex, const double* ey,
+    const double* angles, double speed, double dt, double horizon, int n_angles,
+    EvalResult* results) {
+    eval_informed_octet_core(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                             n_enemies, ex, ey, angles, speed, dt, horizon,
+                              n_angles, results);
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, flatten, target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract=off")))
+#else
+__attribute__((noinline, target("avx512f,avx512dq,avx512vl,no-fma")))
+#endif
+static void eval_informed_octet_dt004(double ox, double oy, int n_planets,
+        const double* px, const double* py, const double* pr, const double* pr_sq,
+    const double* pm, int n_enemies, const double* ex, const double* ey,
+    const double* angles, double speed, double horizon, int n_angles,
+    EvalResult* results) {
+    ++g_octet_dt004_calls;
+    eval_informed_octet_core(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                             n_enemies, ex, ey, angles, speed, 0.04, horizon,
+                             n_angles, results);
+}
+
+__attribute__((target("avx2,no-fma")))
+static void gravity_quad_accel_impl(__m256d x, __m256d y,
+                                    int n_planets, const double* px, const double* py,
+                                    const double* pr_sq, const double* pm,
+                                    double min_d2, int clamp_radius, const double* close_sq,
+                                    int* out_collision_mask,
+                                    __m256d* out_ax, __m256d* out_ay) {
+    __m256d ax = _mm256_setzero_pd(), ay = _mm256_setzero_pd();
+    const __m256d floor_v = _mm256_set1_pd(1e-6);
+    int collision_mask = 0;
+#if defined(__clang__)
+#pragma clang loop unroll_count(2)
+#elif defined(__GNUC__)
+#pragma GCC unroll 2
+#endif
+    for (int i = 0; i < n_planets; ++i) {
+        const __m256d dx = _mm256_sub_pd(_mm256_set1_pd(px[i]), x);
+        const __m256d dy = _mm256_sub_pd(_mm256_set1_pd(py[i]), y);
+        __m256d d2 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy));
+        const __m256d raw_d2 = d2;
+        if (out_collision_mask) {
+            const __m256d within_close = _mm256_cmp_pd(raw_d2, _mm256_set1_pd(close_sq[i]), _CMP_LE_OQ);
+            const __m256d inside_planet = _mm256_cmp_pd(raw_d2, _mm256_set1_pd(pr_sq[i]), _CMP_LE_OQ);
+            collision_mask |= _mm256_movemask_pd(_mm256_and_pd(within_close, inside_planet));
+        }
+        if (clamp_radius) {
+            const __m256d radius = _mm256_set1_pd(pr_sq[i]);
+            const __m256d use_radius = _mm256_cmp_pd(d2, radius, _CMP_LT_OQ);
+            d2 = _mm256_blendv_pd(d2, radius, use_radius);
+        }
+        if (min_d2 > 0.0) {
+            const __m256d minimum = _mm256_set1_pd(min_d2);
+            const __m256d use_minimum = _mm256_cmp_pd(d2, minimum, _CMP_LT_OQ);
+            d2 = _mm256_blendv_pd(d2, minimum, use_minimum);
+        }
+        d2 = _mm256_max_pd(d2, floor_v);
+        const __m256d inv_d = _mm256_div_pd(_mm256_set1_pd(1.0), _mm256_sqrt_pd(d2));
+        __m256d factor = _mm256_mul_pd(_mm256_set1_pd(pm[i]), inv_d);
+        factor = _mm256_mul_pd(factor, inv_d);
+        factor = _mm256_mul_pd(factor, inv_d);
+        ax = _mm256_add_pd(ax, _mm256_mul_pd(dx, factor));
+        ay = _mm256_add_pd(ay, _mm256_mul_pd(dy, factor));
+    }
+    if (out_collision_mask) *out_collision_mask = collision_mask;
+    *out_ax = ax;
+    *out_ay = ay;
+}
+#endif
+
+static inline int update_slingshots(double rx, double ry, double sdx, double sdy,
+                                    double d2, double dx, double dy, double mass,
+                                    double vx, double vy, double dt, double v_sq,
+                                    double* swept, double* bent, int* approached) {
+    double radial_dot = rx * sdx + ry * sdy;
+    if (radial_dot < 0.0) *approached = 1;
+    if (!*approached) return 0;
+    *swept += (rx * sdy - ry * sdx) / d2;
+    double inv_d = 1.0 / sqrt(fmax(d2, 1e-6));
+    double f = mass * inv_d * inv_d * inv_d;
+    double pax = dx * f, pay = dy * f;
+    *bent += fabs(vx * pay - vy * pax) * dt / v_sq;
+    return ((fabs(*swept) >= 0.85 && *bent >= 0.22 && radial_dot > 0.0) ||
+            (fabs(*swept) >= 1.50 && *bent >= 0.35));
+}
+
+static inline int informed_update_slingshots(double rx, double ry, double sdx, double sdy,
+                                    double d2, double dx, double dy, double mass,
+                                    double inv_d, double vx, double vy, double dt, double v_sq,
+                                    double* swept, double* bent, int* approached) {
+    double radial_dot = rx * sdx + ry * sdy;
+    if (radial_dot < 0.0) *approached = 1;
+    if (!*approached) return 0;
+    *swept += (rx * sdy - ry * sdx) / d2;
+    double f = mass * inv_d * inv_d * inv_d;
+    double pax = dx * f, pay = dy * f;
+    *bent += fabs(vx * pay - vy * pax) * dt / v_sq;
+    return ((fabs(*swept) >= 0.85 && *bent >= 0.22 && radial_dot > 0.0) ||
+            (fabs(*swept) >= 1.50 && *bent >= 0.35));
+}
+
+static void ensure_informed_grid_scalar_reference_build(int n_planets, const double* px, const double* py, const double* pr, const double* pm) {
+    if (n_planets > 64) n_planets = 64;
+    double l_px[64] = {0.0}, l_py[64] = {0.0}, l_pm[64] = {0.0};
     __attribute__((aligned(32))) double l_close_sq[64] = {0};
     __attribute__((aligned(32))) double l_flyby_sq[64] = {0};
     int n_pad = (n_planets + 3) & ~3;
     for (int i = 0; i < n_planets; ++i) {
         l_px[i] = px[i]; l_py[i] = py[i]; l_pm[i] = pm[i];
-        double cr = pr[i] + 90.0;
+        double cr = pr[i] + 28.0;
         l_close_sq[i] = cr * cr;
         double fr = pr[i] + 90.0;
         l_flyby_sq[i] = fr * fr;
@@ -123,17 +992,10 @@ static void ensure_informed_grid(int n_planets, const double* px, const double* 
             double ax = 0.0, ay = 0.0;
             unsigned long long cmask = 0ULL;
             unsigned long long fmask = 0ULL;
-            #pragma GCC ivdep
-            for (int i = 0; i < n_pad; ++i) {
-                double dx = l_px[i] - x, dy = l_py[i] - y;
-                double d2 = dx*dx + dy*dy;
-                if (d2 < 100.0) d2 = 100.0;
-                double inv_d = 1.0 / sqrt(d2);
-                double f = l_pm[i] * inv_d * inv_d * inv_d;
-                ax += dx * f; ay += dy * f;
-            }
+            planet_accel(x, y, n_pad, l_px, l_py, l_pm, 100.0,
+                         &ax, &ay, NULL, NULL, NULL, NULL);
             for (int i = 0; i < n_planets; ++i) {
-                double dx = l_px[i] - x, dy = l_py[i] - y;
+                double dx = px[i] - x, dy = py[i] - y;
                 double d2 = dx*dx + dy*dy;
                 if (d2 <= l_flyby_sq[i]) {
                     fmask |= (1ULL << i);
@@ -146,9 +1008,430 @@ static void ensure_informed_grid(int n_planets, const double* px, const double* 
             g_inf_flyby_mask[row + gx] = fmask;
         }
     }
+    ++g_informed_grid_rebuild_calls;
 }
 
-void eval_informed_batch(
+static void informed_grid_build_avx512(int n_planets, const double* px, const double* py,
+                                       const double* pr, const double* pm);
+static int informed_grid_geometry_finite(int n, const double* px, const double* py,
+                                         const double* pr, const double* pm);
+static int informed_grid_fp_environment_supported(void);
+int informed_grid_avx512_supported(void);
+
+static int informed_grid_same_scene(int n_planets, const double* px, const double* py,
+                                    const double* pr, const double* pm) {
+    if (!g_inf_valid || n_planets != g_inf_key_n) return 0;
+    for (int i = 0; i < n_planets; ++i) {
+        if (px[i] != g_inf_key_px[i] || py[i] != g_inf_key_py[i] ||
+            pr[i] != g_inf_key_pr[i] || pm[i] != g_inf_key_pm[i]) return 0;
+    }
+    return 1;
+}
+
+void ensure_informed_grid_scalar_reference(
+    int n_planets, const double* px, const double* py, const double* pr, const double* pm,
+    float* out_ax, float* out_ay, unsigned long long* out_close_mask, unsigned long long* out_flyby_mask
+) {
+    if (n_planets > 64) n_planets = 64;
+    ensure_informed_grid_scalar_reference_build(n_planets, px, py, pr, pm);
+    memcpy(out_ax, g_inf_ax, sizeof(g_inf_ax));
+    memcpy(out_ay, g_inf_ay, sizeof(g_inf_ay));
+    memcpy(out_close_mask, g_inf_close_mask, sizeof(g_inf_close_mask));
+    memcpy(out_flyby_mask, g_inf_flyby_mask, sizeof(g_inf_flyby_mask));
+    g_inf_valid = 0;
+}
+
+static void ensure_informed_grid(int n_planets, const double* px, const double* py, const double* pr, const double* pm) {
+    if (n_planets > 64) n_planets = 64;
+    if (informed_grid_same_scene(n_planets, px, py, pr, pm)) return;
+    g_inf_key_n = n_planets;
+    for (int i = 0; i < n_planets; ++i) {
+        g_inf_key_px[i] = px[i]; g_inf_key_py[i] = py[i];
+        g_inf_key_pr[i] = pr[i]; g_inf_key_pm[i] = pm[i];
+    }
+    g_inf_valid = 1;
+    if (informed_grid_avx512_supported() && informed_grid_fp_environment_supported() &&
+        informed_grid_geometry_finite(n_planets, px, py, pr, pm)) {
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+        informed_grid_build_avx512(n_planets, px, py, pr, pm);
+        ++g_informed_grid_rebuild_calls;
+        return;
+#endif
+    }
+    ensure_informed_grid_scalar_reference_build(n_planets, px, py, pr, pm);
+}
+
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract=off")))
+#else
+__attribute__((noinline, target("avx512f,avx512dq,avx512vl,no-fma")))
+#endif
+static void informed_grid_build_avx512(int n_planets, const double* px, const double* py,
+        const double* pr, const double* pm) {
+    ++g_informed_grid_simd_builder_calls;
+    double l_px[64] = {0.0}, l_py[64] = {0.0}, l_pm[64] = {0.0};
+    double close_sq[64], flyby_sq[64];
+    const int n_pad = (n_planets + 3) & ~3;
+    for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i]; l_py[i] = py[i]; l_pm[i] = pm[i];
+        double close_r = pr[i] + 28.0, flyby_r = pr[i] + 90.0;
+        close_sq[i] = close_r * close_r;
+        flyby_sq[i] = flyby_r * flyby_r;
+    }
+    for (int gy = 0; gy < INF_GH; ++gy) {
+        const double y = INF_YMIN + gy * 10.0;
+        int gx = 0;
+        for (; gx + 7 < INF_GW; gx += 8) {
+            const int lanes = 8;
+            double xs[8], axv[8] = {0}, ayv[8] = {0};
+            unsigned long long cm[8] = {0}, fm[8] = {0};
+            for (int lane = 0; lane < lanes; ++lane) xs[lane] = INF_XMIN + (gx + lane) * 10.0;
+            __m512d vx = _mm512_loadu_pd(xs), vaccx = _mm512_setzero_pd(), vaccy = _mm512_setzero_pd();
+            for (int i = 0; i < n_pad; ++i) {
+                __m512d dx = _mm512_sub_pd(_mm512_set1_pd(l_px[i]), vx);
+                __m512d dy = _mm512_sub_pd(_mm512_set1_pd(l_py[i]), _mm512_set1_pd(y));
+                __m512d d2 = _mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy));
+                __m512d min100 = _mm512_set1_pd(100.0), minfloor = _mm512_set1_pd(1e-6);
+                d2 = _mm512_mask_mov_pd(d2, _mm512_cmp_pd_mask(d2, min100, _CMP_LT_OQ), min100);
+                d2 = _mm512_mask_mov_pd(d2, _mm512_cmp_pd_mask(d2, minfloor, _CMP_LT_OQ), minfloor);
+                __m512d inv = _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(d2));
+                __m512d factor = _mm512_mul_pd(_mm512_set1_pd(l_pm[i]), inv);
+                factor = _mm512_mul_pd(factor, inv); factor = _mm512_mul_pd(factor, inv);
+                vaccx = _mm512_add_pd(vaccx, _mm512_mul_pd(dx, factor));
+                vaccy = _mm512_add_pd(vaccy, _mm512_mul_pd(dy, factor));
+            }
+            for (int i = 0; i < n_planets; ++i) {
+                for (int lane = 0; lane < lanes; ++lane) {
+                    double mdx = px[i] - xs[lane], mdy = py[i] - y;
+                    double md2 = mdx * mdx + mdy * mdy;
+                    if (md2 <= flyby_sq[i]) { fm[lane] |= 1ULL << i; if (md2 <= close_sq[i]) cm[lane] |= 1ULL << i; }
+                }
+            }
+            _mm512_storeu_pd(axv, vaccx); _mm512_storeu_pd(ayv, vaccy);
+            for (int lane = 0; lane < lanes; ++lane) {
+                const int cell = gy * INF_GW + gx + lane;
+                g_inf_ax[cell] = (float)axv[lane]; g_inf_ay[cell] = (float)ayv[lane];
+                g_inf_close_mask[cell] = cm[lane]; g_inf_flyby_mask[cell] = fm[lane];
+            }
+        }
+        for (; gx < INF_GW; ++gx) {
+            const int cell = gy * INF_GW + gx;
+            const double x = INF_XMIN + gx * 10.0;
+            double ax = 0.0, ay = 0.0;
+            unsigned long long cmask = 0ULL, fmask = 0ULL;
+            for (int i = 0; i < n_pad; ++i) {
+                double dx = l_px[i] - x, dy = l_py[i] - y, d2 = dx * dx + dy * dy;
+                if (d2 < 100.0) d2 = 100.0;
+                if (d2 < 1e-6) d2 = 1e-6;
+                double inv = 1.0 / sqrt(d2), factor = ((l_pm[i] * inv) * inv) * inv;
+                ax += dx * factor; ay += dy * factor;
+            }
+            for (int i = 0; i < n_planets; ++i) {
+                double dx = px[i] - x, dy = py[i] - y, d2 = dx * dx + dy * dy;
+                if (d2 <= flyby_sq[i]) { fmask |= 1ULL << i; if (d2 <= close_sq[i]) cmask |= 1ULL << i; }
+            }
+            g_inf_ax[cell] = (float)ax; g_inf_ay[cell] = (float)ay;
+            g_inf_close_mask[cell] = cmask; g_inf_flyby_mask[cell] = fmask;
+        }
+    }
+}
+#endif
+
+static int informed_grid_geometry_finite(int n, const double* px, const double* py, const double* pr, const double* pm) {
+    for (int i = 0; i < n; ++i) if (!isfinite(px[i]) || !isfinite(py[i]) || !isfinite(pr[i]) || !isfinite(pm[i])) return 0;
+    return 1;
+}
+
+int informed_grid_avx512_supported(void);
+
+static int informed_grid_fp_environment_supported(void) {
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+    return fegetround() == FE_TONEAREST &&
+           (_mm_getcsr() & ((1U << 15) | (1U << 6) | 0x1f80U)) == 0x1f80U;
+#else
+    return 0;
+#endif
+}
+
+int ensure_informed_grid_snapshot(
+    int builder, int n_planets, const double* px, const double* py, const double* pr, const double* pm,
+    float* out_ax, float* out_ay, unsigned long long* out_close_mask, unsigned long long* out_flyby_mask
+) {
+    if (n_planets > 64) n_planets = 64;
+    if (builder != 0) return 0;
+    ensure_informed_grid(n_planets, px, py, pr, pm);
+    memcpy(out_ax, g_inf_ax, sizeof(g_inf_ax));
+    memcpy(out_ay, g_inf_ay, sizeof(g_inf_ay));
+    memcpy(out_close_mask, g_inf_close_mask, sizeof(g_inf_close_mask));
+    memcpy(out_flyby_mask, g_inf_flyby_mask, sizeof(g_inf_flyby_mask));
+    return 1;
+}
+
+int ensure_informed_grid_snapshot_avx512(int mode, int n_planets, const double* px, const double* py,
+        const double* pr, const double* pm, float* out_ax, float* out_ay,
+        unsigned long long* out_close_mask, unsigned long long* out_flyby_mask) {
+    if (n_planets > 64) n_planets = 64;
+    (void)mode;
+    if (informed_grid_same_scene(n_planets, px, py, pr, pm)) {
+        memcpy(out_ax, g_inf_ax, sizeof(g_inf_ax)); memcpy(out_ay, g_inf_ay, sizeof(g_inf_ay));
+        memcpy(out_close_mask, g_inf_close_mask, sizeof(g_inf_close_mask)); memcpy(out_flyby_mask, g_inf_flyby_mask, sizeof(g_inf_flyby_mask));
+        return 0;
+    }
+    int used_simd = 0;
+    if (informed_grid_avx512_supported() && informed_grid_fp_environment_supported() &&
+        informed_grid_geometry_finite(n_planets, px, py, pr, pm)) {
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+        informed_grid_build_avx512(n_planets, px, py, pr, pm);
+        ++g_informed_grid_rebuild_calls; used_simd = 1;
+#endif
+    }
+    if (!used_simd) ensure_informed_grid_scalar_reference_build(n_planets, px, py, pr, pm);
+    g_inf_key_n = n_planets;
+    for (int i = 0; i < n_planets; ++i) {
+        g_inf_key_px[i] = px[i]; g_inf_key_py[i] = py[i];
+        g_inf_key_pr[i] = pr[i]; g_inf_key_pm[i] = pm[i];
+    }
+    g_inf_valid = 1;
+    memcpy(out_ax, g_inf_ax, sizeof(g_inf_ax)); memcpy(out_ay, g_inf_ay, sizeof(g_inf_ay));
+    memcpy(out_close_mask, g_inf_close_mask, sizeof(g_inf_close_mask)); memcpy(out_flyby_mask, g_inf_flyby_mask, sizeof(g_inf_flyby_mask));
+    return used_simd;
+}
+
+void sample_informed_grid_scalar(int n_points, const double* x, const double* y,
+                                 double* out_ax, double* out_ay, int* eligible) {
+    for (int i = 0; i < n_points; ++i) {
+        out_ax[i] = 0.0;
+        out_ay[i] = 0.0;
+        eligible[i] = 0;
+
+        int gx = (int)((x[i] - INF_XMIN) * INF_INV);
+        int gy = (int)((y[i] - INF_YMIN) * INF_INV);
+        if (gx < 0 || gx >= INF_GW - 1 || gy < 0 || gy >= INF_GH - 1) continue;
+
+        int cell_idx = gy * INF_GW + gx;
+        if (g_inf_close_mask[cell_idx] != 0ULL) continue;
+
+        double fx = (x[i] - INF_XMIN) * INF_INV - gx;
+        double fy = (y[i] - INF_YMIN) * INF_INV - gy;
+        double w00 = (1.0 - fx) * (1.0 - fy);
+        double w10 = fx * (1.0 - fy);
+        double w01 = (1.0 - fx) * fy;
+        double w11 = fx * fy;
+        out_ax[i] = w00 * g_inf_ax[cell_idx] + w10 * g_inf_ax[cell_idx + 1] +
+                    w01 * g_inf_ax[cell_idx + INF_GW] +
+                    w11 * g_inf_ax[cell_idx + INF_GW + 1];
+        out_ay[i] = w00 * g_inf_ay[cell_idx] + w10 * g_inf_ay[cell_idx + 1] +
+                    w01 * g_inf_ay[cell_idx + INF_GW] +
+                    w11 * g_inf_ay[cell_idx + INF_GW + 1];
+        eligible[i] = 1;
+    }
+}
+
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma")))
+#endif
+static void sample_informed_grid_avx512_impl(int n, const double* x, const double* y,
+                                             double* out_ax, double* out_ay, int* eligible) {
+    int indices[8] = {0};
+    double fx_lane[8] = {0.0}, fy_lane[8] = {0.0};
+    unsigned int lane_mask = 0;
+    for (int lane = 0; lane < n; ++lane) {
+        out_ax[lane] = 0.0;
+        out_ay[lane] = 0.0;
+        eligible[lane] = 0;
+        int gx = (int)((x[lane] - INF_XMIN) * INF_INV);
+        int gy = (int)((y[lane] - INF_YMIN) * INF_INV);
+        if (gx < 0 || gx >= INF_GW - 1 || gy < 0 || gy >= INF_GH - 1) continue;
+        int cell_idx = gy * INF_GW + gx;
+        if (g_inf_close_mask[cell_idx] != 0ULL) continue;
+        indices[lane] = cell_idx;
+        fx_lane[lane] = (x[lane] - INF_XMIN) * INF_INV - gx;
+        fy_lane[lane] = (y[lane] - INF_YMIN) * INF_INV - gy;
+        eligible[lane] = 1;
+        lane_mask |= 1U << lane;
+    }
+
+    __m256i idx = _mm256_loadu_si256((const __m256i*)indices);
+    __m512d fx = _mm512_loadu_pd(fx_lane), fy = _mm512_loadu_pd(fy_lane);
+    __m512d one_minus_fx = _mm512_sub_pd(_mm512_set1_pd(1.0), fx);
+    __m512d one_minus_fy = _mm512_sub_pd(_mm512_set1_pd(1.0), fy);
+    __m512d w00 = _mm512_mul_pd(one_minus_fx, one_minus_fy);
+    __m512d w10 = _mm512_mul_pd(fx, one_minus_fy);
+    __m512d w01 = _mm512_mul_pd(one_minus_fx, fy);
+    __m512d w11 = _mm512_mul_pd(fx, fy);
+
+    __m512d ax00 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, idx, g_inf_ax, 4));
+    __m512d ax10 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, _mm256_add_epi32(idx, _mm256_set1_epi32(1)), g_inf_ax, 4));
+    __m512d ax01 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, _mm256_add_epi32(idx, _mm256_set1_epi32(INF_GW)), g_inf_ax, 4));
+    __m512d ax11 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, _mm256_add_epi32(idx, _mm256_set1_epi32(INF_GW + 1)), g_inf_ax, 4));
+    __m512d ay00 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, idx, g_inf_ay, 4));
+    __m512d ay10 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, _mm256_add_epi32(idx, _mm256_set1_epi32(1)), g_inf_ay, 4));
+    __m512d ay01 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, _mm256_add_epi32(idx, _mm256_set1_epi32(INF_GW)), g_inf_ay, 4));
+    __m512d ay11 = _mm512_cvtps_pd(_mm256_mmask_i32gather_ps(_mm256_setzero_ps(), (__mmask8)0xff, _mm256_add_epi32(idx, _mm256_set1_epi32(INF_GW + 1)), g_inf_ay, 4));
+
+    __m512d ax = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(w00, ax00), _mm512_mul_pd(w10, ax10)), _mm512_mul_pd(w01, ax01)), _mm512_mul_pd(w11, ax11));
+    __m512d ay = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(w00, ay00), _mm512_mul_pd(w10, ay10)), _mm512_mul_pd(w01, ay01)), _mm512_mul_pd(w11, ay11));
+    double ax_result[8], ay_result[8];
+    _mm512_storeu_pd(ax_result, ax);
+    _mm512_storeu_pd(ay_result, ay);
+    for (int lane = 0; lane < n; ++lane) {
+        out_ax[lane] = (lane_mask & (1U << lane)) != 0 ? ax_result[lane] : 0.0;
+        out_ay[lane] = (lane_mask & (1U << lane)) != 0 ? ay_result[lane] : 0.0;
+    }
+}
+#endif
+
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract=off")))
+static void eval_informed_grid_octet(
+    double ox, double oy, int n_planets, const double* px, const double* py,
+    const double* pr, const double* pr_sq, const double* pm, int n_enemies,
+    const double* ex, const double* ey, int n_angles, const double* angles,
+    double speed, double base_dt, double max_frames, int min_slingshots,
+    EvalResult* results
+) {
+    ++g_grid_trajectory_eval_calls;
+    if (n_planets > 64) n_planets = 64;
+    double arena_xmin = -500.0, arena_ymin = -500.0;
+    double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    double close_sq[64], fly_sq[64];
+    for (int i = 0; i < n_planets; ++i) {
+        arena_xmin = fmin(arena_xmin, px[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, px[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, py[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, py[i] + 500.0);
+        const double close_radius = pr[i] + 28.0;
+        close_sq[i] = close_radius * close_radius;
+        const double fly_radius = pr[i] + 65.0;
+        fly_sq[i] = fly_radius * fly_radius;
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        arena_xmin = fmin(arena_xmin, ex[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, ex[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, ey[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
+    }
+
+    GridTrajectoryLane lanes[8];
+    double swept[8][64] = {{0.0}}, bent[8][64] = {{0.0}};
+    int approached[8][64] = {{0}};
+    unsigned long long completed_mask[8] = {0};
+    int original_index[8];
+    const int real_lanes = n_angles < 8 ? n_angles : 8;
+    __mmask8 active_mask = 0;
+    for (int lane = 0; lane < 8; ++lane) {
+        original_index[lane] = -1;
+        if (lane < real_lanes) {
+            original_index[lane] = lane;
+            grid_lane_init(&lanes[lane], ox, oy, angles[lane], speed,
+                           n_planets, n_planets, px, py, pm, close_sq, max_frames);
+            if (lanes[lane].active) active_mask |= (__mmask8)(1U << lane);
+        } else {
+            memset(&lanes[lane], 0, sizeof(lanes[lane]));
+        }
+    }
+
+    while (active_mask) {
+        double query_x[8] = {ox, ox, ox, ox, ox, ox, ox, ox};
+        double query_y[8] = {oy, oy, oy, oy, oy, oy, oy, oy};
+        double next_x[8] = {ox, ox, ox, ox, ox, ox, ox, ox};
+        double next_y[8] = {oy, oy, oy, oy, oy, oy, oy, oy};
+        double sampled_ax[8] = {0.0}, sampled_ay[8] = {0.0};
+        int sampled_eligible[8] = {0};
+        double lane_dt[8] = {0.0};
+        for (int lane = 0; lane < real_lanes; ++lane) {
+            if (!(active_mask & (__mmask8)(1U << lane))) continue;
+            const double dt = (base_dt > 0.25 && lanes[lane].near_planet) ? 0.25 : base_dt;
+            lane_dt[lane] = dt;
+            const double half_dt_sq = 0.5 * dt * dt;
+            next_x[lane] = lanes[lane].x + lanes[lane].vx * dt + lanes[lane].ax * half_dt_sq;
+            next_y[lane] = lanes[lane].y + lanes[lane].vy * dt + lanes[lane].ay * half_dt_sq;
+            query_x[lane] = next_x[lane];
+            query_y[lane] = next_y[lane];
+        }
+        sample_informed_grid_avx512_impl(8, query_x, query_y,
+                                         sampled_ax, sampled_ay, sampled_eligible);
+        for (int lane = 0; lane < real_lanes; ++lane) {
+            if (!(active_mask & (__mmask8)(1U << lane))) continue;
+            grid_lane_finish_step(&lanes[lane], ox, oy, next_x[lane], next_y[lane],
+                                 sampled_ax[lane], sampled_ay[lane], sampled_eligible[lane],
+                                 lane_dt[lane], arena_xmin, arena_xmax, arena_ymin, arena_ymax,
+                                 n_planets, n_planets, px, py, pr_sq, pm, close_sq, fly_sq,
+                                 n_enemies, ex, ey, min_slingshots, swept[lane], bent[lane],
+                                 approached[lane], &completed_mask[lane], max_frames);
+            if (!lanes[lane].active) active_mask &= (__mmask8)~(1U << lane);
+        }
+    }
+
+    for (int lane = 0; lane < real_lanes; ++lane) {
+        EvalResult* result = &results[original_index[lane]];
+        result->miss = lanes[lane].best_sq < 1e29 ? sqrt(lanes[lane].best_sq) : 1e30;
+        if (!lanes[lane].best_signed_valid) result->signed_miss = 1e30;
+        else {
+            const double signed_distance = lanes[lane].best_sq == lanes[lane].best_signed_sq &&
+                                           lanes[lane].best_sq < 1e29
+                ? result->miss : sqrt(lanes[lane].best_signed_sq);
+            result->signed_miss = lanes[lane].best_signed_positive ? signed_distance : -signed_distance;
+        }
+        result->confidence = 1.0;
+        result->flight_frames = lanes[lane].best_frame;
+        result->target_index = lanes[lane].best_target;
+        result->slingshots = lanes[lane].best_slingshots;
+        result->max_slingshots = lanes[lane].slingshots;
+    }
+}
+#endif
+
+int informed_grid_avx512_supported(void) {
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+#else
+    return 0;
+#endif
+}
+
+int sample_informed_grid_avx512(int n, const double* x, const double* y,
+                                double* out_ax, double* out_ay, int* eligible) {
+    if (n < 1 || n > 8 || !informed_grid_avx512_supported()) return 0;
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+    sample_informed_grid_avx512_impl(n, x, y, out_ax, out_ay, eligible);
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static unsigned long long g_informed_grid_simd_chunks = 0ULL;
+
+unsigned long long informed_grid_simd_chunk_count(void) { return g_informed_grid_simd_chunks; }
+
+void sample_informed_grid_batch(int n, const double* x, const double* y,
+                                double* out_ax, double* out_ay, int* eligible) {
+    if (n <= 0) return;
+    if (!informed_grid_avx512_supported()) {
+        sample_informed_grid_scalar(n, x, y, out_ax, out_ay, eligible);
+        return;
+    }
+    int offset = 0;
+    for (; offset + 8 <= n; offset += 8) {
+        sample_informed_grid_avx512_impl(8, x + offset, y + offset,
+                                         out_ax + offset, out_ay + offset, eligible + offset);
+        ++g_informed_grid_simd_chunks;
+    }
+    if (offset < n) {
+        sample_informed_grid_avx512_impl(n - offset, x + offset, y + offset,
+                                         out_ax + offset, out_ay + offset, eligible + offset);
+        ++g_informed_grid_simd_chunks;
+    }
+}
+
+void eval_informed_scalar(
     double ox, double oy,
     int n_planets, const double* px, const double* py, const double* pr, const double* pr_sq, const double* pm,
     int n_enemies, const double* ex, const double* ey, int focus_target,
@@ -156,13 +1439,28 @@ void eval_informed_batch(
     double speed, double base_dt, double max_frames, int min_slingshots, int use_grid,
     EvalResult* results
 ) {
+    (void)focus_target;
     if (n_planets > 64) n_planets = 64;
+    double arena_xmin = -500.0, arena_ymin = -500.0;
+    double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    for (int i = 0; i < n_planets; ++i) {
+        arena_xmin = fmin(arena_xmin, px[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, px[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, py[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, py[i] + 500.0);
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        arena_xmin = fmin(arena_xmin, ex[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, ex[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, ey[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
+    }
     if (use_grid) {
         ensure_informed_grid(n_planets, px, py, pr, pm);
     }
     __attribute__((aligned(32))) double l_px[64] = {0};
     __attribute__((aligned(32))) double l_py[64] = {0};
-    __attribute__((aligned(32))) double l_pr[64] = {0};
     __attribute__((aligned(32))) double l_pr_sq[64] = {0};
     __attribute__((aligned(32))) double l_pm[64] = {0};
     __attribute__((aligned(32))) double l_fly_sq[64] = {0};
@@ -171,12 +1469,11 @@ void eval_informed_batch(
     for (int i = 0; i < n_planets; ++i) {
         l_px[i] = px[i];
         l_py[i] = py[i];
-        l_pr[i] = pr[i];
         l_pr_sq[i] = pr_sq[i];
         l_pm[i] = pm[i];
         double fr = pr[i] + 90.0;
         l_fly_sq[i] = fr * fr;
-        double cr = pr[i] + 90.0;
+        double cr = pr[i] + (min_slingshots > 0 ? 90.0 : 28.0);
         l_close_sq[i] = cr * cr;
     }
 
@@ -187,14 +1484,7 @@ void eval_informed_batch(
         double x = ox, y = oy;
         double ax = 0.0, ay = 0.0;
         int near_planet = 0;
-        #pragma GCC ivdep
-        for (int i = 0; i < n_pad; ++i) {
-            double dx = l_px[i] - x, dy = l_py[i] - y;
-            double d2 = dx*dx + dy*dy;
-            double inv_d = 1.0 / sqrt(d2);
-            double f = l_pm[i] * inv_d * inv_d * inv_d;
-            ax += dx * f; ay += dy * f;
-        }
+        planet_accel(x, y, n_pad, l_px, l_py, l_pm, 0.0, &ax, &ay, NULL, NULL, NULL, NULL);
         for (int i = 0; i < n_planets; ++i) {
             double dx = l_px[i] - x, dy = l_py[i] - y;
             double d2 = dx*dx + dy*dy;
@@ -209,7 +1499,9 @@ void eval_informed_batch(
         int left_source = 0;
 
         double best_sq = 1e30;
-        double best_signed = 1e30;
+        double best_signed_sq = 0.0;
+        int best_signed_positive = 1;
+        int best_signed_valid = 0;
         int best_target = 0;
         double best_frame = 1.0;
         int best_slingshots = 0;
@@ -222,7 +1514,7 @@ void eval_informed_batch(
 
             double nx = x + vx * dt + ax * dt_sq_half;
             double ny = y + vy * dt + ay * dt_sq_half;
-            if (nx < -500.0 || nx > 2385.0 || ny < -500.0 || ny > 1560.0) break;
+            if (nx < arena_xmin || nx > arena_xmax || ny < arena_ymin || ny > arena_ymax) break;
 
             double sdx = nx - x, sdy = ny - y;
             double seg_sq = sdx*sdx + sdy*sdy;
@@ -237,7 +1529,9 @@ void eval_informed_batch(
             int gy = (int)((ny - INF_YMIN) * INF_INV);
             int cell_idx = gy * INF_GW + gx;
 
-            if (use_grid && gx >= 0 && gx < INF_GW - 1 && gy >= 0 && gy < INF_GH - 1 && !g_inf_flyby_mask[cell_idx]) {
+            int in_grid = use_grid && gx >= 0 && gx < INF_GW - 1 && gy >= 0 && gy < INF_GH - 1;
+            unsigned long long step_mask = in_grid ? (min_slingshots > 0 ? g_inf_flyby_mask[cell_idx] : g_inf_close_mask[cell_idx]) : 1ULL;
+            if (use_grid && in_grid && !step_mask) {
                 near_planet = 0;
                 double fx = (nx - INF_XMIN) * INF_INV - gx;
                 double fy = (ny - INF_YMIN) * INF_INV - gy;
@@ -249,17 +1543,16 @@ void eval_informed_batch(
                 nay = w00 * g_inf_ay[cell_idx] + w10 * g_inf_ay[cell_idx + 1] + w01 * g_inf_ay[cell_idx + INF_GW] + w11 * g_inf_ay[cell_idx + INF_GW + 1];
             } else {
                 near_planet = 0;
-                #pragma GCC ivdep
-                for (int i = 0; i < n_pad; ++i) {
-                    double dx = l_px[i] - nx, dy = l_py[i] - ny;
-                    double d2 = dx*dx + dy*dy;
-                    double inv_d = 1.0 / sqrt(d2);
-                    double f = l_pm[i] * inv_d * inv_d * inv_d;
-                    nax += dx * f; nay += dy * f;
+                double step_dx[64], step_dy[64], step_d2[64], step_inv_d[64];
+                if (min_slingshots > 0) {
+                    planet_accel(nx, ny, n_pad, l_px, l_py, l_pm, 0.0, &nax, &nay,
+                                 step_dx, step_dy, step_d2, step_inv_d);
+                } else {
+                    planet_accel(nx, ny, n_pad, l_px, l_py, l_pm, 0.0, &nax, &nay,
+                                 NULL, NULL, step_d2, NULL);
                 }
                 for (int i = 0; i < n_planets; ++i) {
-                    double dx = l_px[i] - nx, dy = l_py[i] - ny;
-                    double d2 = dx*dx + dy*dy;
+                    double d2 = step_d2[i];
                     if (d2 <= l_close_sq[i]) {
                         near_planet = 1;
                         if (d2 <= l_pr_sq[i]) {
@@ -267,41 +1560,28 @@ void eval_informed_batch(
                             break;
                         }
                         if (dt >= 0.2 && seg_sq > 0.0) {
-                            double u = ((l_px[i] - x)*sdx + (l_py[i] - y)*sdy) / seg_sq;
-                            double frac = u < 0.0 ? 0.0 : (u > 1.0 ? 1.0 : u);
-                            double cdx = x + frac*sdx - l_px[i];
-                            double cdy = y + frac*sdy - l_py[i];
-                            if (cdx*cdx + cdy*cdy <= l_pr_sq[i]) {
+                            double d_segment_sq = closest_segment_sq(x, y, sdx, sdy, seg_sq, l_px[i], l_py[i], NULL, NULL);
+                            if (d_segment_sq <= l_pr_sq[i]) {
                                 crashed = 1;
                                 break;
                             }
                         }
                     }
                     if (min_slingshots > 0 && !(completed_mask & (1ULL << i)) && d2 <= l_fly_sq[i]) {
+                        double dx = step_dx[i], dy = step_dy[i];
                         double rx = -dx, ry = -dy;
-                        double radial_dot = rx * sdx + ry * sdy;
-                        if (radial_dot < 0.0) {
-                            approached[i] = 1;
-                        }
-                        if (approached[i]) {
-                            double d_theta = (rx * sdy - ry * sdx) / d2;
-                            swept[i] += d_theta;
-                            double inv_d = 1.0 / sqrt(d2);
-                            double f = l_pm[i] * inv_d * inv_d * inv_d;
-                            double pax = dx * f, pay = dy * f;
-                            double d_psi = fabs(vx * pay - vy * pax) * dt / v_sq;
-                            bent[i] += d_psi;
-                            if ((fabs(swept[i]) >= 0.85 && bent[i] >= 0.22 && radial_dot > 0.0) ||
-                                (fabs(swept[i]) >= 1.50 && bent[i] >= 0.35)) {
-                                completed_mask |= (1ULL << i);
-                                slingshots++;
-                            }
+                        if (informed_update_slingshots(rx, ry, sdx, sdy, d2, dx, dy, l_pm[i], step_inv_d[i], vx, vy, dt, v_sq,
+                                              &swept[i], &bent[i], &approached[i])) {
+                            completed_mask |= (1ULL << i);
+                            slingshots++;
                         }
                     }
                 }
             }
             if (crashed) {
-                if (best_sq <= 16.0) break;
+                double passed_dot = (nx - ex[best_target]) * vx + (ny - ey[best_target]) * vy;
+                if (best_sq <= 16.0 && best_slingshots >= min_slingshots) break;
+                if ((base_dt > 0.1 || use_grid != 0) && best_sq <= 225.0 && passed_dot > 0.0 && best_slingshots >= min_slingshots) break;
                 best_sq = 1e30;
                 break;
             }
@@ -311,7 +1591,7 @@ void eval_informed_batch(
 
             double src_d2 = (nx - ox)*(nx - ox) + (ny - oy)*(ny - oy);
             if (left_source && src_d2 <= 16.0) {
-                if (best_sq > 16.0) best_sq = 1e30;
+                if (best_sq > 16.0 || best_slingshots < min_slingshots) best_sq = 1e30;
                 break;
             }
             if (src_d2 > 25.0) left_source = 1;
@@ -323,11 +1603,7 @@ void eval_informed_batch(
                     if (edx0*edx0 + edy0*edy0 > 3600.0) continue;
                     double d2;
                     if (seg_sq > 0.0) {
-                        double u = ((ex[e] - x)*sdx + (ey[e] - y)*sdy) / seg_sq;
-                        double frac = u < 0.0 ? 0.0 : (u > 1.0 ? 1.0 : u);
-                        double edx = x + frac*sdx - ex[e];
-                        double edy = y + frac*sdy - ey[e];
-                        d2 = edx*edx + edy*edy;
+                        d2 = closest_segment_sq(x, y, sdx, sdy, seg_sq, ex[e], ey[e], NULL, NULL);
                     } else {
                         d2 = edx0*edx0 + edy0*edy0;
                     }
@@ -342,27 +1618,22 @@ void eval_informed_batch(
                     break;
                 }
             } else {
-                int e_start = (focus_target >= 0 && focus_target < n_enemies) ? focus_target : 0;
-                int e_end = (focus_target >= 0 && focus_target < n_enemies) ? (focus_target + 1) : n_enemies;
-                for (int e = e_start; e < e_end; ++e) {
+                for (int e = 0; e < n_enemies; ++e) {
                     double px_e = nx - ex[e], py_e = ny - ey[e];
                     double d2_end = px_e*px_e + py_e*py_e;
                     if (d2_end > best_sq + 3600.0) continue;
                     double d2 = d2_end;
                     if (dt >= 0.2 && seg_sq > 0.0 && d2_end < 3600.0) {
-                        double u = ((ex[e] - x)*sdx + (ey[e] - y)*sdy) / seg_sq;
-                        double frac = u < 0.0 ? 0.0 : (u > 1.0 ? 1.0 : u);
-                        px_e = x + frac*sdx - ex[e];
-                        py_e = y + frac*sdy - ey[e];
-                        d2 = px_e*px_e + py_e*py_e;
+                        d2 = closest_segment_sq(x, y, sdx, sdy, seg_sq, ex[e], ey[e], &px_e, &py_e);
                     }
                     if (d2 < best_sq) {
                         best_sq = d2;
                         best_target = e;
                         best_frame = t_frame;
                         best_slingshots = slingshots;
-                        double d_val = sqrt(d2);
-                        best_signed = (sdx * py_e - sdy * px_e) >= 0.0 ? d_val : -d_val;
+                        best_signed_sq = d2;
+                        best_signed_positive = (sdx * py_e - sdy * px_e) >= 0.0;
+                        best_signed_valid = 1;
                     }
                 }
                 if (best_sq <= 16.0 && best_frame < t_frame) {
@@ -375,13 +1646,754 @@ void eval_informed_batch(
             ax = nax; ay = nay;
         }
         results[a].miss = best_sq < 1e29 ? sqrt(best_sq) : 1e30;
-        results[a].signed_miss = best_signed;
+        if (!best_signed_valid) {
+            results[a].signed_miss = 1e30;
+        } else {
+            double signed_distance = best_sq == best_signed_sq && best_sq < 1e29
+                ? results[a].miss : sqrt(best_signed_sq);
+            results[a].signed_miss = best_signed_positive ? signed_distance : -signed_distance;
+        }
         results[a].confidence = 1.0;
         results[a].flight_frames = best_frame;
         results[a].target_index = best_target;
         results[a].slingshots = best_slingshots;
         results[a].max_slingshots = slingshots;
     }
+}
+
+static unsigned long long g_pair_eval_calls = 0;
+static unsigned long long g_quad_eval_calls = 0;
+static unsigned long long g_quad_refill_calls = 0;
+
+void reset_pair_eval_calls(void) { g_pair_eval_calls = 0; }
+unsigned long long get_pair_eval_calls(void) { return g_pair_eval_calls; }
+void reset_quad_eval_calls(void) { g_quad_eval_calls = 0; }
+unsigned long long get_quad_eval_calls(void) { return g_quad_eval_calls; }
+void reset_quad_refill_calls(void) { g_quad_refill_calls = 0; }
+unsigned long long get_quad_refill_calls(void) { return g_quad_refill_calls; }
+int gravity_quad_uses_avx2(void) {
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__SSE2__)
+static void eval_informed_pair(
+    double ox, double oy, int n_planets, const double* px, const double* py,
+    const double* pr, const double* pr_sq, const double* pm, int n_enemies, const double* ex,
+    const double* ey, double speed, double base_dt, double max_frames,
+    const double* angles, EvalResult* results
+) {
+    ++g_pair_eval_calls;
+    if (n_planets > 64) n_planets = 64;
+    double arena_xmin = -500.0, arena_ymin = -500.0;
+    double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    for (int i = 0; i < n_planets; ++i) {
+        arena_xmin = fmin(arena_xmin, px[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, px[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, py[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, py[i] + 500.0);
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        arena_xmin = fmin(arena_xmin, ex[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, ex[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, ey[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
+    }
+    double close_sq[64];
+    for (int i = 0; i < n_planets; ++i) {
+        double cr = pr[i] + 28.0;
+        close_sq[i] = cr * cr;
+    }
+    double x_lane[2] = {ox, ox}, y_lane[2] = {oy, oy};
+    double vx_lane[2], vy_lane[2], ax_lane[2], ay_lane[2];
+    int active[2] = {max_frames > 0.0, max_frames > 0.0}, left_source[2] = {0, 0};
+    double best_sq[2] = {1e30, 1e30}, best_signed_sq[2] = {0.0, 0.0};
+    int best_signed_positive[2] = {1, 1}, best_signed_valid[2] = {0, 0};
+    int best_target[2] = {0, 0}, best_slingshots[2] = {0, 0}, slingshots[2] = {0, 0};
+    double best_frame[2] = {1.0, 1.0}, t_frame[2] = {0.0, 0.0};
+    for (int lane = 0; lane < 2; ++lane) {
+        double rad = angles[lane] * (3.14159265358979323846 / 180.0);
+        vx_lane[lane] = speed * cos(rad);
+        vy_lane[lane] = -speed * sin(rad);
+    }
+    gravity_pair_accel_impl(ox, oy, ox, oy, n_planets, px, py, pr_sq, pm, 0.0, 0, ax_lane, ay_lane);
+    const __m128d dt_v = _mm_set1_pd(base_dt);
+    const __m128d half_dt_sq_v = _mm_set1_pd(0.5 * base_dt * base_dt);
+    while (active[0] || active[1]) {
+        __m128d x = _mm_loadu_pd(x_lane), y = _mm_loadu_pd(y_lane);
+        __m128d vx = _mm_loadu_pd(vx_lane), vy = _mm_loadu_pd(vy_lane);
+        __m128d ax = _mm_loadu_pd(ax_lane), ay = _mm_loadu_pd(ay_lane);
+        __m128d nx_v = _mm_add_pd(_mm_add_pd(x, _mm_mul_pd(vx, dt_v)), _mm_mul_pd(ax, half_dt_sq_v));
+        __m128d ny_v = _mm_add_pd(_mm_add_pd(y, _mm_mul_pd(vy, dt_v)), _mm_mul_pd(ay, half_dt_sq_v));
+        double nx_lane[2], ny_lane[2];
+        _mm_storeu_pd(nx_lane, nx_v); _mm_storeu_pd(ny_lane, ny_v);
+        double next_ax[2], next_ay[2];
+        gravity_pair_accel_impl(nx_lane[0], ny_lane[0], nx_lane[1], ny_lane[1], n_planets,
+                                px, py, pr_sq, pm, 0.0, 0, next_ax, next_ay);
+        __m128d next_vx_v = _mm_add_pd(vx, _mm_mul_pd(_mm_add_pd(ax, _mm_loadu_pd(next_ax)), _mm_set1_pd(0.5 * base_dt)));
+        __m128d next_vy_v = _mm_add_pd(vy, _mm_mul_pd(_mm_add_pd(ay, _mm_loadu_pd(next_ay)), _mm_set1_pd(0.5 * base_dt)));
+        double next_vx[2], next_vy[2];
+        _mm_storeu_pd(next_vx, next_vx_v); _mm_storeu_pd(next_vy, next_vy_v);
+        for (int lane = 0; lane < 2; ++lane) {
+            if (!active[lane]) continue;
+            double nx = nx_lane[lane], ny = ny_lane[lane];
+            double sdx = nx - x_lane[lane], sdy = ny - y_lane[lane];
+            double v_sq = vx_lane[lane]*vx_lane[lane] + vy_lane[lane]*vy_lane[lane];
+            if (v_sq < 1e-6) v_sq = 1e-6;
+            t_frame[lane] += base_dt;
+            if (nx < arena_xmin || nx > arena_xmax || ny < arena_ymin || ny > arena_ymax) { active[lane] = 0; continue; }
+            int crashed = 0;
+            for (int i = 0; i < n_planets; ++i) {
+                double dx = px[i] - nx, dy = py[i] - ny;
+                double d2 = dx*dx + dy*dy;
+                if (d2 <= close_sq[i]) {
+                    if (d2 <= pr_sq[i]) { crashed = 1; break; }
+                }
+            }
+            if (crashed) {
+                double passed_dot = (nx - ex[best_target[lane]]) * vx_lane[lane] + (ny - ey[best_target[lane]]) * vy_lane[lane];
+                if (best_sq[lane] <= 16.0 && best_slingshots[lane] >= 0) { active[lane] = 0; continue; }
+                if (base_dt > 0.1 && best_sq[lane] <= 225.0 && passed_dot > 0.0 && best_slingshots[lane] >= 0) { active[lane] = 0; continue; }
+                best_sq[lane] = 1e30; active[lane] = 0; continue;
+            }
+            double src_d2 = (nx - ox)*(nx - ox) + (ny - oy)*(ny - oy);
+            if (left_source[lane] && src_d2 <= 16.0) {
+                if (best_sq[lane] > 16.0) best_sq[lane] = 1e30;
+                active[lane] = 0; continue;
+            }
+            if (src_d2 > 25.0) left_source[lane] = 1;
+            for (int e = 0; e < n_enemies; ++e) {
+                double px_e = nx - ex[e], py_e = ny - ey[e];
+                double d2_end = px_e*px_e + py_e*py_e;
+                if (d2_end > best_sq[lane] + 3600.0) continue;
+                double d2 = d2_end;
+                if (d2 < best_sq[lane]) {
+                    best_sq[lane] = d2; best_target[lane] = e; best_frame[lane] = t_frame[lane];
+                    best_signed_sq[lane] = d2; best_signed_positive[lane] = (sdx * py_e - sdy * px_e) >= 0.0; best_signed_valid[lane] = 1;
+                }
+            }
+            if (best_sq[lane] <= 16.0 && best_frame[lane] < t_frame[lane]) { active[lane] = 0; continue; }
+            x_lane[lane] = nx; y_lane[lane] = ny; vx_lane[lane] = next_vx[lane]; vy_lane[lane] = next_vy[lane];
+            ax_lane[lane] = next_ax[lane]; ay_lane[lane] = next_ay[lane];
+            if (t_frame[lane] >= max_frames) active[lane] = 0;
+        }
+    }
+    for (int lane = 0; lane < 2; ++lane) {
+        results[lane].miss = best_sq[lane] < 1e29 ? sqrt(best_sq[lane]) : 1e30;
+        if (!best_signed_valid[lane]) results[lane].signed_miss = 1e30;
+        else {
+            double signed_d = best_sq[lane] == best_signed_sq[lane] && best_sq[lane] < 1e29 ? results[lane].miss : sqrt(best_signed_sq[lane]);
+            results[lane].signed_miss = best_signed_positive[lane] ? signed_d : -signed_d;
+        }
+        results[lane].confidence = 1.0; results[lane].flight_frames = best_frame[lane];
+        results[lane].target_index = best_target[lane]; results[lane].slingshots = best_slingshots[lane];
+        results[lane].max_slingshots = slingshots[lane];
+    }
+}
+#endif
+
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,no-fma")))
+static inline void store_quad_lane_result(EvalResult* result, double best_sq,
+                                          double best_signed_sq, int best_signed_positive,
+                                          int best_signed_valid, int best_target,
+                                          double best_frame, int best_slingshots,
+                                          int slingshots) {
+    result->miss = best_sq < 1e29 ? sqrt(best_sq) : 1e30;
+    if (!best_signed_valid) result->signed_miss = 1e30;
+    else {
+        double signed_d = best_sq == best_signed_sq && best_sq < 1e29 ? result->miss : sqrt(best_signed_sq);
+        result->signed_miss = best_signed_positive ? signed_d : -signed_d;
+    }
+    result->confidence = 1.0;
+    result->flight_frames = best_frame;
+    result->target_index = best_target;
+    result->slingshots = best_slingshots;
+    result->max_slingshots = slingshots;
+}
+
+__attribute__((target("avx2,no-fma")))
+static void eval_informed_quad(
+    double ox, double oy, int n_planets, const double* px, const double* py,
+    const double* pr, const double* pr_sq, const double* pm, int n_enemies,
+    const double* ex, const double* ey, int n_angles, const double* angles,
+    double speed, double base_dt, double max_frames, EvalResult* results
+) {
+    ++g_quad_eval_calls;
+    if (n_planets > 64) n_planets = 64;
+    double arena_xmin = -500.0, arena_ymin = -500.0;
+    double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    for (int i = 0; i < n_planets; ++i) {
+        arena_xmin = fmin(arena_xmin, px[i] - 500.0); arena_xmax = fmax(arena_xmax, px[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, py[i] - 500.0); arena_ymax = fmax(arena_ymax, py[i] + 500.0);
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        arena_xmin = fmin(arena_xmin, ex[i] - 500.0); arena_xmax = fmax(arena_xmax, ex[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, ey[i] - 500.0); arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
+    }
+    double close_sq[64];
+    for (int i = 0; i < n_planets; ++i) { double cr = pr[i] + 28.0; close_sq[i] = cr * cr; }
+    if (max_frames <= 0.0) {
+        for (int a = 0; a < n_angles; ++a)
+            store_quad_lane_result(&results[a], 1e30, 0.0, 1, 0, 0, 1.0, 0, 0);
+        return;
+    }
+    __m256d initial_ax_v, initial_ay_v;
+    gravity_quad_accel_impl(_mm256_set1_pd(ox), _mm256_set1_pd(oy), n_planets,
+                            px, py, pr_sq, pm, 0.0, 0, NULL, NULL,
+                            &initial_ax_v, &initial_ay_v);
+    const double initial_ax = _mm256_cvtsd_f64(initial_ax_v);
+    const double initial_ay = _mm256_cvtsd_f64(initial_ay_v);
+    const __m256d dt_v = _mm256_set1_pd(base_dt);
+    const __m256d dt_sq_half_v = _mm256_set1_pd(0.5 * base_dt * base_dt);
+    const __m256d dt_half_v = _mm256_set1_pd(0.5 * base_dt);
+    double x_lane[4] = {ox, ox, ox, ox}, y_lane[4] = {oy, oy, oy, oy};
+    double vx_lane[4] = {0.0, 0.0, 0.0, 0.0}, vy_lane[4] = {0.0, 0.0, 0.0, 0.0};
+    double ax_lane[4] = {initial_ax, initial_ax, initial_ax, initial_ax};
+    double ay_lane[4] = {initial_ay, initial_ay, initial_ay, initial_ay};
+    int active[4] = {0, 0, 0, 0};
+    int lane_angle[4] = {-1, -1, -1, -1};
+    double best_sq[4] = {1e30, 1e30, 1e30, 1e30};
+    double best_signed_sq[4] = {0.0, 0.0, 0.0, 0.0};
+    int best_signed_positive[4] = {1, 1, 1, 1}, best_signed_valid[4] = {0, 0, 0, 0};
+    int best_target[4] = {0, 0, 0, 0}, best_slingshots[4] = {0, 0, 0, 0};
+    int max_slingshots[4] = {0, 0, 0, 0};
+    double best_frame[4] = {1.0, 1.0, 1.0, 1.0}, t_frame[4] = {0.0, 0.0, 0.0, 0.0};
+    int next_angle = 0;
+    for (int lane = 0; lane < 4 && next_angle < n_angles; ++lane) {
+        int index = next_angle++;
+        double rad = angles[index] * (3.14159265358979323846 / 180.0);
+        vx_lane[lane] = speed * cos(rad);
+        vy_lane[lane] = -speed * sin(rad);
+        lane_angle[lane] = index;
+        active[lane] = 1;
+    }
+    __m256d x_state = _mm256_loadu_pd(x_lane), y_state = _mm256_loadu_pd(y_lane);
+    __m256d vx_state = _mm256_loadu_pd(vx_lane), vy_state = _mm256_loadu_pd(vy_lane);
+    __m256d ax_state = _mm256_loadu_pd(ax_lane), ay_state = _mm256_loadu_pd(ay_lane);
+    __m256d frame_state = _mm256_setzero_pd();
+    __m256d signed_sq_state = _mm256_setzero_pd();
+    __m256d left_source_state = _mm256_setzero_pd();
+    const __m256d one_dt = _mm256_set1_pd(base_dt);
+    const __m256d five_sq = _mm256_set1_pd(25.0);
+    const __m256d sixteen_sq = _mm256_set1_pd(16.0);
+    const __m256d zero_v = _mm256_setzero_pd();
+
+    while (active[0] || active[1] || active[2] || active[3]) {
+        const __m256d nx_v = _mm256_add_pd(_mm256_add_pd(x_state, _mm256_mul_pd(vx_state, dt_v)), _mm256_mul_pd(ax_state, dt_sq_half_v));
+        const __m256d ny_v = _mm256_add_pd(_mm256_add_pd(y_state, _mm256_mul_pd(vy_state, dt_v)), _mm256_mul_pd(ay_state, dt_sq_half_v));
+        int active_mask = (active[0] ? 1 : 0) | (active[1] ? 2 : 0) |
+                          (active[2] ? 4 : 0) | (active[3] ? 8 : 0);
+        const __m256d active_v = _mm256_castsi256_pd(_mm256_set_epi64x(
+            (active_mask & 8) ? -1LL : 0LL, (active_mask & 4) ? -1LL : 0LL,
+            (active_mask & 2) ? -1LL : 0LL, (active_mask & 1) ? -1LL : 0LL));
+        frame_state = _mm256_add_pd(frame_state, _mm256_and_pd(one_dt, active_v));
+        double frame_lane[4];
+        _mm256_storeu_pd(frame_lane, frame_state);
+        double x_old[4], y_old[4], vx_old[4], vy_old[4];
+        double nx_lane[4], ny_lane[4];
+        _mm256_storeu_pd(x_old, x_state); _mm256_storeu_pd(y_old, y_state);
+        _mm256_storeu_pd(vx_old, vx_state); _mm256_storeu_pd(vy_old, vy_state);
+        _mm256_storeu_pd(nx_lane, nx_v); _mm256_storeu_pd(ny_lane, ny_v);
+        int planet_hits = 0;
+        __m256d next_ax_v, next_ay_v;
+        gravity_quad_accel_impl(nx_v, ny_v, n_planets, px, py, pr_sq, pm,
+                                0.0, 0, close_sq, &planet_hits, &next_ax_v, &next_ay_v);
+        const __m256d next_vx_v = _mm256_add_pd(vx_state, _mm256_mul_pd(_mm256_add_pd(ax_state, next_ax_v), dt_half_v));
+        const __m256d next_vy_v = _mm256_add_pd(vy_state, _mm256_mul_pd(_mm256_add_pd(ay_state, next_ay_v), dt_half_v));
+        int enemy_active[4] = {0, 0, 0, 0};
+        int enemy_active_mask = 0;
+        for (int lane = 0; lane < 4; ++lane) {
+            if (!active[lane]) continue;
+            double nx = nx_lane[lane], ny = ny_lane[lane];
+            t_frame[lane] = frame_lane[lane];
+            if (nx < arena_xmin || nx > arena_xmax || ny < arena_ymin || ny > arena_ymax) {
+                active[lane] = 0;
+                store_quad_lane_result(&results[lane_angle[lane]], best_sq[lane], best_signed_sq[lane],
+                                       best_signed_positive[lane], best_signed_valid[lane], best_target[lane],
+                                       best_frame[lane], best_slingshots[lane], max_slingshots[lane]);
+                continue;
+            }
+            if (planet_hits & (1 << lane)) {
+                double passed_dot = (nx - ex[best_target[lane]]) * vx_old[lane] + (ny - ey[best_target[lane]]) * vy_old[lane];
+                if (best_sq[lane] <= 16.0 && best_slingshots[lane] >= 0) {
+                    active[lane] = 0;
+                } else if (base_dt > 0.1 && best_sq[lane] <= 225.0 && passed_dot > 0.0 && best_slingshots[lane] >= 0) {
+                    active[lane] = 0;
+                } else {
+                    best_sq[lane] = 1e30;
+                    active[lane] = 0;
+                }
+                store_quad_lane_result(&results[lane_angle[lane]], best_sq[lane], best_signed_sq[lane],
+                                       best_signed_positive[lane], best_signed_valid[lane], best_target[lane],
+                                       best_frame[lane], best_slingshots[lane], max_slingshots[lane]);
+                continue;
+            }
+            const __m256d src_dx_v = _mm256_sub_pd(nx_v, _mm256_set1_pd(ox));
+            const __m256d src_dy_v = _mm256_sub_pd(ny_v, _mm256_set1_pd(oy));
+            const __m256d src_d2_v = _mm256_add_pd(_mm256_mul_pd(src_dx_v, src_dx_v), _mm256_mul_pd(src_dy_v, src_dy_v));
+            const __m256d returned_v = _mm256_and_pd(_mm256_cmp_pd(left_source_state, zero_v, _CMP_GT_OQ),
+                                                       _mm256_cmp_pd(src_d2_v, sixteen_sq, _CMP_LE_OQ));
+            const int returned_mask = _mm256_movemask_pd(returned_v);
+            if (returned_mask & (1 << lane)) {
+                if (best_sq[lane] > 16.0) best_sq[lane] = 1e30;
+                active[lane] = 0;
+                store_quad_lane_result(&results[lane_angle[lane]], best_sq[lane], best_signed_sq[lane],
+                                       best_signed_positive[lane], best_signed_valid[lane], best_target[lane],
+                                       best_frame[lane], best_slingshots[lane], max_slingshots[lane]);
+                continue;
+            }
+            enemy_active[lane] = 1;
+            enemy_active_mask |= 1 << lane;
+        }
+        for (int enemy = 0; enemy < n_enemies; ++enemy) {
+            const __m256d dx = _mm256_sub_pd(_mm256_loadu_pd(nx_lane), _mm256_set1_pd(ex[enemy]));
+            const __m256d dy = _mm256_sub_pd(_mm256_loadu_pd(ny_lane), _mm256_set1_pd(ey[enemy]));
+            const __m256d d2 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy));
+            const __m256d best = _mm256_loadu_pd(best_sq);
+            const __m256d eligible = _mm256_cmp_pd(d2, _mm256_add_pd(best, _mm256_set1_pd(3600.0)), _CMP_LE_OQ);
+            const __m256d improves = _mm256_cmp_pd(d2, best, _CMP_LT_OQ);
+            const __m256d update = _mm256_and_pd(eligible, improves);
+            int update_mask = _mm256_movemask_pd(update);
+            update_mask &= enemy_active_mask;
+            if (update_mask == 0) continue;
+            double d2_lane[4];
+            _mm256_storeu_pd(d2_lane, d2);
+            const __m256d lane_mask = _mm256_castsi256_pd(_mm256_set_epi64x(
+                (update_mask & 8) ? -1LL : 0LL, (update_mask & 4) ? -1LL : 0LL,
+                (update_mask & 2) ? -1LL : 0LL, (update_mask & 1) ? -1LL : 0LL));
+            const __m256d best_frame_v = _mm256_loadu_pd(best_frame);
+            _mm256_storeu_pd(best_sq, _mm256_blendv_pd(best, d2, lane_mask));
+            _mm256_storeu_pd(best_frame, _mm256_blendv_pd(best_frame_v, _mm256_loadu_pd(t_frame), lane_mask));
+            const __m256d signed_cross = _mm256_sub_pd(
+                _mm256_mul_pd(_mm256_sub_pd(nx_v, _mm256_loadu_pd(x_old)), dy),
+                _mm256_mul_pd(_mm256_sub_pd(ny_v, _mm256_loadu_pd(y_old)), dx));
+            signed_sq_state = _mm256_blendv_pd(signed_sq_state, d2, lane_mask);
+            const int positive_mask = _mm256_movemask_pd(_mm256_cmp_pd(signed_cross, zero_v, _CMP_GE_OQ));
+            for (int lane = 0; lane < 4; ++lane) {
+                if (!enemy_active[lane] || !(update_mask & (1 << lane))) continue;
+                best_target[lane] = enemy;
+                best_signed_sq[lane] = d2_lane[lane];
+                best_signed_positive[lane] = (positive_mask & (1 << lane)) != 0;
+                best_signed_valid[lane] = 1;
+            }
+        }
+        int state_update_mask = 0;
+        const __m256d hit_stop_v = _mm256_and_pd(
+            _mm256_cmp_pd(_mm256_loadu_pd(best_sq), sixteen_sq, _CMP_LE_OQ),
+            _mm256_cmp_pd(_mm256_loadu_pd(best_frame), frame_state, _CMP_LT_OQ));
+        const __m256d horizon_stop_v = _mm256_cmp_pd(frame_state, _mm256_set1_pd(max_frames), _CMP_GE_OQ);
+        const int terminal_mask = _mm256_movemask_pd(_mm256_or_pd(hit_stop_v, horizon_stop_v));
+        for (int lane = 0; lane < 4; ++lane) {
+            if (!enemy_active[lane]) continue;
+            if (terminal_mask & (1 << lane)) {
+                active[lane] = 0;
+                store_quad_lane_result(&results[lane_angle[lane]], best_sq[lane], best_signed_sq[lane],
+                                       best_signed_positive[lane], best_signed_valid[lane], best_target[lane],
+                                       best_frame[lane], best_slingshots[lane], max_slingshots[lane]);
+            } else {
+                state_update_mask |= 1 << lane;
+            }
+        }
+        const __m256i mask_bits = _mm256_set_epi64x(
+            (state_update_mask & 8) ? -1LL : 0LL, (state_update_mask & 4) ? -1LL : 0LL,
+            (state_update_mask & 2) ? -1LL : 0LL, (state_update_mask & 1) ? -1LL : 0LL);
+        const __m256d update = _mm256_castsi256_pd(mask_bits);
+        const __m256d source_far_v = _mm256_cmp_pd(
+            _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(nx_v, _mm256_set1_pd(ox)), _mm256_sub_pd(nx_v, _mm256_set1_pd(ox))),
+                          _mm256_mul_pd(_mm256_sub_pd(ny_v, _mm256_set1_pd(oy)), _mm256_sub_pd(ny_v, _mm256_set1_pd(oy)))),
+            five_sq, _CMP_GT_OQ);
+        left_source_state = _mm256_blendv_pd(left_source_state, _mm256_set1_pd(1.0), _mm256_and_pd(update, source_far_v));
+        x_state = _mm256_blendv_pd(x_state, nx_v, update);
+        y_state = _mm256_blendv_pd(y_state, ny_v, update);
+        vx_state = _mm256_blendv_pd(vx_state, next_vx_v, update);
+        vy_state = _mm256_blendv_pd(vy_state, next_vy_v, update);
+        ax_state = _mm256_blendv_pd(ax_state, next_ax_v, update);
+        ay_state = _mm256_blendv_pd(ay_state, next_ay_v, update);
+
+        int need_refill = 0;
+        for (int lane = 0; lane < 4; ++lane)
+            if (!active[lane] && next_angle < n_angles) need_refill = 1;
+        if (need_refill) {
+            double x_lane[4], y_lane[4], vx_lane[4], vy_lane[4], ax_lane[4], ay_lane[4];
+            _mm256_storeu_pd(x_lane, x_state); _mm256_storeu_pd(y_lane, y_state);
+            _mm256_storeu_pd(vx_lane, vx_state); _mm256_storeu_pd(vy_lane, vy_state);
+            _mm256_storeu_pd(ax_lane, ax_state); _mm256_storeu_pd(ay_lane, ay_state);
+            for (int lane = 0; lane < 4 && next_angle < n_angles; ++lane) {
+                if (active[lane]) continue;
+                const int index = next_angle++;
+                const double rad = angles[index] * (3.14159265358979323846 / 180.0);
+                x_lane[lane] = ox; y_lane[lane] = oy;
+                vx_lane[lane] = speed * cos(rad); vy_lane[lane] = -speed * sin(rad);
+                ax_lane[lane] = initial_ax; ay_lane[lane] = initial_ay;
+                lane_angle[lane] = index;
+                active[lane] = 1;
+                best_sq[lane] = 1e30; best_signed_sq[lane] = 0.0;
+                best_signed_positive[lane] = 1; best_signed_valid[lane] = 0;
+                best_target[lane] = 0; best_slingshots[lane] = 0; max_slingshots[lane] = 0;
+                best_frame[lane] = 1.0; t_frame[lane] = 0.0;
+                signed_sq_state = _mm256_blendv_pd(signed_sq_state, zero_v,
+                    _mm256_castsi256_pd(_mm256_set_epi64x(lane == 3 ? -1LL : 0LL, lane == 2 ? -1LL : 0LL,
+                                                          lane == 1 ? -1LL : 0LL, lane == 0 ? -1LL : 0LL)));
+                frame_state = _mm256_blendv_pd(frame_state, zero_v,
+                    _mm256_castsi256_pd(_mm256_set_epi64x(lane == 3 ? -1LL : 0LL, lane == 2 ? -1LL : 0LL,
+                                                          lane == 1 ? -1LL : 0LL, lane == 0 ? -1LL : 0LL)));
+                left_source_state = _mm256_blendv_pd(left_source_state, zero_v,
+                    _mm256_castsi256_pd(_mm256_set_epi64x(lane == 3 ? -1LL : 0LL, lane == 2 ? -1LL : 0LL,
+                                                          lane == 1 ? -1LL : 0LL, lane == 0 ? -1LL : 0LL)));
+                ++g_quad_refill_calls;
+            }
+            x_state = _mm256_loadu_pd(x_lane); y_state = _mm256_loadu_pd(y_lane);
+            vx_state = _mm256_loadu_pd(vx_lane); vy_state = _mm256_loadu_pd(vy_lane);
+            ax_state = _mm256_loadu_pd(ax_lane); ay_state = _mm256_loadu_pd(ay_lane);
+        }
+    }
+}
+#endif
+
+static unsigned long long g_fused_single_eval_calls = 0;
+void reset_fused_single_eval_calls(void) { g_fused_single_eval_calls = 0; }
+unsigned long long get_fused_single_eval_calls(void) { return g_fused_single_eval_calls; }
+
+static int fused_single_fp_supported(void) {
+    if (fegetround() != FE_TONEAREST) return 0;
+#if defined(__i386__) || defined(__x86_64__)
+#if defined(__SSE2__)
+    const unsigned int mxcsr = _mm_getcsr();
+    if ((mxcsr & 0x6000U) != 0U || (mxcsr & 0x1f80U) != 0x1f80U ||
+        (mxcsr & 0x8040U) != 0U) return 0;
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+    unsigned short x87_control;
+    __asm__ volatile("fnstcw %0" : "=m"(x87_control));
+    if ((x87_control & 0x0c00U) != 0U || (x87_control & 0x003fU) != 0x003fU) return 0;
+#endif
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static int fused_single_scene_supported(
+    double ox, double oy, int n_planets, const double* px, const double* py,
+    const double* pr, const double* pr_sq, const double* pm,
+    int n_enemies, const double* ex, const double* ey, const double* angle,
+    double speed, double max_frames
+) {
+    if (n_planets < 0 || n_planets > 64 || n_enemies < 1 || n_enemies > 64 ||
+        !px || !py || !pr || !pr_sq || !pm || !ex || !ey || !angle ||
+        !isfinite(ox) || !isfinite(oy) || ox < -500.0 ||
+        ox > IDENTICAL_REUSE_X_MAX || oy < -500.0 ||
+        oy > IDENTICAL_REUSE_Y_MAX || !isfinite(angle[0]) ||
+        angle[0] < -360.0 || angle[0] > 720.0 || !isfinite(speed) ||
+        speed <= 0.0 || speed > 50.0 || !isfinite(max_frames) ||
+        max_frames <= 0.0 || max_frames > 1998.0 || !fused_single_fp_supported())
+        return 0;
+
+    for (int i = 0; i < n_planets; ++i) {
+        if (!isfinite(px[i]) || px[i] < -500.0 || px[i] > IDENTICAL_REUSE_X_MAX ||
+            !isfinite(py[i]) || py[i] < -500.0 || py[i] > IDENTICAL_REUSE_Y_MAX ||
+            !isfinite(pr[i]) || pr[i] <= 0.0 || pr[i] > 500.0 ||
+            !isfinite(pr_sq[i]) || pr_sq[i] <= 0.0 || pr_sq[i] != pr[i] * pr[i] ||
+            !isfinite(pm[i]) || pm[i] <= 0.0 || pm[i] > 1e12)
+            return 0;
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        if (!isfinite(ex[i]) || ex[i] < -500.0 || ex[i] > IDENTICAL_REUSE_X_MAX ||
+            !isfinite(ey[i]) || ey[i] < -500.0 || ey[i] > IDENTICAL_REUSE_Y_MAX)
+            return 0;
+    }
+    return 1;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#elif defined(__i386__) || defined(__x86_64__)
+__attribute__((target("no-fma")))
+#endif
+static int fused_single_planet_accel(
+    double x, double y, int n_planets, int n_pad,
+    const double* px, const double* py, const double* pr_sq, const double* pm,
+    int check_collision, double* out_ax, double* out_ay
+) {
+    *out_ax = 0.0;
+    *out_ay = 0.0;
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128d x_v = _mm_set1_pd(x);
+    const __m128d y_v = _mm_set1_pd(y);
+    const __m128d floor_v = _mm_set1_pd(1e-6);
+    __m128d accel_v = _mm_setzero_pd();
+    for (; i + 1 < n_pad; i += 2) {
+        const __m128d dx_v = _mm_sub_pd(_mm_loadu_pd(px + i), x_v);
+        const __m128d dy_v = _mm_sub_pd(_mm_loadu_pd(py + i), y_v);
+        const __m128d raw_d2_v = _mm_add_pd(_mm_mul_pd(dx_v, dx_v), _mm_mul_pd(dy_v, dy_v));
+        if (check_collision) {
+            const __m128i real_planet_bits = _mm_set_epi64x(
+                i + 1 < n_planets ? -1LL : 0LL,
+                i < n_planets ? -1LL : 0LL);
+            const __m128d real_planet_mask = _mm_castsi128_pd(real_planet_bits);
+            const __m128d collision_mask = _mm_and_pd(
+                _mm_cmple_pd(raw_d2_v, _mm_loadu_pd(pr_sq + i)),
+                real_planet_mask);
+            if (_mm_movemask_pd(collision_mask) != 0) return 1;
+        }
+        const __m128d d2_v = _mm_max_pd(raw_d2_v, floor_v);
+        const __m128d inv_v = _mm_div_pd(_mm_set1_pd(1.0), _mm_sqrt_pd(d2_v));
+        __m128d f_v = _mm_mul_pd(_mm_loadu_pd(pm + i), inv_v);
+        f_v = _mm_mul_pd(f_v, inv_v);
+        f_v = _mm_mul_pd(f_v, inv_v);
+        const __m128d ax_terms = _mm_mul_pd(dx_v, f_v);
+        const __m128d ay_terms = _mm_mul_pd(dy_v, f_v);
+        const __m128d planet0_v = _mm_unpacklo_pd(ax_terms, ay_terms);
+        const __m128d planet1_v = _mm_unpackhi_pd(ax_terms, ay_terms);
+        accel_v = _mm_add_pd(accel_v, planet0_v);
+        accel_v = _mm_add_pd(accel_v, planet1_v);
+    }
+    *out_ax = _mm_cvtsd_f64(accel_v);
+    *out_ay = _mm_cvtsd_f64(_mm_unpackhi_pd(accel_v, accel_v));
+#endif
+    for (; i < n_pad; ++i) {
+        const double dx = px[i] - x, dy = py[i] - y;
+        const double d2 = dx * dx + dy * dy;
+        if (check_collision && i < n_planets && d2 <= pr_sq[i]) return 1;
+        const double floor_d2 = d2 > 1e-6 ? d2 : 1e-6;
+        const double inv_d = 1.0 / sqrt(floor_d2);
+        double factor = pm[i] * inv_d;
+        factor *= inv_d;
+        factor *= inv_d;
+        *out_ax += dx * factor;
+        *out_ay += dy * factor;
+    }
+    return 0;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#elif defined(__i386__) || defined(__x86_64__)
+__attribute__((target("no-fma")))
+#endif
+static void eval_informed_fused_single_dt004(
+    double ox, double oy, int n_planets,
+    const double* px, const double* py, const double* pr_sq,
+    const double* pm, int n_enemies, const double* ex, const double* ey,
+    double angle, double speed, double max_frames, EvalResult* result
+) {
+    ++g_fused_single_eval_calls;
+    double arena_xmin = -500.0, arena_ymin = -500.0;
+    double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    for (int i = 0; i < n_planets; ++i) {
+        arena_xmin = fmin(arena_xmin, px[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, px[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, py[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, py[i] + 500.0);
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        arena_xmin = fmin(arena_xmin, ex[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, ex[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, ey[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
+    }
+
+    double l_px[64] = {0.0}, l_py[64] = {0.0}, l_pm[64] = {0.0};
+    double l_pr_sq[64] = {0.0};
+    const int n_pad = (n_planets + 3) & ~3;
+    for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i];
+        l_py[i] = py[i];
+        l_pr_sq[i] = pr_sq[i];
+        l_pm[i] = pm[i];
+    }
+
+    const double rad = angle * (3.14159265358979323846 / 180.0);
+    double vx = speed * cos(rad), vy = -speed * sin(rad);
+    double x = ox, y = oy, ax, ay;
+    (void)fused_single_planet_accel(x, y, n_planets, n_pad, l_px, l_py,
+                                    l_pr_sq, l_pm, 0, &ax, &ay);
+
+    double best_sq = 1e30, best_signed_sq = 0.0;
+    int best_signed_positive = 1, best_signed_valid = 0, best_target = 0;
+    double best_frame = 1.0;
+    int left_source = 0;
+    double t_frame = 0.0;
+    while (t_frame < max_frames) {
+        const double dt = 0.04;
+        const double dt_half = 0.5 * dt;
+        const double dt_sq_half = 0.5 * dt * dt;
+        const double nx = x + vx * dt + ax * dt_sq_half;
+        const double ny = y + vy * dt + ay * dt_sq_half;
+        if (nx < arena_xmin || nx > arena_xmax || ny < arena_ymin || ny > arena_ymax) break;
+
+        const double sdx = nx - x, sdy = ny - y;
+        t_frame += dt;
+        double nax = 0.0, nay = 0.0;
+        if (fused_single_planet_accel(nx, ny, n_planets, n_pad, l_px, l_py,
+                                      l_pr_sq, l_pm, 1, &nax, &nay)) {
+            if (best_sq > 16.0) best_sq = 1e30;
+            break;
+        }
+
+        const double src_dx = nx - ox, src_dy = ny - oy;
+        const double src_d2 = src_dx * src_dx + src_dy * src_dy;
+        if (left_source && src_d2 <= 16.0) {
+            if (best_sq > 16.0) best_sq = 1e30;
+            break;
+        }
+        if (src_d2 > 25.0) left_source = 1;
+
+        for (int e = 0; e < n_enemies; ++e) {
+            const double dx = nx - ex[e], dy = ny - ey[e];
+            const double d2 = dx * dx + dy * dy;
+            if (d2 > best_sq + 3600.0) continue;
+            if (d2 < best_sq) {
+                best_sq = d2;
+                best_target = e;
+                best_frame = t_frame;
+                best_signed_sq = d2;
+                best_signed_positive = (sdx * dy - sdy * dx) >= 0.0;
+                best_signed_valid = 1;
+            }
+        }
+        if (best_sq <= 16.0 && best_frame < t_frame) break;
+
+        const double nvx = vx + (ax + nax) * dt_half;
+        const double nvy = vy + (ay + nay) * dt_half;
+        x = nx; y = ny;
+        vx = nvx; vy = nvy;
+        ax = nax; ay = nay;
+    }
+
+    result->miss = best_sq < 1e29 ? sqrt(best_sq) : 1e30;
+    if (!best_signed_valid) result->signed_miss = 1e30;
+    else {
+        const double signed_distance = best_sq == best_signed_sq && best_sq < 1e29
+            ? result->miss : sqrt(best_signed_sq);
+        result->signed_miss = best_signed_positive ? signed_distance : -signed_distance;
+    }
+    result->confidence = 1.0;
+    result->flight_frames = best_frame;
+    result->target_index = best_target;
+    result->slingshots = 0;
+    result->max_slingshots = 0;
+}
+
+void eval_informed_batch(
+    double ox, double oy, int n_planets, const double* px, const double* py,
+    const double* pr, const double* pr_sq, const double* pm, int n_enemies,
+    const double* ex, const double* ey, int focus_target, int n_angles,
+    const double* angles, double speed, double base_dt, double max_frames,
+    int min_slingshots, int use_grid, EvalResult* results
+) {
+    if (n_planets >= 0 && n_planets <= 64 && n_enemies >= 1 && n_enemies <= 64 &&
+        px && py && pr && pr_sq && pm && ex && ey && angles && results &&
+        n_angles == 2 && focus_target == -1 && min_slingshots == 0 && use_grid == 0 &&
+        base_dt == 0.04 && isfinite(ox) && isfinite(oy) &&
+        isfinite(speed) && speed > 0.0 && speed <= 50.0 &&
+        isfinite(max_frames) && max_frames > 0.0 && max_frames <= 1998.0 &&
+        ox >= -500.0 && ox <= IDENTICAL_REUSE_X_MAX && oy >= -500.0 && oy <= IDENTICAL_REUSE_Y_MAX &&
+        memcmp(angles, angles + 1, sizeof(double)) == 0 &&
+        isfinite(angles[0]) && isfinite(angles[1])) {
+        int supported_scene = 1;
+        for (int i = 0; i < n_planets; ++i) {
+            supported_scene &= isfinite(px[i]) && px[i] >= -500.0 && px[i] <= IDENTICAL_REUSE_X_MAX &&
+                               isfinite(py[i]) && py[i] >= -500.0 && py[i] <= IDENTICAL_REUSE_Y_MAX &&
+                               isfinite(pr[i]) && pr[i] > 0.0 && pr[i] <= 500.0 &&
+                               isfinite(pr_sq[i]) && pr_sq[i] == pr[i] * pr[i] &&
+                               isfinite(pm[i]) && pm[i] > 0.0;
+        }
+        for (int i = 0; i < n_enemies; ++i) {
+            supported_scene &= isfinite(ex[i]) && ex[i] >= -500.0 && ex[i] <= IDENTICAL_REUSE_X_MAX &&
+                               isfinite(ey[i]) && ey[i] >= -500.0 && ey[i] <= IDENTICAL_REUSE_Y_MAX;
+        }
+        if (supported_scene) {
+            EvalResult first;
+            if (focus_target == -1 && fused_single_scene_supported(
+                    ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                    n_enemies, ex, ey, angles, speed, max_frames)) {
+                eval_informed_fused_single_dt004(
+                    ox, oy, n_planets, px, py, pr_sq, pm, n_enemies,
+                    ex, ey, angles[0], speed, max_frames, &first);
+            } else {
+                eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                     n_enemies, ex, ey, focus_target, 1, angles,
+                                     speed, base_dt, max_frames, min_slingshots,
+                                     use_grid, &first);
+            }
+            memcpy(results, &first, sizeof(first));
+            memcpy(results + 1, &first, sizeof(first));
+            ++g_identical_angle_reuse_calls;
+            return;
+        }
+    }
+    if (n_angles == 1 && base_dt == 0.04 && min_slingshots == 0 &&
+        use_grid == 0 && (focus_target == -1 || (focus_target >= 0 && focus_target < n_enemies)) && results &&
+        fused_single_scene_supported(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                     n_enemies, ex, ey, angles, speed, max_frames)) {
+        eval_informed_fused_single_dt004(ox, oy, n_planets, px, py, pr_sq,
+                                         pm, n_enemies, ex, ey, angles[0], speed,
+                                         max_frames, results);
+        return;
+    }
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+    if (min_slingshots == 0 && use_grid == 1 &&
+        (base_dt == 0.25 || base_dt == 0.50) && n_angles >= 8 &&
+        informed_grid_avx512_supported()) {
+        ensure_informed_grid(n_planets, px, py, pr, pm);
+        int i = 0;
+        for (; i + 8 <= n_angles; i += 8) {
+            eval_informed_grid_octet(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                    n_enemies, ex, ey, 8, angles + i, speed,
+                                    base_dt, max_frames, min_slingshots, results + i);
+        }
+        if (i < n_angles) {
+            eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                 n_enemies, ex, ey, focus_target, n_angles - i,
+                                 angles + i, speed, base_dt, max_frames,
+                                 min_slingshots, use_grid, results + i);
+        }
+        return;
+    }
+#endif
+        if (min_slingshots == 0 && use_grid == 0 &&
+            (base_dt < 0.2 || base_dt == 0.25)) {
+        int i = 0;
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+        if (gravity_octet_uses_avx512() && n_angles >= 5 && max_frames > 0.0) {
+            if (base_dt == 0.04) {
+                eval_informed_octet_dt004(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                          n_enemies, ex, ey, angles, speed,
+                                          max_frames, n_angles, results);
+            } else {
+                eval_informed_octet(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                    n_enemies, ex, ey, angles, speed, base_dt,
+                                    max_frames, n_angles, results);
+            }
+            return;
+        }
+        if (base_dt < 0.2 && gravity_quad_uses_avx2() && n_angles >= 4) {
+            for (; i + 3 < n_angles; i += 4)
+                eval_informed_quad(ox, oy, n_planets, px, py, pr, pr_sq, pm, n_enemies,
+                                   ex, ey, 4, angles + i, speed, base_dt, max_frames, results + i);
+        }
+#endif
+#if defined(__SSE2__)
+        if (base_dt < 0.2 && gravity_pair_uses_sse2()) {
+            for (; i + 1 < n_angles; i += 2)
+                eval_informed_pair(ox, oy, n_planets, px, py, pr, pr_sq, pm, n_enemies, ex, ey, speed, base_dt, max_frames, angles + i, results + i);
+        }
+#endif
+        if (i < n_angles)
+            eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm, n_enemies, ex, ey, focus_target, n_angles - i, angles + i, speed, base_dt, max_frames, min_slingshots, use_grid, results + i);
+        return;
+    }
+    eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm, n_enemies, ex, ey, focus_target, n_angles, angles, speed, base_dt, max_frames, min_slingshots, use_grid, results);
 }
 
 /* ── Hidden-Mode 20-unit Residual & Total Gravity Grid ── */
@@ -481,15 +2493,7 @@ void build_hidden_grid(
                 if (rcov > 1.0) rcov = 1.0;
             }
             double pax = 0.0, pay = 0.0;
-            #pragma GCC ivdep
-            for (int p = 0; p < n_pad; ++p) {
-                double dx = l_px[p] - qx, dy = l_py[p] - qy;
-                double d2 = dx*dx + dy*dy;
-                if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
-                double inv_d = 1.0 / sqrt(d2);
-                double f = l_pm[p] * inv_d * inv_d * inv_d;
-                pax += dx * f; pay += dy * f;
-            }
+            planet_accel_radii(qx, qy, n_pad, l_px, l_py, l_pr_sq, l_pm, &pax, &pay);
             int cell = row + gx;
             g_hid_rax[cell] = (float)rax;
             g_hid_ray[cell] = (float)ray;
@@ -503,6 +2507,34 @@ void build_hidden_grid(
     }
 }
 
+static inline void sample_hidden_grid(double x, double y, const double* base_conf,
+                                      double* ax, double* ay, double* conf) {
+    double ux = (x - HID_XMIN) * HID_INV - 0.5;
+    double uy = (y - HID_YMIN) * HID_INV - 0.5;
+    int gx = (int)floor(ux), gy = (int)floor(uy);
+    if (gx < 0) { gx = 0; ux = 0.0; }
+    if (gy < 0) { gy = 0; uy = 0.0; }
+    if (gx >= HID_GW - 1) { gx = HID_GW - 2; ux = (double)gx; }
+    if (gy >= HID_GH - 1) { gy = HID_GH - 2; uy = (double)gy; }
+    double fx = ux - gx, fy = uy - gy;
+    double weights[4] = {(1.0-fx)*(1.0-fy), fx*(1.0-fy), (1.0-fx)*fy, fx*fy};
+    int indices[4] = {gy*HID_GW+gx, gy*HID_GW+gx+1, (gy+1)*HID_GW+gx, (gy+1)*HID_GW+gx+1};
+    double total = 0.0, sx = 0.0, sy = 0.0, sc = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        double coverage = g_hid_cov[indices[k]];
+        if (coverage < 0.05) coverage = 0.05;
+        double w = weights[k] * coverage;
+        sx += w * g_hid_tax[indices[k]];
+        sy += w * g_hid_tay[indices[k]];
+        sc += weights[k] * g_hid_conf[indices[k]];
+        total += w;
+    }
+    if (total > 1e-9) { *ax = sx / total; *ay = sy / total; }
+    else { *ax = 0.0; *ay = 0.0; }
+    *conf = sc;
+    (void)base_conf;
+}
+
 void eval_hidden_batch(
     double ox, double oy,
     int n_planets, const double* px, const double* py, const double* pr_sq, const double* pm,
@@ -513,6 +2545,21 @@ void eval_hidden_batch(
     EvalResult* results
 ) {
     if (n_planets > 64) n_planets = 64;
+    double arena_xmin = -500.0, arena_ymin = -500.0;
+    double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
+    double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
+    for (int i = 0; i < n_planets; ++i) {
+        arena_xmin = fmin(arena_xmin, px[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, px[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, py[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, py[i] + 500.0);
+    }
+    for (int i = 0; i < n_enemies; ++i) {
+        arena_xmin = fmin(arena_xmin, ex[i] - 500.0);
+        arena_xmax = fmax(arena_xmax, ex[i] + 500.0);
+        arena_ymin = fmin(arena_ymin, ey[i] - 500.0);
+        arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
+    }
     __attribute__((aligned(32))) double l_px[64] = {0};
     __attribute__((aligned(32))) double l_py[64] = {0};
     __attribute__((aligned(32))) double l_pr_sq[64] = {0};
@@ -540,10 +2587,10 @@ void eval_hidden_batch(
         double vy = -speed * sin(rad);
         double x = ox, y = oy;
 
-        int gx0 = (int)floor((x - HID_XMIN) * HID_INV);
-        int gy0 = (int)floor((y - HID_YMIN) * HID_INV);
         double ax = 0.0, ay = 0.0, c = base_conf;
-        if (gx0 >= 0 && gx0 < HID_GW && gy0 >= 0 && gy0 < HID_GH) {
+        if (x >= HID_XMIN && x < HID_XMIN + HID_GW * 20.0 && y >= HID_YMIN && y < HID_YMIN + HID_GH * 20.0) {
+            int gx0 = (int)floor((x - HID_XMIN) * HID_INV);
+            int gy0 = (int)floor((y - HID_YMIN) * HID_INV);
             int idx0 = gy0 * HID_GW + gx0;
             if (exact) {
                 int near_any = 0;
@@ -555,24 +2602,14 @@ void eval_hidden_batch(
                     ax = g_hid_rax[idx0];
                     ay = g_hid_ray[idx0];
                     c = base_conf + conf_scale * g_hid_cov[idx0];
-                    #pragma GCC ivdep
-                    for (int p = 0; p < n_pad; ++p) {
-                        double dx = l_px[p] - x, dy = l_py[p] - y;
-                        double d2 = dx*dx + dy*dy;
-                        if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
-                        double inv_d = 1.0 / sqrt(d2);
-                        double f = l_pm[p] * inv_d * inv_d * inv_d;
-                        ax += dx * f; ay += dy * f;
-                    }
+                    double pax = 0.0, pay = 0.0;
+                    planet_accel_radii(x, y, n_pad, l_px, l_py, l_pr_sq, l_pm, &pax, &pay);
+                    ax += pax; ay += pay;
                 } else {
-                    ax = g_hid_tax[idx0];
-                    ay = g_hid_tay[idx0];
-                    c = g_hid_conf[idx0];
+                    sample_hidden_grid(x, y, &base_conf, &ax, &ay, &c);
                 }
             } else {
-                ax = g_hid_tax[idx0];
-                ay = g_hid_tay[idx0];
-                c = g_hid_conf[idx0];
+                sample_hidden_grid(x, y, &base_conf, &ax, &ay, &c);
             }
         }
 
@@ -616,11 +2653,7 @@ void eval_hidden_batch(
                 if (seg_sq == 0.0) {
                     d_obs_sq = dox*dox + doy*doy;
                 } else {
-                    double u = ((obx[o] - x)*sdx + (oby[o] - y)*sdy) / seg_sq;
-                    double frac = u <= 0.0 ? 0.0 : (u >= 1.0 ? 1.0 : u);
-                    double cx_o = x + frac*sdx - obx[o];
-                    double cy_o = y + frac*sdy - oby[o];
-                    d_obs_sq = cx_o*cx_o + cy_o*cy_o;
+                    d_obs_sq = closest_segment_sq(x, y, sdx, sdy, seg_sq, obx[o], oby[o], NULL, NULL);
                 }
                 if (d_obs_sq <= obr_sq[o]) {
                     double src_to_obs = (ox - obx[o])*(ox - obx[o]) + (oy - oby[o])*(oy - oby[o]);
@@ -640,7 +2673,9 @@ void eval_hidden_batch(
                 }
             }
             if (hit_obs) {
-                if (best_sq <= 484.0 && best_step <= s && best_slingshots >= min_slingshots) {
+                double passed_dot = (nx - ex[best_target]) * vx + (ny - ey[best_target]) * vy;
+                if (best_sq <= 16.0 && best_slingshots >= min_slingshots) break;
+                if (best_sq <= 225.0 && passed_dot > 0.0 && best_slingshots >= min_slingshots) {
                     break;
                 }
                 best_sq = 1e30;
@@ -655,21 +2690,10 @@ void eval_hidden_batch(
                     double d2 = dx*dx + dy*dy;
                     if (d2 <= flyby_r_sq[i] && d2 > l_pr_sq[i]) {
                         double rx = -dx, ry = -dy;
-                        double radial_dot = rx * sdx + ry * sdy;
-                        if (radial_dot < 0.0) approached[i] = 1;
-                        if (approached[i]) {
-                            double d_theta = (rx * sdy - ry * sdx) / d2;
-                            swept[i] += d_theta;
-                            double inv_d = 1.0 / sqrt(d2);
-                            double f = l_pm[i] * inv_d * inv_d * inv_d;
-                            double pax = dx * f, pay = dy * f;
-                            double d_psi = fabs(vx * pay - vy * pax) * dt / v_sq;
-                            bent[i] += d_psi;
-                            if ((fabs(swept[i]) >= 0.85 && bent[i] >= 0.22 && radial_dot > 0.0) ||
-                                (fabs(swept[i]) >= 1.50 && bent[i] >= 0.35)) {
-                                completed[i] = 1;
-                                slingshots++;
-                            }
+                        if (update_slingshots(rx, ry, sdx, sdy, d2, dx, dy, l_pm[i], vx, vy, dt, v_sq,
+                                              &swept[i], &bent[i], &approached[i])) {
+                            completed[i] = 1;
+                            slingshots++;
                         }
                     }
                 }
@@ -683,11 +2707,7 @@ void eval_hidden_batch(
                     if (edx0*edx0 + edy0*edy0 > 3600.0) continue;
                     double d2;
                     if (seg_sq > 0.0) {
-                        double u = ((ex[e] - x)*sdx + (ey[e] - y)*sdy) / seg_sq;
-                        double frac = u <= 0.0 ? 0.0 : (u >= 1.0 ? 1.0 : u);
-                        double edx = x + frac*sdx - ex[e];
-                        double edy = y + frac*sdy - ey[e];
-                        d2 = edx*edx + edy*edy;
+                        d2 = closest_segment_sq(x, y, sdx, sdy, seg_sq, ex[e], ey[e], NULL, NULL);
                     } else {
                         d2 = edx0*edx0 + edy0*edy0;
                     }
@@ -714,11 +2734,7 @@ void eval_hidden_batch(
                         py_e = diff_y;
                         d2 = diff_x*diff_x + diff_y*diff_y;
                     } else {
-                        double u = ((ex[e] - x)*sdx + (ey[e] - y)*sdy) / seg_sq;
-                        double frac = u <= 0.0 ? 0.0 : (u >= 1.0 ? 1.0 : u);
-                        px_e = x + frac*sdx - ex[e];
-                        py_e = y + frac*sdy - ey[e];
-                        d2 = px_e*px_e + py_e*py_e;
+                        d2 = closest_segment_sq(x, y, sdx, sdy, seg_sq, ex[e], ey[e], &px_e, &py_e);
                     }
                     if (d2 < best_sq) {
                         best_sq = d2;
@@ -736,10 +2752,10 @@ void eval_hidden_batch(
             }
 
             /* 4. Next acceleration & velocity update */
-            int gxn = (int)floor((nx - HID_XMIN) * HID_INV);
-            int gyn = (int)floor((ny - HID_YMIN) * HID_INV);
             double nax = 0.0, nay = 0.0;
-            if (gxn >= 0 && gxn < HID_GW && gyn >= 0 && gyn < HID_GH) {
+            if (nx >= HID_XMIN && nx < HID_XMIN + HID_GW * 20.0 && ny >= HID_YMIN && ny < HID_YMIN + HID_GH * 20.0) {
+                int gxn = (int)floor((nx - HID_XMIN) * HID_INV);
+                int gyn = (int)floor((ny - HID_YMIN) * HID_INV);
                 int idxn = gyn * HID_GW + gxn;
                 if (exact) {
                     int near_any = 0;
@@ -751,24 +2767,14 @@ void eval_hidden_batch(
                         nax = g_hid_rax[idxn];
                         nay = g_hid_ray[idxn];
                         c = base_conf + conf_scale * g_hid_cov[idxn];
-                        #pragma GCC ivdep
-                        for (int p = 0; p < n_pad; ++p) {
-                            double dx = l_px[p] - nx, dy = l_py[p] - ny;
-                            double d2 = dx*dx + dy*dy;
-                            if (d2 < l_pr_sq[p]) d2 = l_pr_sq[p];
-                            double inv_d = 1.0 / sqrt(d2);
-                            double f = l_pm[p] * inv_d * inv_d * inv_d;
-                            nax += dx * f; nay += dy * f;
-                        }
+                        double pax = 0.0, pay = 0.0;
+                        planet_accel_radii(nx, ny, n_pad, l_px, l_py, l_pr_sq, l_pm, &pax, &pay);
+                        nax += pax; nay += pay;
                     } else {
-                        nax = g_hid_tax[idxn];
-                        nay = g_hid_tay[idxn];
-                        c = g_hid_conf[idxn];
+                        sample_hidden_grid(nx, ny, &base_conf, &nax, &nay, &c);
                     }
                 } else {
-                    nax = g_hid_tax[idxn];
-                    nay = g_hid_tay[idxn];
-                    c = g_hid_conf[idxn];
+                    sample_hidden_grid(nx, ny, &base_conf, &nax, &nay, &c);
                 }
             } else {
                 c = 0.0;
@@ -785,7 +2791,7 @@ void eval_hidden_batch(
                 break;
             }
             if (src_d2 > 25.0) left_source = 1;
-            if (x < -500.0 || x > 2385.0 || y < -500.0 || y > 1560.0) break;
+            if (x < arena_xmin || x > arena_xmax || y < arena_ymin || y > arena_ymax) break;
         }
 
         results[a].miss = best_sq < 1e29 ? sqrt(best_sq) : 1e30;
@@ -814,7 +2820,8 @@ class _CEvalResult(ctypes.Structure):
 
 def _load_fastsim() -> ctypes.CDLL | None:
     """Compile or load cached C batch trajectory library; return None if no C compiler is available."""
-    digest = hashlib.sha256(_C_SOURCE.encode("utf-8")).hexdigest()[:16]
+    compiler_flags = ("-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-lm")
+    digest = hashlib.sha256((_C_SOURCE + "\0" + "\0".join(compiler_flags)).encode("utf-8")).hexdigest()[:16]
     cache_dir = Path(tempfile.gettempdir())
     so_path = cache_dir / f"nwbot_fastsim_{digest}.so"
     if not so_path.is_file():
@@ -834,14 +2841,14 @@ def _load_fastsim() -> ctypes.CDLL | None:
         try:
             c_path.write_text(_C_SOURCE, encoding="utf-8")
             res = subprocess.run(
-                [compiler, "-O3", "-ffast-math", "-mavx2", "-mfma", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
+                [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
             )
             if res.returncode != 0:
                 subprocess.run(
-                    [compiler, "-O3", "-ffast-math", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
+                    [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1013,7 +3020,69 @@ def _direct_target(context: AimContext) -> tuple[Point, float]:
 
 
 def _available_speeds(energy: float) -> tuple[float, ...]:
-    return tuple(speed for speed in SHOT_SPEEDS if speed + ENERGY_RESERVE <= energy)
+    return tuple(speed for speed in (*SHOT_SPEEDS, 25.0) if speed + ENERGY_RESERVE <= energy)
+
+
+def _filter_blocked_angles(
+    angles: tuple[float, ...],
+    speed: float,
+    crashed_angles: tuple[tuple[float, float], ...],
+) -> tuple[float, ...]:
+    blocked = tuple(angle for crashed_speed, angle in crashed_angles if abs(crashed_speed - speed) < 0.1)
+    return tuple(
+        angle
+        for angle in angles
+        if not any(abs((angle - blocked_angle + 180.0) % 360.0 - 180.0) <= 1.4 for blocked_angle in blocked)
+    )
+
+
+def _select_secant_bracket(
+    samples: tuple[tuple[float, float | None], ...],
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Choose the adjacent eligible opposite-sign pair with the smallest total miss."""
+    ordered = sorted(samples, key=lambda sample: sample[0])
+    candidates = [
+        (left, right)
+        for left, right in zip(ordered, ordered[1:])
+        if left[1] is not None
+        and right[1] is not None
+        and math.isfinite(left[0])
+        and math.isfinite(left[1])
+        and math.isfinite(right[0])
+        and math.isfinite(right[1])
+        and left[1] * right[1] < 0.0
+    ]
+    return min(candidates, key=lambda pair: abs(pair[0][1]) + abs(pair[1][1])) if candidates else None
+
+
+def _secant_proposal(
+    bracket: tuple[tuple[float, float], tuple[float, float]],
+) -> float:
+    """Return an interior false-position angle, falling back to the bracket midpoint."""
+    (left_angle, left_miss), (right_angle, right_miss) = bracket
+    secant = left_angle - left_miss * (right_angle - left_angle) / (right_miss - left_miss)
+    return secant if left_angle < secant < right_angle else (left_angle + right_angle) * 0.5
+
+
+def _secant_retry_angles(
+    bracket: tuple[tuple[float, float], tuple[float, float]],
+    evaluated_angles: tuple[float, ...],
+) -> tuple[float, ...]:
+    """Return distinct in-bracket secant and midpoint candidates in evaluation order."""
+    midpoint = (bracket[0][0] + bracket[1][0]) * 0.5
+    candidates = (_secant_proposal(bracket), midpoint)
+
+    def same_angle(left: float, right: float) -> bool:
+        return abs((left - right + 180.0) % 360.0 - 180.0) < 1e-8
+
+    return tuple(
+        angle
+        for index, angle in enumerate(candidates)
+        if not same_angle(angle, bracket[0][0])
+        and not same_angle(angle, bracket[1][0])
+        and not any(same_angle(angle, previous) for previous in evaluated_angles)
+        and (index == 0 or not same_angle(angle, candidates[0]))
+    )
 
 
 def _segment_distance(start: Point, end: Point, target: Point) -> float:
@@ -1044,24 +3113,22 @@ def _candidate_angles(
     """Generate dense full-circle candidate angles plus planet-limb gravitational slingshot tangents."""
     ox, oy = context.origin.x, context.origin.y
     if _FASTSIM is not None:
-        step_deg = 0.08 if min_slingshots >= 4 else (0.10 if min_slingshots == 3 else (0.15 if min_slingshots >= 2 else 0.35))
-        bin_size = 0.04 if min_slingshots >= 4 else (0.05 if min_slingshots == 3 else (0.07 if min_slingshots >= 2 else 0.18))
+        step_deg = 0.16 if min_slingshots >= 4 else (0.18 if min_slingshots == 3 else (0.22 if min_slingshots >= 2 else 0.35))
     else:
         step_deg = 1.5 if min_slingshots > 0 else 3.0
-        bin_size = 0.8 if min_slingshots > 0 else 1.5
 
-    bins: dict[int, float] = {}
+    angles: set[float] = set()
     n_base = round(360.0 / step_deg)
     for i in range(n_base):
         a = (i * step_deg) % 360.0
-        bins[int(a / bin_size)] = a
+        angles.add(a)
 
     if min_slingshots == 0:
         for target in context.enemies:
             bearing = math.degrees(math.atan2(oy - target.y, target.x - ox)) % 360.0
             for offset in (-18, -15, -12.5, -10.2, -8.2, -6.5, -5.0, -3.8, -2.8, -2.0, -1.3, -0.7, 0.0, 0.7, 1.3, 2.0, 2.8, 3.8, 5.0, 6.5, 8.2, 10.2, 12.5, 15, 18):
                 a = (bearing + offset) % 360.0
-                bins[int(a / bin_size)] = a
+                angles.add(a)
 
     pt_data = _normalize_planet_tuples(planets)
     clearances = (2.0, 4.5, 7.5, 11.5, 16.5, 22.5, 30.0, 40.0, 52.0) if min_slingshots > 0 else (6.0, 16.0, 32.0)
@@ -1077,10 +3144,10 @@ def _candidate_angles(
             for d in deltas:
                 a1 = (bearing + limb_off + d) % 360.0
                 a2 = (bearing - limb_off + d) % 360.0
-                bins[int(a1 / bin_size)] = a1
-                bins[int(a2 / bin_size)] = a2
+                angles.add(a1)
+                angles.add(a2)
 
-    return tuple(sorted(bins.values()))
+    return preserve_seed_angles(angles)
 
 
 def _capture_radius(oradius: float, speed: float) -> float:
@@ -1104,17 +3171,26 @@ def _exploration_shot(
     target = rotated_enemies[0]
     origin_x, origin_y = context.origin.x, context.origin.y
     bearing = math.degrees(math.atan2(origin_y - target.y, target.x - origin_x))
+    early_hidden_probe = min_slingshots == 0 and gravity is not None and gravity.paths_seen < 4
+    interior_x = BATTLEFIELD_W * 0.5 - origin_x
+    interior_y = BATTLEFIELD_H * 0.5 - origin_y
+    interior_bearing = math.degrees(math.atan2(-interior_y, interior_x))
 
     if min_slingshots > 0:
-        # When slingshots are required, never aim directly at an enemy during exploration;
-        # fire grazing probes at wide angles to discover planet gravity wells safely.
-        offsets = (-22.0, 22.0, -35.0, 35.0, -50.0, 50.0, -68.0, 68.0, -90.0, 90.0, -115.0, 115.0, -145.0, 145.0, 180.0)
-        offset_index = context.shot_number % 7
-        rotated_offsets = offsets[offset_index:7] + offsets[:offset_index] + offsets[7:]
-        candidate_speeds = [s for s in (20.0, 15.0, 30.0, 10.0, 5.0) if s in speeds] or [speeds[-1]]
+        offsets = (-14.0, 14.0, -9.0, 9.0, -6.0, 6.0, -4.0, 4.0, -18.0, 18.0, -24.0, 24.0, -32.0, 32.0)
+        bot_seed = int(origin_x * 0.17 + origin_y * 0.31)
+        offset_index = (context.shot_number * 3 + int(time.monotonic() * 5) + bot_seed) % len(offsets)
+        rotated_offsets = offsets[offset_index:] + offsets[:offset_index]
+        candidate_speeds = list(speeds)
     else:
-        rotated_offsets = (0.0, -1.2, 1.2, -2.5, 2.5, -4.5, 4.5, -7.5, 7.5, -12.0, 12.0, -18.0, 18.0, -26.0, 26.0)
-        candidate_speeds = [s for s in (20.0, 15.0, 30.0) if s in speeds] or [speeds[-1]]
+        offsets = (0.0, -1.2, 1.2, -2.5, 2.5, -4.5, 4.5, -7.5, 7.5, -12.0, 12.0, -18.0, 18.0, -26.0, 26.0)
+        offset_index = (context.shot_number * 3) % len(offsets)
+        rotated_offsets = offsets[offset_index:] + offsets[:offset_index]
+        candidate_speeds = (
+            [s for s in (8.0, 10.0, 7.0, 15.0, 20.0) if s in speeds]
+            if early_hidden_probe
+            else [s for s in (30.0, 20.0, 15.0, 10.0) if s in speeds]
+        ) or [speeds[-1]]
     sim_obstacles = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
     enemy_bearings = tuple(math.degrees(math.atan2(origin_y - e.y, e.x - origin_x)) % 360.0 for e in context.enemies)
@@ -1129,13 +3205,15 @@ def _exploration_shot(
                 for ox, oy, oradius in obstacles
                 for cap_r in (_capture_radius(oradius, speed),)
             )
-            b = math.degrees(math.atan2(origin_y - enemy.y, enemy.x - origin_x))
+            b = (
+                interior_bearing + (enemy_index * 137.507764) + (context.shot_number * 47.0)
+                if early_hidden_probe
+                else math.degrees(math.atan2(origin_y - enemy.y, enemy.x - origin_x))
+            )
             dist = math.hypot(enemy.x - origin_x, enemy.y - origin_y)
             traj = ShotTrajectory(context, speed)
             for offset in rotated_offsets:
                 cand_angle = (b + offset) % 360.0
-                if min_slingshots > 0 and any(abs((cand_angle - eb + 180.0) % 360.0 - 180.0) < 12.0 for eb in enemy_bearings):
-                    continue
                 rad = math.radians(cand_angle)
                 ray_dx = dist * math.cos(rad)
                 ray_dy = -dist * math.sin(rad)
@@ -1187,7 +3265,7 @@ def _planning_frames(trajectory: ShotTrajectory) -> int:
     distance = max(math.hypot(target.x - origin.x, target.y - origin.y) for target in trajectory.context.enemies)
     if min_slingshots <= 0:
         return min(420, max(120, math.ceil(2.3 * distance / trajectory.speed + 45)))
-    return min(1400, max(450 + min_slingshots * 180, math.ceil((2.5 + 0.85 * min_slingshots) * distance / trajectory.speed + 120)))
+    return constrained_horizon_frames(distance, trajectory.speed, min_slingshots=min_slingshots)
 
 
 def _trajectory_score(
@@ -1350,7 +3428,11 @@ def _trajectory_score(
                 frac = 0.0 if u <= 0.0 else (1.0 if u >= 1.0 else u)
                 d_obs_sq = (x + frac * dx - ox) ** 2 + (y + frac * dy - oy) ** 2
             if d_obs_sq <= r_sq:
-                if best_sq <= 484.0 and best_step <= step and slingshots >= min_slingshots:
+                ex, ey = enemy_coords[target_index]
+                passed_dot = (nx - ex) * vx + (ny - ey) * vy
+                if best_sq <= PLAYER_RADIUS_SQ and slingshots >= min_slingshots:
+                    return _sqrt(best_sq), best_conf, best_step, target_index
+                if best_sq <= 225.0 and passed_dot > 0.0 and slingshots >= min_slingshots:
                     return _sqrt(best_sq), best_conf, best_step, target_index
                 return math.inf, 0.0, step + 1, target_index
             if d_obs_sq <= (oradius + 3.0) ** 2:
@@ -1445,7 +3527,7 @@ def _trajectory_score(
         if left_source and src_dist_sq <= PLAYER_RADIUS_SQ:
             return math.inf, 0.0, step + 1, target_index
         left_source |= src_dist_sq > 25.0
-        if x < -500.0 or x > 2385.0 or y < -500.0 or y > 1560.0:
+        if x < arena_xmin or x > arena_xmax or y < arena_ymin or y > arena_ymax:
             break
 
     return _sqrt(best_sq), best_conf if best_sq < math.inf else 0.0, best_step, target_index
@@ -1474,9 +3556,12 @@ def _single_target_eval(
         oby = D_NO(*(o[1] for o in obstacle_data))
         obr = D_NO(*(o[2] for o in obstacle_data))
         obr_sq = D_NO(*(o[3] for o in obstacle_data))
-        ex_arr = (ctypes.c_double * 1)(ex)
-        ey_arr = (ctypes.c_double * 1)(ey)
-        max_ef = (ctypes.c_double * 1)(max_steps * dt + 10.0)
+        enemy_coords = all_enemies or ((ex, ey),)
+        ne = len(enemy_coords)
+        D_NE = ctypes.c_double * max(1, ne)
+        ex_arr = D_NE(*(enemy[0] for enemy in enemy_coords))
+        ey_arr = D_NE(*(enemy[1] for enemy in enemy_coords))
+        max_ef = D_NE(*(max_steps * dt + 10.0 for _ in enemy_coords))
         ang_arr = (ctypes.c_double * 1)(angle % 360.0)
         res_arr = (_CEvalResult * 1)()
         _FASTSIM.eval_hidden_batch(
@@ -1492,7 +3577,7 @@ def _single_target_eval(
             oby,
             obr,
             obr_sq,
-            ctypes.c_int(1),
+            ctypes.c_int(ne),
             ex_arr,
             ey_arr,
             max_ef,
@@ -1506,16 +3591,17 @@ def _single_target_eval(
             res_arr,
         )
         r0 = res_arr[0]
-        if r0.miss >= 1e29:
+        if r0.miss >= 1e29 or enemy_coords[r0.target_index] != (ex, ey):
             return math.inf, math.inf, 0.0, r0.flight_frames
         return r0.signed_miss, r0.miss, r0.confidence, r0.flight_frames
 
     # Pure-Python fallback
-    ctx = AimContext(Point(origin_x, origin_y), (Point(ex, ey),), 0, min_slingshots)
-    miss, conf, steps, _ = _trajectory_score(
-        ShotTrajectory(ctx, speed, dt), angle, gravity, obstacle_data, ((ex, ey),), max_steps=max_steps, exact=True
+    fallback_enemies = all_enemies or ((ex, ey),)
+    ctx = AimContext(Point(origin_x, origin_y), tuple(Point(enemy[0], enemy[1]) for enemy in fallback_enemies), 0, min_slingshots)
+    miss, conf, steps, target_index = _trajectory_score(
+        ShotTrajectory(ctx, speed, dt), angle, gravity, obstacle_data, fallback_enemies, max_steps=max_steps, exact=True
     )
-    if math.isinf(miss):
+    if math.isinf(miss) or fallback_enemies[target_index] != (ex, ey):
         return math.inf, math.inf, 0.0, steps * dt
     bearing = math.degrees(math.atan2(origin_y - ey, ex - origin_x))
     sign = 1.0 if ((angle - bearing + 180.0) % 360.0 - 180.0) >= 0.0 else -1.0
@@ -1533,11 +3619,39 @@ def choose_hidden_shot(
 ) -> ShotPlan | None:
     """Choose a physics-simulated, obstacle-avoiding angle and speed (with min_slingshots constraint), or wait for energy."""
     min_slingshots = context.min_slingshots
-    speeds = _available_speeds(energy)
-    if not speeds or (min_slingshots == 0 and max(speeds) < 10.0):
+    speeds = (
+        affordable_speed_tiers(energy, min_slingshots=min_slingshots)
+        if min_slingshots > 0
+        else _available_speeds(energy)
+    )
+    if not speeds:
         return None
+    regions = gravity.planet_regions()
+    detected_planets = tuple(Planet(r.x, r.y, r.radius, r.mass) for r in regions)
+    high_support_planets = sum(r.hits >= 2 for r in regions)
+    if high_support_planets >= 22:
+        col_radii = (
+            tuple(
+                min(44.0, r.radius + (5.5 if r.hits <= 1 else (3.0 if r.hits == 2 else 1.8)))
+                for r in regions
+            )
+            if regions
+            else None
+        )
+        inf_plan = choose_informed_shot(
+            context,
+            detected_planets,
+            energy,
+            min_slingshots=min_slingshots,
+            crashed_angles=crashed_angles,
+            collision_radii=col_radii,
+        )
+        if inf_plan is not None:
+            blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - inf_plan.speed) < 0.1)
+            if not any(abs((inf_plan.angle - bang + 180.0) % 360.0 - 180.0) <= 1.4 for bang in blocked_for_speed):
+                return ShotPlan(inf_plan.angle, inf_plan.speed, True, inf_plan.target, inf_plan.slingshots, inf_plan.flight_frames)
     planets_tuple = gravity.planet_tuple()
-    if (gravity.paths_seen == 0 and not obstacles) or (min_slingshots > 0 and len(planets_tuple) < min_slingshots):
+    if min_slingshots > 0 or (gravity.paths_seen == 0 and not obstacles):
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
 
     obstacle_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
@@ -1548,16 +3662,9 @@ def choose_hidden_shot(
     max_distance = max(distances) if distances else 0.0
 
     if min_slingshots > 0:
-        preferred = [s for s in (15.0, 20.0, 10.0, 5.0, 30.0) if s in speeds]
-        eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
-    elif max_distance < 550.0:
-        preferred = [s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds]
-        eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
-    elif min_distance < 450.0:
-        preferred = [s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds]
-        eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
+        eval_speeds = speeds[:4]
     else:
-        preferred = [s for s in (30.0, 40.0, 20.0, 15.0, 10.0) if s in speeds]
+        preferred = [s for s in (10.0, 15.0, 20.0, 30.0, 40.0, 50.0) if s in speeds]
         eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
 
     candidates = _candidate_angles(context, planets_tuple, min_slingshots)
@@ -1594,8 +3701,8 @@ def choose_hidden_shot(
                 max_frames = min(1100.0, max(420.0 + min_slingshots * 160.0, 2.4 * max_distance / speed + 100.0))
                 max_ef = D_NE(*(max_frames + 10.0 for _ in enemy_coords))
             else:
-                max_frames = min(320.0, max(85.0, 1.85 * max_distance / speed + 35.0))
-                max_ef = D_NE(*(1.85 * math.hypot(e[0] - origin_x, e[1] - origin_y) / speed + 35.0 for e in enemy_coords))
+                max_frames = min(600.0, max(120.0, 2.5 * max_distance / speed + 60.0))
+                max_ef = D_NE(*(2.5 * math.hypot(e[0] - origin_x, e[1] - origin_y) / speed + 60.0 for e in enemy_coords))
             max_steps = round(max_frames / coarse_dt)
             _FASTSIM.eval_hidden_batch(
                 ctypes.c_double(origin_x),
@@ -1639,18 +3746,18 @@ def choose_hidden_shot(
                 engagement_bonus = 6.0 if is_engaged else 0.0
                 speed_scale = 18.0 / max(10.0, speed)
                 uncertainty = 18.0 * (1.0 - r.confidence) * speed_scale
-                speed_penalty = (40.0 - speed) * 0.08
+                speed_penalty = 0.0
                 ff_weight = 0.015 if min_slingshots > 0 else 0.07
                 flight_penalty = r.flight_frames * ff_weight
                 dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
                 dist_penalty = (dist_to_target / 100.0) * 0.35 * (1.0 - r.confidence)
                 miss_pen = max(0.0, r.miss - PLAYER_RADIUS) + 0.35 * min(r.miss, PLAYER_RADIUS)
                 cost = miss_pen + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus
-                is_hit_cand = (r.miss <= PLAYER_RADIUS) and (min_slingshots > 0 or r.confidence >= 0.50 or speed >= 20.0)
+                is_hit_cand = (r.miss <= PLAYER_RADIUS) and r.confidence >= 0.30
                 if is_hit_cand:
                     direct_hit_count += 1
                 choices.append((not is_hit_cand, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
-            if direct_hit_count >= 2:
+            if min_slingshots == 0 and direct_hit_count >= 2:
                 break
     else:
         for speed in eval_speeds:
@@ -1679,21 +3786,19 @@ def choose_hidden_shot(
                 flight_time = steps * coarse_dt
                 speed_scale = 18.0 / max(10.0, speed)
                 uncertainty = 18.0 * (1.0 - confidence) * speed_scale
-                speed_penalty = (40.0 - speed) * 0.08
+                speed_penalty = 0.0
                 ff_weight = 0.015 if min_slingshots > 0 else 0.07
                 flight_penalty = flight_time * ff_weight
                 miss_pen = max(0.0, miss - PLAYER_RADIUS) + 0.35 * min(miss, PLAYER_RADIUS)
                 cost = miss_pen + uncertainty + speed_penalty + flight_penalty - engagement_bonus
-                is_hit_cand = (miss <= PLAYER_RADIUS) and (min_slingshots > 0 or confidence >= 0.50 or speed >= 20.0)
+                is_hit_cand = (miss <= PLAYER_RADIUS) and confidence >= 0.30
                 choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
-        if max(speeds) < 15.0 and obstacles:
-            return None
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
 
     ranked = sorted(choices)
-    max_finalists = 5 if min_slingshots > 0 else 4
+    max_finalists = 6 if min_slingshots > 0 else 4
     finalists: list[tuple[bool, float, float, float, int, float, float, int]] = []
     for choice in ranked:
         if all(choice[4] != other[4] for other in finalists):
@@ -1718,7 +3823,7 @@ def choose_hidden_shot(
         target_pt = context.enemies[index]
         dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
         est_frames = max(int(coarse_flight) + 28, int(1.3 * dist_to_target / speed) + 20)
-        refine_frames = min(1200 if min_slingshots > 0 else 320, max(55, est_frames))
+        refine_frames = min(1200 if min_slingshots > 0 else 600, max(55, est_frames))
         s2_dt = 0.5 if _FASTSIM is not None else 1.0
         refine_steps = round(refine_frames / s2_dt)
 
@@ -1733,9 +3838,7 @@ def choose_hidden_shot(
             oby = D_NO(*(o[1] for o in obstacle_data))
             obr = D_NO(*(o[2] for o in obstacle_data))
             obr_sq = D_NO(*(o[3] for o in obstacle_data))
-            ex1 = (ctypes.c_double * 1)(target_pt.x)
-            ey1 = (ctypes.c_double * 1)(target_pt.y)
-            max_ef1 = (ctypes.c_double * 1)(refine_frames + 10.0)
+            max_ef1 = D_NE(*(refine_frames + 10.0 for _ in enemy_coords))
             unwrapped_list = [
                 base_angle + off
                 for off in s2_offsets
@@ -1758,9 +3861,9 @@ def choose_hidden_shot(
                     oby,
                     obr,
                     obr_sq,
-                    ctypes.c_int(1),
-                    ex1,
-                    ey1,
+                    ctypes.c_int(ne),
+                    ex,
+                    ey,
                     max_ef1,
                     ctypes.c_int(ns2),
                     ang_arr,
@@ -1773,7 +3876,7 @@ def choose_hidden_shot(
                 )
                 for k, cand_u in enumerate(unwrapped_list):
                     rk = res_arr[k]
-                    if rk.miss >= 1e29:
+                    if rk.miss >= 1e29 or rk.target_index != index:
                         continue
                     samples_s2.append((cand_u, rk.signed_miss))
                     if best_med is None or rk.miss < best_med[0]:
@@ -1785,7 +3888,7 @@ def choose_hidden_shot(
                 if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.2 for bang in blocked_for_speed):
                     continue
                 s_miss, a_miss, certainty, flight = _single_target_eval(
-                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, s2_dt, refine_steps, gravity, obstacle_data, min_slingshots
+                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, s2_dt, refine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
                 )
                 if math.isinf(a_miss):
                     continue
@@ -1798,7 +3901,7 @@ def choose_hidden_shot(
 
     if not stage2_winners:
         best_choice = ranked[0]
-        return ShotPlan(best_choice[3] % 360.0, best_choice[2], True, context.enemies[best_choice[4]], best_choice[7])
+        return ShotPlan(best_choice[3] % 360.0, best_choice[2], True, context.enemies[best_choice[4]], best_choice[7], best_choice[6])
 
     def _corridor_rank(item: tuple[float, float, float, float, int, int, list[tuple[float, float]]]) -> tuple[bool, float]:
         a_miss, cert, flight, spd, idx, _, _ = item
@@ -1808,16 +3911,17 @@ def choose_hidden_shot(
         unc = 18.0 * (1.0 - cert) * spd_scale
         spd_pen = (40.0 - spd) * 0.08
         ff_weight = 0.015 if min_slingshots > 0 else 0.07
-        is_hit = (a_miss <= PLAYER_RADIUS + 1.0) and (min_slingshots > 0 or cert >= 0.55 or spd >= 20.0)
+        is_hit = (a_miss <= PLAYER_RADIUS + 1.0) and cert >= 0.30
         miss_pen = max(0.0, a_miss - PLAYER_RADIUS) + 0.35 * min(a_miss, PLAYER_RADIUS)
         return (not is_hit, miss_pen + unc + spd_pen + flight * ff_weight - eng)
 
     stage2_winners.sort(key=_corridor_rank)
 
     # Stage 3: High-precision dt=0.08 (or 0.5) refinement + secant root-finding on top Stage-2 finalists
-    fine_dt = 0.08 if _FASTSIM is not None else 0.5
+    fine_dt = 0.04 if _FASTSIM is not None else 0.5
     best_overall: tuple[bool, float, float, float, int, int] | None = None
-    for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:3]:
+    hidden_wire_finalists: list[tuple[float, EvaluationInput]] = []
+    for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:6]:
         if best_overall is not None and not best_overall[0]:
             break
         blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
@@ -1827,14 +3931,23 @@ def choose_hidden_shot(
             and math.hypot(target_pt.x - engaged_target.x, target_pt.y - engaged_target.y) <= PLAYER_RADIUS
         )
         engagement_bonus = 12.0 if is_engaged else 0.0
-        fine_steps = min(round(1300.0 / fine_dt) if min_slingshots > 0 else round(320.0 / fine_dt), max(80, round((best_flight + 18.0) / fine_dt)))
+        fine_steps = max(
+            round(best_flight / fine_dt),
+            min(round(1300.0 / fine_dt) if min_slingshots > 0 else round(600.0 / fine_dt), max(80, round((best_flight + 18.0) / fine_dt))),
+        )
 
         samples_s2.sort(key=lambda pair: abs(pair[1]))
         center_ang = samples_s2[0][0]
         fine_samples: list[tuple[float, float, float, float]] = []
+        fine_bracket_samples: list[tuple[float, float | None]] = []
 
         if _FASTSIM is not None:
             fine_offsets = (0.0, -0.012, 0.012, -0.025, 0.025, -0.045, 0.045, -0.075, 0.075, -0.12, 0.12, -0.18, 0.18, -0.26, 0.26)
+            fine_bracket_samples.extend(
+                (center_ang + off, None)
+                for off in fine_offsets
+                if any(abs(((center_ang + off) % 360.0 - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed)
+            )
             unwrapped_f = [
                 center_ang + off
                 for off in fine_offsets
@@ -1848,9 +3961,7 @@ def choose_hidden_shot(
                 oby = D_NO(*(o[1] for o in obstacle_data))
                 obr = D_NO(*(o[2] for o in obstacle_data))
                 obr_sq = D_NO(*(o[3] for o in obstacle_data))
-                ex1 = (ctypes.c_double * 1)(target_pt.x)
-                ey1 = (ctypes.c_double * 1)(target_pt.y)
-                max_ef1 = (ctypes.c_double * 1)(fine_steps * fine_dt + 10.0)
+                max_ef1 = D_NE(*(fine_steps * fine_dt + 10.0 for _ in enemy_coords))
                 nf = len(unwrapped_f)
                 ang_arr = (ctypes.c_double * nf)(*(u % 360.0 for u in unwrapped_f))
                 res_arr = (_CEvalResult * nf)()
@@ -1867,9 +3978,9 @@ def choose_hidden_shot(
                     oby,
                     obr,
                     obr_sq,
-                    ctypes.c_int(1),
-                    ex1,
-                    ey1,
+                    ctypes.c_int(ne),
+                    ex,
+                    ey,
                     max_ef1,
                     ctypes.c_int(nf),
                     ang_arr,
@@ -1882,52 +3993,65 @@ def choose_hidden_shot(
                 )
                 for k, cand_u in enumerate(unwrapped_f):
                     rk = res_arr[k]
-                    if rk.miss < 1e29:
+                    eligible = (
+                        math.isfinite(rk.miss) and math.isfinite(rk.signed_miss)
+                        and rk.miss < 1e29 and rk.target_index == index
+                        and rk.slingshots >= min_slingshots
+                    )
+                    fine_bracket_samples.append((cand_u, rk.signed_miss if eligible else None))
+                    if eligible:
                         fine_samples.append((cand_u, rk.signed_miss, rk.confidence, rk.flight_frames))
         else:
             for fine_off in (0.0, -0.12, 0.12, -0.25, 0.25):
                 cand_unwrapped = center_ang + fine_off
                 candidate = cand_unwrapped % 360.0
                 if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed):
+                    fine_bracket_samples.append((cand_unwrapped, None))
                     continue
                 s_m, a_m, cert, flight = _single_target_eval(
-                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots
+                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
                 )
-                if not math.isinf(a_m):
+                if math.isfinite(s_m) and math.isfinite(a_m):
+                    fine_bracket_samples.append((cand_unwrapped, s_m))
                     fine_samples.append((cand_unwrapped, s_m, cert, flight))
+                else:
+                    fine_bracket_samples.append((cand_unwrapped, None))
 
-        for _ in range(4):
+        evaluations = 0
+        while evaluations < 4:
             if not fine_samples:
                 break
             fine_samples.sort(key=lambda item: abs(item[1]))
-            if abs(fine_samples[0][1]) <= PLAYER_RADIUS * 0.35:
+            if abs(fine_samples[0][1]) <= 0.5:
                 break
-            pos = [it for it in fine_samples if it[1] > 0.0]
-            neg = [it for it in fine_samples if it[1] < 0.0]
-            if pos and neg:
-                p1 = min(pos, key=lambda it: it[1])
-                p2 = max(neg, key=lambda it: it[1])
-            elif len(fine_samples) >= 2:
-                p1, p2 = fine_samples[0], fine_samples[1]
-            else:
+            bracket = _select_secant_bracket(tuple(fine_bracket_samples))
+            if bracket is None:
                 break
-            da = p2[0] - p1[0]
-            dm = p2[1] - p1[1]
-            if abs(da) < 1e-4 or abs(dm) < 1e-3:
+            tried = tuple(angle for angle, _ in fine_bracket_samples)
+            retry_angles = _secant_retry_angles(bracket, tried)[: 4 - evaluations]
+            if not retry_angles:
                 break
-            step_ang = max(-0.6, min(0.6, -p1[1] * da / dm))
-            next_ang = p1[0] + step_ang
-            if any(abs(next_ang - it[0]) < 0.002 for it in fine_samples):
+            best_miss_before = min(abs(sample[1]) for sample in fine_samples)
+            made_progress = False
+            for next_ang in retry_angles:
+                candidate = next_ang % 360.0
+                blocked = any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed)
+                if blocked:
+                    fine_bracket_samples.append((next_ang, None))
+                    continue
+                s_m, a_m, cert, flight = _single_target_eval(
+                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
+                )
+                evaluations += 1
+                eligible = math.isfinite(s_m) and math.isfinite(a_m)
+                fine_bracket_samples.append((next_ang, s_m if eligible else None))
+                if eligible:
+                    fine_samples.append((next_ang, s_m, cert, flight))
+                    if abs(s_m) < best_miss_before:
+                        made_progress = True
+                        break
+            if not made_progress:
                 break
-            candidate = next_ang % 360.0
-            if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed):
-                break
-            s_m, a_m, cert, flight = _single_target_eval(
-                origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots
-            )
-            if math.isinf(a_m):
-                break
-            fine_samples.append((next_ang, s_m, cert, flight))
 
         if fine_samples:
             fine_samples.sort(key=lambda item: abs(item[1]))
@@ -1940,7 +4064,7 @@ def choose_hidden_shot(
 
         spd_scale = 18.0 / max(10.0, speed)
         unc = 18.0 * (1.0 - best_cert) * spd_scale
-        spd_pen = (40.0 - speed) * 0.08
+        spd_pen = (speed * 0.08) if min_slingshots == 0 else ((40.0 - speed) * 0.08)
         cost = (
             max(0.0, best_miss - PLAYER_RADIUS)
             + 0.35 * min(best_miss, PLAYER_RADIUS)
@@ -1949,15 +4073,63 @@ def choose_hidden_shot(
             + best_flight * (0.015 if min_slingshots > 0 else 0.07)
             - engagement_bonus
         )
-        cand_tuple = (best_miss > PLAYER_RADIUS, cost, speed, best_ang, index, s2_slingshots)
+        cand_tuple = (best_miss > PLAYER_RADIUS or best_cert < 0.30, cost, speed, best_ang, index, s2_slingshots, best_flight)
+        if not cand_tuple[0]:
+            hidden_wire_finalists.append((cost, EvaluationInput(
+                best_ang,
+                speed,
+                (target_pt.x, target_pt.y),
+                min_slingshots,
+                max(120, _planning_frames(ShotTrajectory(context, speed)), math.ceil(best_flight + 30.0)),
+            )))
         if best_overall is None or cand_tuple < best_overall:
             best_overall = cand_tuple
 
     if best_overall is None:
         best_choice = ranked[0]
-        return ShotPlan(best_choice[3] % 360.0, best_choice[2], True, context.enemies[best_choice[4]], best_choice[7])
-    _, _, speed, angle, index, final_slingshots = best_overall
-    return ShotPlan(angle % 360.0, speed, True, context.enemies[index], final_slingshots)
+        return ShotPlan(best_choice[3] % 360.0, best_choice[2], True, context.enemies[best_choice[4]], best_choice[7], best_choice[6])
+    _, _, speed, angle, index, final_slingshots, final_flight = best_overall
+    if hidden_wire_finalists:
+        finalists_wire = tuple(
+            candidate for _, candidate in sorted(hidden_wire_finalists, key=lambda item: item[0])[:2]
+        )
+
+        def evaluate_hidden_wire(candidate: EvaluationInput) -> EvaluationResult:
+            target = Point(*candidate.target)
+            signed_miss, miss, confidence, flight = _single_target_eval(
+                origin_x,
+                origin_y,
+                target.x,
+                target.y,
+                candidate.speed,
+                candidate.angle,
+                0.04,
+                round(candidate.horizon_frames / 0.04),
+                gravity,
+                obstacle_data,
+                min_slingshots,
+                enemy_coords,
+            )
+            return EvaluationResult(signed_miss, miss, confidence, flight, candidate.target, min_slingshots)
+
+        refined_hidden = refine_wire_speed(
+            RefinementRequest(finalists_wire, energy, min_slingshots, crashed_angles, max_distance),
+            evaluate_hidden_wire,
+        )
+        if refined_hidden.plan is not None:
+            refined_target = Point(*refined_hidden.plan.target)
+            refined_flight = (
+                final_flight if refined_hidden.evaluation is None else refined_hidden.evaluation.flight_frames
+            )
+            return ShotPlan(
+                refined_hidden.plan.angle,
+                refined_hidden.plan.speed,
+                True,
+                refined_target,
+                min_slingshots,
+                refined_flight,
+            )
+    return ShotPlan(angle % 360.0, speed, True, context.enemies[index], final_slingshots, final_flight)
 
 
 def _planet_acceleration(point: Point, planets: tuple[Planet, ...]) -> tuple[float, float]:
@@ -1984,7 +4156,7 @@ def _known_trajectory_score(
     min_slingshots = context.min_slingshots
     ox, oy = context.origin.x, context.origin.y
     dt = trajectory.timestep
-    max_frames = float(_planning_frames(trajectory))
+    max_frames = trajectory.max_frames if trajectory.max_frames is not None else float(_planning_frames(trajectory))
 
     if _FASTSIM is not None:
         np = len(planets)
@@ -2071,6 +4243,9 @@ def _known_trajectory_score(
             if d_sq <= pr_sq:
                 if best_sq <= PLAYER_RADIUS_SQ and slingshots >= min_slingshots:
                     return _sqrt(best_sq), best_step * dt, target_index
+                ex, ey = enemy_coords[target_index]
+                if dt > 0.1 and best_sq <= 225.0 and (nx - ex) * vx + (ny - ey) * vy > 0.0 and slingshots >= min_slingshots:
+                    return _sqrt(best_sq), best_step * dt, target_index
                 return math.inf, (step + 1) * dt, target_index
             f = pm / (d_sq * _sqrt(d_sq))
             pax, pay = dx * f, dy * f
@@ -2123,9 +4298,375 @@ def _known_trajectory_score(
         if left_source and src_d2 <= PLAYER_RADIUS_SQ:
             return math.inf, (step + 1) * dt, target_index
         left_source |= src_d2 > 25.0
-        if x < -500.0 or x > 2385.0 or y < -500.0 or y > 1560.0:
+        if x < -ARENA_MARGIN or x > BATTLEFIELD_W + ARENA_MARGIN or y < -ARENA_MARGIN or y > BATTLEFIELD_H + ARENA_MARGIN:
             break
     return _sqrt(best_sq), best_step * dt, target_index
+
+
+def simulate_live_shot(
+    ox: float,
+    oy: float,
+    angle: float,
+    speed: float,
+    planets: tuple[Planet, ...],
+    enemies: tuple[Point, ...],
+    collision_radii: tuple[float, ...] | None = None,
+) -> tuple[int, float, float]:
+    """Predict one server-step shot, returning target index, miss distance and flight frames."""
+    if not enemies:
+        return -1, math.inf, 0.0
+    collision = collision_radii if collision_radii is not None and len(collision_radii) == len(planets) else tuple(p.radius for p in planets)
+    if _FASTSIM is not None:
+        np, ne = len(planets), len(enemies)
+        D_NP, D_NE = ctypes.c_double * max(1, len(planets)), ctypes.c_double * len(enemies)
+        px, py = D_NP(*(p.x for p in planets)), D_NP(*(p.y for p in planets))
+        pr, pr_sq = D_NP(*collision), D_NP(*(r * r for r in collision))
+        pm = D_NP(*(p.mass for p in planets))
+        ex, ey = D_NE(*(e.x for e in enemies)), D_NE(*(e.y for e in enemies))
+        result = (_CEvalResult * 1)()
+        _FASTSIM.eval_informed_batch(
+            ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+            ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(1),
+            (ctypes.c_double * 1)(angle % 360.0), ctypes.c_double(speed), ctypes.c_double(0.04),
+            ctypes.c_double(1500.0), ctypes.c_int(0), ctypes.c_int(0), result,
+        )
+        r = result[0]
+        if r.miss >= 1e20 or r.target_index < 0 or r.target_index >= ne or r.miss > PLAYER_RADIUS:
+            return -1, math.inf, 0.0
+        return r.target_index, r.miss, r.flight_frames
+    context = AimContext(Point(ox, oy), enemies, 0, 0)
+    miss, flight, target = _known_trajectory_score(ShotTrajectory(context, speed, 0.04, 1500.0), angle, planets)
+    if miss >= 1e20 or miss > PLAYER_RADIUS or target < 0 or target >= len(enemies):
+        return -1, math.inf, 0.0
+    return target, miss, flight
+
+
+def _focused_direct_angles(context: AimContext, planets: tuple[Planet, ...]) -> tuple[float, ...]:
+    """Return a compact, deduplicated set of direct-fire angles around enemies."""
+    ox, oy = context.origin.x, context.origin.y
+    bins: dict[int, float] = {}
+    finest_step = min(
+        [
+            max(0.05, min(0.35, math.degrees(math.atan2(PLAYER_RADIUS, max(math.hypot(e.x - ox, e.y - oy), PLAYER_RADIUS))) * 0.45))
+            for e in context.enemies
+        ]
+        or [0.25]
+    )
+    bin_size = min(0.04, finest_step * 0.5)
+    for enemy in context.enemies:
+        dx, dy = enemy.x - ox, enemy.y - oy
+        distance = math.hypot(dx, dy)
+        base = (-math.degrees(math.atan2(dy, dx))) % 360.0
+        alpha = math.degrees(math.atan2(PLAYER_RADIUS, max(distance, PLAYER_RADIUS)))
+        step = max(0.05, min(0.35, alpha * 0.45))
+        core = max(1.2, alpha)
+        offsets = tuple(i * step for i in range(-math.ceil(core / step), math.ceil(core / step) + 1))
+        for offset in offsets:
+            angle = (base + offset) % 360.0
+            bins[round(angle / bin_size)] = angle
+        bearing = base
+        base_deg = max(0.8, min(3.2, math.degrees(math.atan2(PLAYER_RADIUS * 2.5, max(1.0, distance)))))
+        for multiplier in (-6.0, -4.0, -2.5, -1.5, 1.5, 2.5, 4.0, 6.0):
+            offset = multiplier * base_deg
+            angle = (bearing + offset) % 360.0
+            bins[round(angle / bin_size)] = angle
+        for planet in planets:
+            px, py = planet.x - ox, planet.y - oy
+            pd = math.hypot(px, py)
+            if pd <= 0.0 or pd > distance + planet.radius + 120.0:
+                continue
+            bearing = (-math.degrees(math.atan2(py, px))) % 360.0
+            if abs((bearing - base + 180.0) % 360.0 - 180.0) > 45.0 or pd <= planet.radius:
+                continue
+            limb = math.degrees(math.asin(min(0.999, planet.radius / pd)))
+            for angle in (bearing - limb - 0.3, bearing - limb + 0.3, bearing + limb - 0.3, bearing + limb + 0.3):
+                normalized = angle % 360.0
+                bins[round(normalized / bin_size)] = normalized
+    return tuple(sorted(bins.values()))
+
+
+def _search_informed_speed_phase(
+    context: AimContext,
+    planets: tuple[Planet, ...],
+    phase_angles: tuple[float, ...],
+    phase_speeds: tuple[float, ...],
+    is_focused: bool,
+    energy: float,
+    crashed_angles: tuple[tuple[float, float], ...],
+    collision_radii: tuple[float, ...] | None,
+) -> ShotPlan | None:
+    """Search each speed for robust same-target hit windows and wire-verify finalists."""
+    if _FASTSIM is None:
+        return None
+    ox, oy = context.origin.x, context.origin.y
+    np = len(planets)
+    D_NP = ctypes.c_double * max(1, np)
+    col_r = collision_radii if collision_radii is not None and len(collision_radii) == np else tuple(p.radius for p in planets)
+    px, py = D_NP(*(p.x for p in planets)), D_NP(*(p.y for p in planets))
+    pr, pr_sq, pm = D_NP(*col_r), D_NP(*(r * r for r in col_r)), D_NP(*(p.mass for p in planets))
+    ne = len(context.enemies)
+    D_NE = ctypes.c_double * max(1, ne)
+    ex, ey = D_NE(*(e.x for e in context.enemies)), D_NE(*(e.y for e in context.enemies))
+    n_ang = len(phase_angles)
+    ang_arr = (ctypes.c_double * n_ang)(*phase_angles)
+    best_verified: tuple[float, float, float, bool, ShotPlan, float] | None = None
+    verified_finalists: list[tuple[float, ShotPlan]] = []
+    stage1_dt, stage1_grid = (0.25, 1) if n_ang <= 96 else (0.50, 1)
+    max_enemy_dist = max(math.hypot(e.x - ox, e.y - oy) for e in context.enemies)
+    checked_speeds = 0
+    found_valid = False
+
+    for speed in phase_speeds:
+        checked_speeds += 1
+        max_f = min(1998.0, max_enemy_dist / speed * (1.65 if is_focused else 2.2) + (25.0 if is_focused else 80.0))
+        res_arr = (_CEvalResult * n_ang)()
+        _FASTSIM.eval_informed_batch(
+            ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+            ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(n_ang), ang_arr,
+            ctypes.c_double(speed), ctypes.c_double(stage1_dt), ctypes.c_double(max_f), ctypes.c_int(0),
+            ctypes.c_int(stage1_grid), res_arr,
+        )
+        speed_corridors: list[tuple[float, float, int, int, float, float]] = []
+        blocked = tuple(angle for blocked_speed, angle in crashed_angles if abs(blocked_speed - speed) < 0.1)
+        for i, angle in enumerate(phase_angles):
+            if any(abs((angle - blocked_angle + 180.0) % 360.0 - 180.0) <= 1.4 for blocked_angle in blocked):
+                continue
+            result = res_arr[i]
+            if 0 <= result.target_index < ne and result.miss < 200.0 and result.slingshots >= context.min_slingshots:
+                target = context.enemies[result.target_index]
+                distance = math.hypot(target.x - ox, target.y - oy)
+                speed_corridors.append((max(0.0, result.miss - PLAYER_RADIUS) + speed * 0.5 + result.flight_frames * 0.045 + (distance * 0.02 if np < 20 else 0.0), angle, result.target_index, result.slingshots, result.flight_frames, result.miss))
+        speed_corridors.sort()
+        finalists: list[tuple[float, float, int, int, float, float]] = []
+        qualifying_corridors = [candidate for candidate in speed_corridors if candidate[5] < 42.0]
+        for candidate in qualifying_corridors:
+            separated = all(abs((candidate[1] - finalist[1] + 180.0) % 360.0 - 180.0) > 1.2 for finalist in finalists)
+            distinct_target = all(candidate[2] != finalist[2] for finalist in finalists)
+            if len(finalists) < 10 and (separated or distinct_target):
+                finalists.append(candidate)
+        speed_best: tuple[float, float, float, bool, ShotPlan, float] | None = None
+        for _, base_ang, tidx, coarse_s, coarse_f, _ in finalists:
+            target_dist = math.hypot(context.enemies[tidx].x - ox, context.enemies[tidx].y - oy)
+            stage2_step = max(0.01, min(0.08, math.degrees(math.atan2(PLAYER_RADIUS, max(target_dist, PLAYER_RADIUS))) * 0.5))
+            stage2_offsets = tuple(k * stage2_step * 1.5 for k in range(-4, 5))
+            med_unwrapped = [base_ang + offset for offset in stage2_offsets]
+            med_arr = (ctypes.c_double * len(stage2_offsets))(*(angle % 360.0 for angle in med_unwrapped))
+            med_results = (_CEvalResult * len(stage2_offsets))()
+            max_f_exact = min(1998.0, coarse_f + 45.0)
+            _FASTSIM.eval_informed_batch(ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm, ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(len(stage2_offsets)), med_arr, ctypes.c_double(speed), ctypes.c_double(0.25), ctypes.c_double(max_f_exact), ctypes.c_int(context.min_slingshots), ctypes.c_int(0), med_results)
+            valid = [(med_results[k].miss, med_unwrapped[k], med_results[k].flight_frames, med_results[k].slingshots, med_results[k].target_index) for k in range(len(stage2_offsets)) if med_results[k].miss < 1e20 and med_results[k].target_index == tidx and med_results[k].slingshots >= context.min_slingshots]
+            if not valid:
+                continue
+            _, center_ang, win_f, _, _ = min(valid)
+            if is_focused and min(valid)[0] > 18.0:
+                continue
+            step_span = stage2_step * 1.1
+            fine_offsets = (-step_span, -step_span * 0.25, 0.0, step_span * 0.25, step_span)
+            max_f_fine = min(1998.0, min(valid)[2] + 10.0)
+            fine_results = (_CEvalResult * len(fine_offsets))()
+            _FASTSIM.eval_informed_batch(
+                ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                ctypes.c_int(ne), ex, ey, ctypes.c_int(tidx), ctypes.c_int(len(fine_offsets)),
+                (ctypes.c_double * len(fine_offsets))(*((center_ang + offset) % 360.0 for offset in fine_offsets)),
+                ctypes.c_double(speed), ctypes.c_double(0.04), ctypes.c_double(max_f_fine), ctypes.c_int(context.min_slingshots), ctypes.c_int(0), fine_results,
+            )
+            samples = [
+                (center_ang + offset, fine_results[k].signed_miss, fine_results[k].miss,
+                 fine_results[k].slingshots, fine_results[k].flight_frames, fine_results[k].target_index)
+                for k, offset in enumerate(fine_offsets)
+                if math.isfinite(fine_results[k].miss)
+                and math.isfinite(fine_results[k].signed_miss)
+                and fine_results[k].miss < 1e20
+                and fine_results[k].target_index == tidx
+                and fine_results[k].slingshots >= context.min_slingshots
+                and not any(abs(((center_ang + offset - bad + 180.0) % 360.0) - 180.0) <= 1.4 for bad in blocked)
+            ]
+            bracket_samples = [
+                (
+                    center_ang + offset,
+                    fine_results[k].signed_miss
+                    if math.isfinite(fine_results[k].miss)
+                    and math.isfinite(fine_results[k].signed_miss)
+                    and fine_results[k].miss < 1e20
+                    and fine_results[k].target_index == tidx
+                    and fine_results[k].slingshots >= context.min_slingshots
+                    and not any(abs(((center_ang + offset - bad + 180.0) % 360.0) - 180.0) <= 1.4 for bad in blocked)
+                    else None,
+                )
+                for k, offset in enumerate(fine_offsets)
+            ]
+            evaluations = 0
+            while evaluations < 6:
+                if not samples:
+                    break
+                samples.sort(key=lambda sample: sample[2])
+                if samples[0][2] <= 0.03:
+                    break
+                bracket = _select_secant_bracket(tuple(bracket_samples))
+                if bracket is None:
+                    break
+                best_miss_before = samples[0][2]
+                tried = tuple(angle for angle, _ in bracket_samples)
+                retry_angles = _secant_retry_angles(bracket, tried)[: 6 - evaluations]
+                if not retry_angles:
+                    break
+                made_progress = False
+                for next_angle in retry_angles:
+                    if any(abs((next_angle - bad + 180.0) % 360.0 - 180.0) <= 1.4 for bad in blocked):
+                        bracket_samples.append((next_angle, None))
+                        continue
+                    next_result = (_CEvalResult * 1)()
+                    _FASTSIM.eval_informed_batch(
+                        ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                        ctypes.c_int(ne), ex, ey, ctypes.c_int(tidx), ctypes.c_int(1),
+                        (ctypes.c_double * 1)(next_angle % 360.0), ctypes.c_double(speed), ctypes.c_double(0.04),
+                        ctypes.c_double(max_f_fine), ctypes.c_int(context.min_slingshots), ctypes.c_int(0), next_result,
+                    )
+                    evaluations += 1
+                    r = next_result[0]
+                    eligible = (
+                        math.isfinite(r.miss)
+                        and math.isfinite(r.signed_miss)
+                        and r.miss < 1e20
+                        and r.target_index == tidx
+                        and r.slingshots >= context.min_slingshots
+                    )
+                    bracket_samples.append((next_angle, r.signed_miss if eligible else None))
+                    if eligible:
+                        samples.append((next_angle, r.signed_miss, r.miss, r.slingshots, r.flight_frames, r.target_index))
+                        if r.miss < best_miss_before:
+                            made_progress = True
+                            break
+                if not made_progress:
+                    break
+            if not samples:
+                continue
+            samples.sort(key=lambda sample: sample[2])
+            win_ang, _, win_miss, win_s, win_f, win_tidx = samples[0]
+            if win_tidx != tidx or win_miss > PLAYER_RADIUS or win_s < context.min_slingshots:
+                continue
+
+            bracket_angles = tuple(win_ang + offset for offset in _WINDOW_BRACKET_OFFSETS)
+            bracket_results = (_CEvalResult * len(_WINDOW_BRACKET_OFFSETS))()
+            max_f_fine = min(1998.0, win_f + 10.0)
+            _FASTSIM.eval_informed_batch(ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm, ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(len(_WINDOW_BRACKET_OFFSETS)), (ctypes.c_double * len(_WINDOW_BRACKET_OFFSETS))(*(angle % 360.0 for angle in bracket_angles)), ctypes.c_double(speed), ctypes.c_double(0.04), ctypes.c_double(max_f_fine), ctypes.c_int(context.min_slingshots), ctypes.c_int(0), bracket_results)
+            ordered = sorted(
+                [(angle, result) for angle, result in zip(bracket_angles, bracket_results, strict=True)]
+                + [(win_ang, None)], key=lambda pair: pair[0],
+            )
+            center_index = next(i for i, (angle, _) in enumerate(ordered) if angle == win_ang)
+            left = right = center_index
+            def valid_window_sample(item: tuple[float, _CEvalResult | None]) -> bool:
+                result = item[1]
+                return result is not None and result.target_index == win_tidx and result.miss <= PLAYER_RADIUS and result.slingshots >= context.min_slingshots
+            while left > 0 and valid_window_sample(ordered[left - 1]):
+                left -= 1
+            while right + 1 < len(ordered) and valid_window_sample(ordered[right + 1]):
+                right += 1
+            lo_off, hi_off = ordered[left][0] - win_ang, ordered[right][0] - win_ang
+            width = hi_off - lo_off
+            clearance = min(-lo_off, hi_off)
+            wire_mid = round((win_ang + 0.5 * (lo_off + hi_off)) % 360.0, 4) % 360.0
+            wire_orig = round(win_ang % 360.0, 4) % 360.0
+            wire_angles = (wire_mid, wire_orig)
+            wire = (_CEvalResult * 2)()
+            _FASTSIM.eval_informed_batch(ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm, ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(2), (ctypes.c_double * 2)(*wire_angles), ctypes.c_double(speed), ctypes.c_double(0.04), ctypes.c_double(min(1998.0, win_f + 10.0)), ctypes.c_int(context.min_slingshots), ctypes.c_int(0), wire)
+            if width <= 0.0:
+                jitter = math.degrees(math.atan2(1.5e-4, max(PLAYER_RADIUS, win_f * speed)))
+                neighbor = (_CEvalResult * 2)()
+                neighbors = (win_ang - jitter, win_ang + jitter)
+                _FASTSIM.eval_informed_batch(ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm, ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(2), (ctypes.c_double * 2)(*(a % 360.0 for a in neighbors)), ctypes.c_double(speed), ctypes.c_double(0.04), ctypes.c_double(min(1998.0, win_f + 10.0)), ctypes.c_int(context.min_slingshots), ctypes.c_int(0), neighbor)
+                neighbor_worst_miss = max((r.miss if r.target_index == tidx and r.miss < 1e20 else math.inf for r in neighbor), default=math.inf)
+                if neighbor_worst_miss >= PLAYER_RADIUS:
+                    continue
+            verified_index = next((i for i in range(2) if wire[i].miss <= PLAYER_RADIUS and wire[i].target_index == tidx and wire[i].slingshots >= context.min_slingshots), None)
+            if verified_index is None:
+                continue
+            verified_angle, verified = wire_angles[verified_index], wire[verified_index]
+            plan = ShotPlan(verified_angle % 360.0, speed, False, context.enemies[verified.target_index], verified.slingshots, verified.flight_frames)
+            any_slow = (
+                speed in (6.0, 7.0) and verified.flight_frames > 36.0 and energy >= 10.0
+                or speed == 8.0 and verified.flight_frames > 54.0 and energy >= 14.0
+                or speed == 10.0 and verified.flight_frames > 72.0 and energy >= 22.0
+            )
+            cost = 14.0 / max(0.04, width + 0.03) + max(0.0, verified.miss - 1.2) * 1.5 + speed * (0.65 if any_slow else 0.42) + verified.flight_frames * (0.095 if any_slow else 0.05)
+            found_valid = True
+            verified_candidate = (cost, width, clearance, any_slow, plan, verified.miss)
+            verified_finalists.append((cost, plan))
+            if speed_best is None or cost < speed_best[0]:
+                speed_best = verified_candidate
+            if best_verified is None or cost < best_verified[0]:
+                best_verified = verified_candidate
+        if best_verified is not None:
+            _, width, clearance, any_slow, plan, miss = best_verified
+            if width >= 0.32 and clearance >= 0.16 and miss <= 1.5 and not any_slow:
+                break
+        if found_valid and checked_speeds >= 3:
+            break
+    if verified_finalists:
+        wire_seeds: list[EvaluationInput] = []
+        for _, plan in sorted(verified_finalists, key=lambda item: item[0]):
+            target_key = (plan.target.x, plan.target.y)
+            if any(
+                seed.speed == plan.speed and seed.angle == plan.angle and seed.target == target_key
+                for seed in wire_seeds
+            ):
+                continue
+            wire_seeds.append(EvaluationInput(
+                plan.angle,
+                plan.speed,
+                target_key,
+                context.min_slingshots,
+                min(1998, max(120, math.ceil(plan.flight_frames + 10.0))),
+            ))
+            if len(wire_seeds) == 2:
+                break
+
+        def evaluate_focused_wire(candidate: EvaluationInput) -> EvaluationResult:
+            target_index = next(
+                index for index, enemy in enumerate(context.enemies)
+                if (enemy.x, enemy.y) == candidate.target
+            )
+            result = (_CEvalResult * 1)()
+            _FASTSIM.eval_informed_batch(
+                ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                ctypes.c_int(ne), ex, ey, ctypes.c_int(target_index), ctypes.c_int(1),
+                (ctypes.c_double * 1)(candidate.angle), ctypes.c_double(candidate.speed),
+                ctypes.c_double(0.04), ctypes.c_double(candidate.horizon_frames),
+                ctypes.c_int(context.min_slingshots), ctypes.c_int(0), result,
+            )
+            evaluated = result[0]
+            actual_target = context.enemies[evaluated.target_index] if 0 <= evaluated.target_index < ne else Point(math.inf, math.inf)
+            return EvaluationResult(
+                evaluated.signed_miss,
+                evaluated.miss if evaluated.miss < 1e20 else math.inf,
+                evaluated.confidence,
+                evaluated.flight_frames,
+                (actual_target.x, actual_target.y),
+                evaluated.slingshots,
+            )
+
+        refined = refine_wire_speed(
+            RefinementRequest(
+                tuple(wire_seeds), energy, context.min_slingshots, crashed_angles, max_enemy_dist
+            ),
+            evaluate_focused_wire,
+        )
+        if refined.plan is not None:
+            target = Point(*refined.plan.target)
+            source_plan = next((
+                plan for _, plan in verified_finalists
+                if plan.speed == refined.plan.speed
+                and (plan.target.x, plan.target.y) == refined.plan.target
+            ), None)
+            flight = (
+                source_plan.flight_frames if source_plan is not None else 0.0
+            ) if refined.evaluation is None else refined.evaluation.flight_frames
+            slingshots = (
+                source_plan.slingshots if source_plan is not None else context.min_slingshots
+            ) if refined.evaluation is None else refined.evaluation.slingshots
+            return ShotPlan(refined.plan.angle, refined.plan.speed, False, target, slingshots, flight)
+    return None if best_verified is None else best_verified[4]
 
 
 def choose_informed_shot(
@@ -2133,38 +4674,64 @@ def choose_informed_shot(
     planets: tuple[Planet, ...],
     energy: float,
     min_slingshots: int | None = None,
+    crashed_angles: tuple[tuple[float, float], ...] = (),
+    collision_radii: tuple[float, ...] | None = None,
 ) -> ShotPlan | None:
     """Choose an exact-physics trajectory that slingshots around at least min_slingshots planets before hitting."""
+    if not context.enemies:
+        return None
     req_slingshots = context.min_slingshots if min_slingshots is None else min_slingshots
     if req_slingshots != context.min_slingshots:
         context = AimContext(context.origin, context.enemies, context.shot_number, req_slingshots)
 
-    speeds = _available_speeds(energy)
-    min_speed = 10.0
-    if not speeds or max(speeds) < min_speed:
+    speeds = (
+        affordable_speed_tiers(energy, min_slingshots=req_slingshots)
+        if req_slingshots > 0
+        else _available_speeds(energy)
+    )
+    if not speeds:
         return None
 
     if req_slingshots > 0:
-        if req_slingshots >= 4:
-            ordered_speeds = tuple(s for s in (10.0, 15.0, 20.0) if s in speeds)
-        else:
-            ordered_speeds = tuple(s for s in (20.0, 15.0, 10.0) if s in speeds)
-        if not ordered_speeds:
-            return None
+        ordered_speeds = speeds
     else:
-        # High speeds arrive in 1-2s, preventing targets from dodging or dying before bullet arrives
-        ordered_speeds = tuple(s for s in (30.0, 20.0, 40.0, 15.0, 10.0) if s in speeds) or speeds
+        min_enemy_dist = min(math.hypot(e.x - context.origin.x, e.y - context.origin.y) for e in context.enemies)
+        low_first = energy < 10.0 or min_enemy_dist <= 320.0
+        speed_order = (
+            (6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 40.0, 50.0, 5.0, 25.0)
+            if low_first
+            else (8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 40.0, 50.0, 5.0, 25.0)
+        )
+        ordered_speeds = tuple(s for s in speed_order if s <= energy) or speeds
 
-    candidates = _candidate_angles(context, planets, req_slingshots)
+    if req_slingshots == 0 and _FASTSIM is not None:
+        focused_angles = _focused_direct_angles(context, planets)
+        focused_plan = _search_informed_speed_phase(context, planets, focused_angles, ordered_speeds, True, energy, crashed_angles, collision_radii)
+        if focused_plan is not None:
+            return focused_plan
+        full_angles = _candidate_angles(context, planets, 0)
+        full_plan = _search_informed_speed_phase(context, planets, full_angles, ordered_speeds, False, energy, crashed_angles, collision_radii)
+        if full_plan is not None:
+            return full_plan
+        if not low_first and energy >= 8.0:
+            return _search_informed_speed_phase(context, planets, focused_angles, tuple(s for s in (6.0, 7.0) if s <= energy), True, energy, crashed_angles, collision_radii) or _search_informed_speed_phase(context, planets, full_angles, tuple(s for s in (6.0, 7.0) if s <= energy), False, energy, crashed_angles, collision_radii)
+        return None
+
+    candidates = (
+        _focused_direct_angles(context, planets)
+        if req_slingshots == 0 and _FASTSIM is not None
+        else _candidate_angles(context, planets, req_slingshots)
+    )
     ox, oy = context.origin.x, context.origin.y
 
     if _FASTSIM is not None:
         np = len(planets)
         D_NP = ctypes.c_double * max(1, np)
+        col_r = collision_radii if collision_radii is not None and len(collision_radii) == np else tuple(p.radius for p in planets)
         px = D_NP(*(p.x for p in planets))
         py = D_NP(*(p.y for p in planets))
-        pr = D_NP(*(p.radius for p in planets))
-        pr_sq = D_NP(*(p.radius * p.radius for p in planets))
+        pr = D_NP(*col_r)
+        pr_sq = D_NP(*(r * r for r in col_r))
         pm = D_NP(*(p.mass for p in planets))
         ne = len(context.enemies)
         D_NE = ctypes.c_double * max(1, ne)
@@ -2176,13 +4743,17 @@ def choose_informed_shot(
         corridors: list[tuple[bool, float, float, float, int, int, float]] = []
         best_safe_slingshot: tuple[int, float, float, int] | None = None
         direct_hit_count = 0
-        ff_weight = 0.05 if req_slingshots > 0 else 0.05
+        ff_weight = 0.05 if req_slingshots > 0 else 0.045
 
         for s_idx, speed in enumerate(ordered_speeds):
-            max_f = min(500.0, float(_planning_frames(ShotTrajectory(context, speed)))) if req_slingshots >= 4 else float(_planning_frames(ShotTrajectory(context, speed)))
+            max_f = (
+                min(220.0, max(math.hypot(e.x - ox, e.y - oy) for e in context.enemies) / speed * 2.2 + 75.0)
+                if req_slingshots == 0
+                else float(_planning_frames(ShotTrajectory(context, speed)))
+            )
             res_arr = (_CEvalResult * n_ang)()
-            stage1_dt = 0.50 if req_slingshots >= 4 else 1.0
-            stage1_grid = 0 if req_slingshots >= 3 else 1
+            stage1_dt = 0.50 if req_slingshots == 0 or req_slingshots >= 4 else 1.0
+            stage1_grid = 0 if req_slingshots == 0 or req_slingshots >= 3 else 1
             _FASTSIM.eval_informed_batch(
                 ctypes.c_double(ox),
                 ctypes.c_double(oy),
@@ -2205,31 +4776,38 @@ def choose_informed_shot(
                 ctypes.c_int(stage1_grid),
                 res_arr,
             )
-            miss_cap = 160.0 if req_slingshots > 0 else 90.0
+            miss_cap = 280.0 if req_slingshots > 0 else 200.0
+            blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
             for i in range(n_ang):
+                ang = candidates[i]
+                if any(abs((ang - bang + 180.0) % 360.0 - 180.0) <= 1.4 for bang in blocked_for_speed):
+                    continue
                 r = res_arr[i]
                 if r.max_slingshots >= 0:
-                    cand_safe = (r.max_slingshots, speed, candidates[i], r.target_index)
+                    cand_safe = (r.max_slingshots, speed, ang, r.target_index)
                     if best_safe_slingshot is None or cand_safe > best_safe_slingshot:
                         best_safe_slingshot = cand_safe
                 if r.miss < miss_cap:
                     if r.miss <= PLAYER_RADIUS:
                         direct_hit_count += 1
-                    cost = max(0.0, r.miss - PLAYER_RADIUS) + (50.0 - speed) * 0.02 + r.flight_frames * ff_weight
-                    corridors.append((r.miss > PLAYER_RADIUS, cost, speed, candidates[i], r.target_index, r.slingshots, r.flight_frames))
-            if direct_hit_count >= 1:
-                break
+                    t_pt = context.enemies[r.target_index]
+                    dist_to_t = math.hypot(t_pt.x - ox, t_pt.y - oy)
+                    dist_pen = dist_to_t * 0.02 if np < 20 else 0.0
+                    extra_s_pen = max(0, r.slingshots - req_slingshots) * 16.0 if req_slingshots > 0 else 0.0
+                    speed_cost = speed * (0.50 if req_slingshots == 0 else 0.10)
+                    cost = max(0.0, r.miss - PLAYER_RADIUS) + speed_cost + r.flight_frames * ff_weight + dist_pen + extra_s_pen
+                    corridors.append((r.miss > PLAYER_RADIUS, cost, speed, ang, r.target_index, r.slingshots, r.flight_frames))
+
+            # For unconstrained shots, a coarse direct hit at the fastest
+            # affordable tier is enough to enter exact refinement.  Do not
+            # brute-force slower tiers before Stage 2/3 has a chance to verify
+            # that corridor at the server timestep.
 
         if not corridors:
-            if req_slingshots > 0 and max(speeds) < 30.0:
-                return None
-            if best_safe_slingshot is not None:
-                s_cnt, safe_spd, s_ang, s_idx = best_safe_slingshot
-                return ShotPlan(s_ang % 360.0, abs(safe_spd), False, context.enemies[s_idx], max(0, s_cnt))
             return None
 
         corridors.sort()
-        max_finalists = 8 if req_slingshots > 0 else 4
+        max_finalists = 6 if req_slingshots > 0 else 4
         finalists: list[tuple[bool, float, float, float, int, int, float]] = []
         for c in corridors:
             if all(c[4] != f[4] for f in finalists):
@@ -2242,27 +4820,32 @@ def choose_informed_shot(
             if all(c[2] != f[2] or abs((c[3] - f[3] + 180.0) % 360.0 - 180.0) >= 2.0 for f in finalists):
                 finalists.append(c)
 
-        best_exact: tuple[bool, float, float, float, int, int] | None = None
+        best_exact: tuple[bool, float, float, float, int, int, float, float] | None = None
+        exact_finalists: list[tuple[bool, float, float, float, int, int, float, float]] = []
         s2_dense_offs = (
             tuple(k * 0.02 for k in range(-20, 21))
             + tuple(k * 0.08 for k in range(-18, -5))
             + tuple(k * 0.08 for k in range(6, 19))
+            + (-3.5, -3.0, -2.5, -2.0, -1.7, 1.7, 2.0, 2.5, 3.0, 3.5)
         )
         fine_offs = (
             tuple(k * 0.001 for k in range(-5, 6))
             + (-0.015, -0.010, -0.007, 0.007, 0.010, 0.015, -0.03, 0.03, -0.06, 0.06, -0.10, 0.10, -0.15, 0.15)
         )
-        nf = len(fine_offs)
-
         for _, _, spd, base_ang, tidx, coarse_s, coarse_f in finalists:
-            if best_exact is not None and not best_exact[0]:
+            if len(exact_finalists) >= 2:
                 break
             # Stage 2: dense sweep at dt=0.25 with exact 24-planet gravity
-            med_unwrapped = [base_ang + off for off in s2_dense_offs]
+            med_unwrapped = list(_filter_blocked_angles(
+                tuple(base_ang + off for off in s2_dense_offs), spd, crashed_angles
+            ))
+            if not med_unwrapped:
+                continue
             nm = len(med_unwrapped)
             med_arr = (ctypes.c_double * nm)(*(u % 360.0 for u in med_unwrapped))
             m_res = (_CEvalResult * nm)()
-            max_f_exact = min(1500.0, coarse_f + 45.0)
+            exact_horizon_cap = 1998.0 if req_slingshots > 0 else 1500.0
+            max_f_exact = min(exact_horizon_cap, coarse_f + 45.0)
             _FASTSIM.eval_informed_batch(
                 ctypes.c_double(ox),
                 ctypes.c_double(oy),
@@ -2287,7 +4870,12 @@ def choose_informed_shot(
             )
             best_m: tuple[bool, float, float, float, float, int, int] | None = None
             for k in range(nm):
-                if m_res[k].miss < 1e20:
+                if (
+                    math.isfinite(m_res[k].miss)
+                    and m_res[k].miss < 1e20
+                    and m_res[k].target_index == tidx
+                    and m_res[k].slingshots >= req_slingshots
+                ):
                     cand_m = (
                         m_res[k].miss > PLAYER_RADIUS,
                         m_res[k].miss + m_res[k].flight_frames * ff_weight,
@@ -2303,9 +4891,17 @@ def choose_informed_shot(
                 continue
 
             center_ang = best_m[3]
-            max_f_fine = min(1500.0, best_m[4] + 30.0)
+            max_f_fine = min(exact_horizon_cap, best_m[4] + 30.0)
             focus_tidx = best_m[6]
             # Stage 3: 13-point micro-bracket + secant root-finding at exact server substep dt=0.04!
+            fine_pairs = tuple(
+                (offset, center_ang + offset)
+                for offset in fine_offs
+                if _filter_blocked_angles((center_ang + offset,), spd, crashed_angles)
+            )
+            if not fine_pairs:
+                continue
+            nf = len(fine_pairs)
             f_res = (_CEvalResult * nf)()
             _FASTSIM.eval_informed_batch(
                 ctypes.c_double(ox),
@@ -2321,7 +4917,7 @@ def choose_informed_shot(
                 ey,
                 ctypes.c_int(focus_tidx),
                 ctypes.c_int(nf),
-                (ctypes.c_double * nf)(*((center_ang + o) % 360.0 for o in fine_offs)),
+                (ctypes.c_double * nf)(*(angle % 360.0 for _, angle in fine_pairs)),
                 ctypes.c_double(spd),
                 ctypes.c_double(0.04),
                 ctypes.c_double(max_f_fine),
@@ -2329,90 +4925,202 @@ def choose_informed_shot(
                 ctypes.c_int(0),
                 f_res,
             )
-            samples: list[tuple[float, float, float, int, float]] = []
-            for k, o in enumerate(fine_offs):
-                if f_res[k].miss < 1e20:
-                    samples.append((center_ang + o, f_res[k].signed_miss, f_res[k].miss, f_res[k].slingshots, f_res[k].flight_frames))
+            samples: list[tuple[float, float, float, int, float, int]] = []
+            bracket_samples: list[tuple[float, float | None]] = []
+            fine_result_index = 0
+            for o in fine_offs:
+                absolute_angle = center_ang + o
+                if not _filter_blocked_angles((absolute_angle,), spd, crashed_angles):
+                    bracket_samples.append((absolute_angle, None))
+                    continue
+                k = fine_result_index
+                fine_result_index += 1
+                eligible = (
+                    math.isfinite(f_res[k].miss)
+                    and math.isfinite(f_res[k].signed_miss)
+                    and f_res[k].miss < 1e20
+                    and f_res[k].target_index == tidx
+                    and f_res[k].slingshots >= req_slingshots
+                )
+                bracket_samples.append((center_ang + o, f_res[k].signed_miss if eligible else None))
+                if eligible:
+                    samples.append((center_ang + o, f_res[k].signed_miss, f_res[k].miss, f_res[k].slingshots, f_res[k].flight_frames, f_res[k].target_index))
 
-            for _ in range(5):
+            evaluations = 0
+            while evaluations < 5:
                 if not samples:
                     break
                 samples.sort(key=lambda s: s[2])
                 if samples[0][2] <= 0.04:
                     break
-                pos = [s for s in samples if s[1] > 0.0]
-                neg = [s for s in samples if s[1] < 0.0]
-                if pos and neg:
-                    p1 = min(pos, key=lambda s: s[2])
-                    p2 = min(neg, key=lambda s: s[2])
-                elif len(samples) >= 2:
-                    p1, p2 = samples[0], samples[1]
-                else:
+                bracket = _select_secant_bracket(tuple(bracket_samples))
+                if bracket is None:
                     break
-                da = p2[0] - p1[0]
-                dm = p2[1] - p1[1]
-                if abs(da) < 1e-6 or abs(dm) < 1e-5:
+                proposals = _secant_retry_angles(bracket, tuple(angle for angle, _ in bracket_samples))
+                retry_angles = _filter_blocked_angles(proposals, spd, crashed_angles)[: 5 - evaluations]
+                for blocked_angle in proposals:
+                    if not _filter_blocked_angles((blocked_angle,), spd, crashed_angles):
+                        bracket_samples.append((blocked_angle, None))
+                if not retry_angles:
                     break
-                nxt = max(center_ang - 0.8, min(center_ang + 0.8, p1[0] - p1[1] * da / dm))
-                if any(abs(nxt - s[0]) < 1e-4 for s in samples):
+                best_miss_before = samples[0][2]
+                made_progress = False
+                for nxt in retry_angles:
+                    r1 = (_CEvalResult * 1)()
+                    a1 = (ctypes.c_double * 1)(nxt % 360.0)
+                    _FASTSIM.eval_informed_batch(
+                        ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                        ctypes.c_int(ne), ex, ey, ctypes.c_int(focus_tidx), ctypes.c_int(1), a1,
+                        ctypes.c_double(spd), ctypes.c_double(0.04), ctypes.c_double(max_f_fine),
+                        ctypes.c_int(req_slingshots), ctypes.c_int(0), r1,
+                    )
+                    evaluations += 1
+                    eligible = (
+                    math.isfinite(r1[0].miss)
+                    and math.isfinite(r1[0].signed_miss)
+                    and r1[0].miss < 1e20
+                    and r1[0].target_index == focus_tidx
+                    and r1[0].slingshots >= req_slingshots
+                    )
+                    bracket_samples.append((nxt, r1[0].signed_miss if eligible else None))
+                    if eligible:
+                        samples.append((nxt, r1[0].signed_miss, r1[0].miss, r1[0].slingshots, r1[0].flight_frames, r1[0].target_index))
+                        if r1[0].miss < best_miss_before:
+                            made_progress = True
+                            break
+                if not made_progress:
                     break
-                r1 = (_CEvalResult * 1)()
-                a1 = (ctypes.c_double * 1)(nxt % 360.0)
-                _FASTSIM.eval_informed_batch(
-                    ctypes.c_double(ox),
-                    ctypes.c_double(oy),
-                    ctypes.c_int(np),
-                    px,
-                    py,
-                    pr,
-                    pr_sq,
-                    pm,
-                    ctypes.c_int(ne),
-                    ex,
-                    ey,
-                    ctypes.c_int(focus_tidx),
-                    ctypes.c_int(1),
-                    a1,
-                    ctypes.c_double(spd),
-                    ctypes.c_double(0.04),
-                    ctypes.c_double(max_f_fine),
-                    ctypes.c_int(req_slingshots),
-                    ctypes.c_int(0),
-                    r1,
-                )
-                if r1[0].miss < 1e20:
-                    samples.append((nxt, r1[0].signed_miss, r1[0].miss, r1[0].slingshots, r1[0].flight_frames))
 
             if samples:
                 samples.sort(key=lambda s: s[2])
-                win_ang, _, win_miss, win_s, win_f = samples[0]
-                cost = max(0.0, win_miss - PLAYER_RADIUS) + 0.25 * min(win_miss, PLAYER_RADIUS) + (50.0 - spd) * 0.02 + win_f * ff_weight
-                cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, focus_tidx, win_s, win_f)
+                win_ang, _, win_miss, win_s, win_f, win_tidx = samples[0]
+                neighbor_worst_miss = 0.0
+                if req_slingshots == 0:
+                    neighbor_angles = (win_ang - 0.004, win_ang + 0.004)
+                    neighbor_results = (_CEvalResult * 2)()
+                    _FASTSIM.eval_informed_batch(
+                        ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                        ctypes.c_int(ne), ex, ey, ctypes.c_int(win_tidx), ctypes.c_int(2),
+                        (ctypes.c_double * 2)(*(a % 360.0 for a in neighbor_angles)), ctypes.c_double(spd),
+                        ctypes.c_double(0.04), ctypes.c_double(max_f_fine), ctypes.c_int(0), ctypes.c_int(0), neighbor_results,
+                    )
+                    neighbor_worst_miss = max(
+                        (r.miss if r.miss < 1e20 else math.inf for r in neighbor_results), default=math.inf
+                    )
+                    if win_miss > PLAYER_RADIUS - 0.15 or neighbor_worst_miss > 4.0:
+                        continue
+                speed_cost = spd * (0.50 if req_slingshots == 0 else 0.10)
+                cost = max(0.0, win_miss - PLAYER_RADIUS) + speed_cost + win_f * ff_weight
+                cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, win_tidx, win_s, win_f, win_miss)
+                if (req_slingshots > 0 and win_miss <= PLAYER_RADIUS) or (
+                    req_slingshots == 0 and win_miss <= PLAYER_RADIUS - 0.15
+                ):
+                    exact_finalists.append(cand_e)
                 if best_exact is None or cand_e < best_exact:
                     best_exact = cand_e
-                if win_miss <= 0.8 and win_f <= 300.0:
+                if win_miss <= 0.8 and win_f <= 300.0 and (req_slingshots > 0 or neighbor_worst_miss <= 3.85):
                     break
 
+        if exact_finalists:
+            wire_seeds: list[EvaluationInput] = []
+            for finalist in sorted(exact_finalists):
+                _is_miss, _cost_value, finalist_speed, finalist_angle, target_index, _s_count, flight, _miss_value = finalist
+                if any(
+                    seed.target == (context.enemies[target_index].x, context.enemies[target_index].y)
+                    and seed.speed == finalist_speed
+                    and seed.angle == finalist_angle
+                    for seed in wire_seeds
+                ):
+                    continue
+                horizon = (
+                    constrained_horizon_frames(
+                        max(math.hypot(enemy.x - ox, enemy.y - oy) for enemy in context.enemies),
+                        finalist_speed,
+                        min_slingshots=req_slingshots,
+                    )
+                    if req_slingshots > 0
+                    else min(1500, max(120, math.ceil(flight + 30.0)))
+                )
+                wire_seeds.append(EvaluationInput(
+                    finalist_angle,
+                    finalist_speed,
+                    (context.enemies[target_index].x, context.enemies[target_index].y),
+                    req_slingshots,
+                    horizon,
+                ))
+                if len(wire_seeds) == 2:
+                    break
+
+            def evaluate_wire(candidate: EvaluationInput) -> EvaluationResult:
+                candidate_target = next(
+                    index for index, enemy in enumerate(context.enemies)
+                    if (enemy.x, enemy.y) == candidate.target
+                )
+                result = (_CEvalResult * 1)()
+                _FASTSIM.eval_informed_batch(
+                    ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                    ctypes.c_int(ne), ex, ey, ctypes.c_int(candidate_target), ctypes.c_int(1),
+                    (ctypes.c_double * 1)(candidate.angle), ctypes.c_double(candidate.speed),
+                    ctypes.c_double(0.04), ctypes.c_double(candidate.horizon_frames),
+                    ctypes.c_int(req_slingshots), ctypes.c_int(0), result,
+                )
+                outcome = result[0]
+                actual_target = context.enemies[outcome.target_index] if 0 <= outcome.target_index < ne else Point(math.inf, math.inf)
+                miss = outcome.miss if outcome.miss < 1e20 else math.inf
+                return EvaluationResult(
+                    outcome.signed_miss,
+                    miss,
+                    outcome.confidence,
+                    outcome.flight_frames,
+                    (actual_target.x, actual_target.y),
+                    outcome.slingshots,
+                )
+
+            refined = refine_wire_speed(
+                RefinementRequest(
+                    tuple(wire_seeds), energy, req_slingshots, crashed_angles,
+                    max(math.hypot(enemy.x - ox, enemy.y - oy) for enemy in context.enemies),
+                ),
+                evaluate_wire,
+            )
+            if refined.plan is None:
+                if req_slingshots > 0:
+                    return None
+            else:
+                target = Point(*refined.plan.target)
+                flight = 0.0 if refined.evaluation is None else refined.evaluation.flight_frames
+                slingshots = req_slingshots if refined.evaluation is None else refined.evaluation.slingshots
+                return ShotPlan(refined.plan.angle, refined.plan.speed, False, target, slingshots, flight)
+
         if best_exact is not None:
-            is_miss, _, spd, ang, tidx, s_cnt, f_f = best_exact
-            if req_slingshots > 0 and is_miss:
+            is_miss, cost, spd, ang, tidx, s_cnt, f_f, best_miss = best_exact
+            if not _filter_blocked_angles((ang,), spd, crashed_angles):
                 return None
-            return ShotPlan(ang % 360.0, spd, False, context.enemies[tidx], s_cnt, f_f)
+            if req_slingshots == 0 and best_miss > PLAYER_RADIUS - 0.15:
+                return None
+            if not (req_slingshots > 0 and is_miss and best_miss > PLAYER_RADIUS):
+                return ShotPlan(ang % 360.0, spd, False, context.enemies[tidx], s_cnt, f_f)
         if req_slingshots > 0:
-            if corridors and not corridors[0][0]:
+            if corridors and best_exact is not None and best_exact[7] <= PLAYER_RADIUS:
                 top_c = corridors[0]
-                return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5], top_c[6])
+                if _filter_blocked_angles((top_c[3],), top_c[2], crashed_angles):
+                    return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5], top_c[6])
             return None
-        top_c = corridors[0]
-        return ShotPlan(top_c[3] % 360.0, top_c[2], False, context.enemies[top_c[4]], top_c[5], top_c[6])
+        return None
 
     # Pure-Python fallback
+    python_planets = (
+        tuple(Planet(planet.x, planet.y, radius, planet.mass) for planet, radius in zip(planets, collision_radii, strict=True))
+        if collision_radii is not None and len(collision_radii) == len(planets)
+        else planets
+    )
     choices = [
         (miss > PLAYER_RADIUS, max(0.0, miss - PLAYER_RADIUS) + speed * 0.1 + steps * 0.005, speed, angle, index)
         for speed in ordered_speeds
         for angle in candidates
-        for miss, steps, index in (_known_trajectory_score(ShotTrajectory(context, speed), angle, planets),)
-        if not math.isinf(miss)
+        for miss, steps, index in (_known_trajectory_score(ShotTrajectory(context, speed), angle, python_planets),)
+        if _filter_blocked_angles((angle,), speed, crashed_angles)
+        if not math.isinf(miss) and (req_slingshots > 0 or miss <= PLAYER_RADIUS - 0.15)
     ]
     if not choices:
         return None
@@ -2429,17 +5137,79 @@ def choose_informed_shot(
         if all(choice[2] != other[2] or abs((choice[3] - other[3] + 180) % 360 - 180) >= 5 for other in finalists_py):
             finalists_py.append(choice)
     refined: list[tuple[float, float, float, int]] = []
+    wire_seeds: list[tuple[float, EvaluationInput]] = []
     for offset in (0.0, -0.5, 0.5, -1.0, 1.0, -2.0, 2.0, -3.0, 3.0):
         for _, _, speed, angle, index in finalists_py:
             target_context = AimContext(context.origin, (context.enemies[index],), context.shot_number, req_slingshots)
             candidate = angle + offset
-            miss, duration, _ = _known_trajectory_score(ShotTrajectory(target_context, speed, 0.04), candidate, planets)
-            if miss <= PLAYER_RADIUS:
-                return ShotPlan(candidate % 360.0, speed, False, context.enemies[index], req_slingshots)
+            if not _filter_blocked_angles((candidate,), speed, crashed_angles):
+                continue
+            miss, duration, _ = _known_trajectory_score(ShotTrajectory(target_context, speed, 0.04), candidate, python_planets)
+            if miss <= (PLAYER_RADIUS - 0.15 if req_slingshots == 0 else PLAYER_RADIUS):
+                horizon = (
+                    constrained_horizon_frames(
+                        max(math.hypot(enemy.x - context.origin.x, enemy.y - context.origin.y)
+                            for enemy in context.enemies),
+                        speed,
+                        min_slingshots=req_slingshots,
+                    )
+                    if req_slingshots > 0
+                    else _planning_frames(ShotTrajectory(target_context, speed))
+                )
+                wire_seeds.append((
+                    miss + speed * 0.1 + duration * 0.005,
+                    EvaluationInput(candidate, speed, (context.enemies[index].x, context.enemies[index].y),
+                                    req_slingshots, horizon),
+                ))
             if not math.isinf(miss):
                 refined.append((miss + speed * 0.1 + duration * 0.005, speed, candidate, index))
+    if wire_seeds:
+        candidate_contexts = {
+            (context.enemies[index].x, context.enemies[index].y): AimContext(
+                context.origin, (context.enemies[index],), context.shot_number, req_slingshots
+            )
+            for _, _, _, _, index in finalists_py
+        }
+
+        def evaluate_known_wire(candidate: EvaluationInput) -> EvaluationResult:
+            target_context = candidate_contexts[candidate.target]
+            miss, flight, target_index = _known_trajectory_score(
+                ShotTrajectory(target_context, candidate.speed, 0.04, float(candidate.horizon_frames)),
+                candidate.angle,
+                python_planets,
+            )
+            target = target_context.enemies[target_index]
+            valid = math.isfinite(miss)
+            return EvaluationResult(
+                0.0 if valid else math.inf,
+                miss,
+                1.0 if valid else 0.0,
+                flight,
+                (target.x, target.y),
+                req_slingshots if valid else 0,
+            )
+
+        refined_wire = refine_wire_speed(
+            RefinementRequest(
+                tuple(candidate for _, candidate in sorted(wire_seeds, key=lambda item: item[0])[:2]),
+                energy,
+                req_slingshots,
+                crashed_angles,
+                max(math.hypot(enemy.x - context.origin.x, enemy.y - context.origin.y)
+                    for enemy in context.enemies),
+            ),
+            evaluate_known_wire,
+        )
+        if refined_wire.plan is not None:
+            target = Point(*refined_wire.plan.target)
+            flight = 0.0 if refined_wire.evaluation is None else refined_wire.evaluation.flight_frames
+            return ShotPlan(refined_wire.plan.angle, refined_wire.plan.speed, False, target, req_slingshots, flight)
+        if req_slingshots > 0:
+            return None
     if not refined:
-        _, _, speed, angle, index = ranked[0]
-        return ShotPlan(angle % 360.0, speed, False, context.enemies[index], req_slingshots)
-    _, speed, angle, index = min(refined)
+        return None
+    best_refined = min(refined)
+    if req_slingshots > 0 and best_refined[0] > PLAYER_RADIUS + 2.0:
+        return None
+    _, speed, angle, index = best_refined
     return ShotPlan(angle % 360.0, speed, False, context.enemies[index], req_slingshots)
