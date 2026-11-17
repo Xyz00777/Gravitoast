@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from array import array
 from dataclasses import dataclass, field
+from typing import Protocol
 
 ARENA_AREA = 2_000_000.0
 ARENA_ASPECT = 16.0 / 9.0
@@ -108,6 +109,13 @@ _RESIDUAL_ACCELERATOR = _load_residual_accelerator()
 class Point:
     x: float
     y: float
+
+
+class _KnownPlanet(Protocol):
+    x: float
+    y: float
+    radius: float
+    mass: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -1249,6 +1257,27 @@ class GravityField:
         self._cached_residuals_list = None
         self._cached_residuals_samples = -1
         self._cached_residuals_version = -1
+        self.planet_version += 1
+
+    def seed_known_planets(self, planets: tuple[_KnownPlanet, ...]) -> None:
+        """Install authoritative planet records for like-for-like planner comparisons."""
+        self._cached_planets = tuple(
+            PlanetRegion(
+                x=planet.x,
+                y=planet.y,
+                supporting_paths=1,
+                ray_intersections=1,
+                near_spawn=False,
+                mass=planet.mass,
+                radius=planet.radius,
+                hits=1,
+            )
+            for planet in planets
+        )
+        self._planet_tuple = None
+        self._residual_cells.clear()
+        self.acceleration_cache.clear()
+        self.residual_cache.clear()
         self.planet_version += 1
 
     def obstacles(

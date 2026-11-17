@@ -94,6 +94,7 @@ class Options:
     min_shot_interval: float | None = None
     remote_byte_rate: float | None = None
     dummy: bool = False
+    hidden_planner: bool = False
 
 
 @dataclass(slots=True)
@@ -792,7 +793,7 @@ def run(options: Options) -> None:
                             pending_context = AimContext(players[own_id], tuple(point for _, point in current_enemies), shot_number, options.min_slingshots)
                         if pending_context is not None:
                             planning_started = time.monotonic()
-                            use_planets = informed and options.mode != "search"
+                            use_planets = informed and options.mode != "search" and not options.hidden_planner
                             engaged = False
                             if use_planets:
                                 plan = choose_informed_shot(pending_context, planets, energy)
@@ -978,6 +979,8 @@ def run(options: Options) -> None:
                         dbg(f"planet layout changed: {count} records, replacing {len(planets)}")
                     planets = new_planets
                     informed = True
+                    if options.hidden_planner:
+                        gravity.seed_known_planets(new_planets)
                 case other:
                     if other not in (168632382, 1701736294, 0x0A0D223E, 73790, 1634300500): raise ConnectionError(f"unknown server message type {other}")
 
@@ -1064,6 +1067,11 @@ def main() -> None:
         help="passive target for accuracy trials: connect and receive updates but skip planning, shots, learning, and feedback",
     )
     parser.add_argument(
+        "--hidden-planner",
+        action="store_true",
+        help="comparison mode: run the hidden planner with authoritative planet records when the server provides them",
+    )
+    parser.add_argument(
         "--animate-name",
         action="store_true",
         help="shorthand for --name-animation spinner",
@@ -1145,6 +1153,7 @@ def main() -> None:
                 args.min_shot_interval,
                 args.remote_byte_rate,
                 args.dummy,
+                args.hidden_planner,
             )
         )
     except ConnectionError as error:
