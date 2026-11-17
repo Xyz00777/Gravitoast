@@ -3856,6 +3856,8 @@ def choose_hidden_shot(
                 choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
+        if min_slingshots == 0:
+            return None
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories)
 
     ranked = sorted(choices)
