@@ -74,6 +74,19 @@ class MissMeasurementTests(unittest.TestCase):
 
 
 class AimFeedbackTests(unittest.TestCase):
+    def test_recent_shots_wrap_angles_and_evict_oldest_after_sixteen(self) -> None:
+        feedback = AimFeedback()
+        feedback.record_shot(ORIGIN, -10.0, 1.0)
+        self.assertEqual(feedback.recent_trajectories(), ((0.0, 0.0, 350.0, 1.0),))
+
+        for index in range(17):
+            feedback.record_shot(Point(float(index), 0.0), 360.0 + index, float(index))
+
+        trajectories = feedback.recent_trajectories()
+        self.assertEqual(len(trajectories), 16)
+        self.assertEqual(trajectories[0], (1.0, 0.0, 1.0, 1.0))
+        self.assertEqual(trajectories[-1], (16.0, 0.0, 16.0, 16.0))
+
     def test_observe_records_outcome_and_updates_matching_attempt(self) -> None:
         feedback = AimFeedback()
         attempt = make_attempt(angle=20.0)
@@ -163,6 +176,8 @@ class AimFeedbackTests(unittest.TestCase):
         feedback.probe_streak[key] = 4
         feedback.crashed_angles[ORIGIN] = [(10.0, 15.0)]
         feedback.engage_stall[key] = 2
+        feedback.record_shot(ORIGIN, 12.0, 10.0)
+        recent = feedback.recent_trajectories()
 
         feedback.clear()
 
@@ -173,6 +188,30 @@ class AimFeedbackTests(unittest.TestCase):
         self.assertEqual(feedback.history, {})
         self.assertEqual(feedback.best_outcome, {})
         self.assertEqual(feedback.engage_stall, {})
+        self.assertEqual(feedback.recent_trajectories(), recent)
+
+    def test_discard_position_clears_matching_feedback_but_preserves_recent_shots(self) -> None:
+        feedback = AimFeedback()
+        attempt = make_attempt()
+        key = ShotKey.for_plan(*attempt)
+        feedback.observe(attempt, path_at(100.0, 3.0))
+        feedback._record_attempt(key, 12.0)
+        feedback.probe_streak[key] = 4
+        feedback.crashed_angles[ORIGIN] = [(10.0, 15.0)]
+        feedback.engage_stall[key] = 2
+        feedback.record_shot(ORIGIN, 370.0, 10.0)
+        recent = feedback.recent_trajectories()
+
+        feedback.discard_position(ORIGIN)
+
+        self.assertEqual(feedback.observations, {})
+        self.assertEqual(feedback.attempts, {})
+        self.assertEqual(feedback.probe_streak, {})
+        self.assertEqual(feedback.crashed_angles, {})
+        self.assertEqual(feedback.history, {})
+        self.assertEqual(feedback.best_outcome, {})
+        self.assertEqual(feedback.engage_stall, {})
+        self.assertEqual(feedback.recent_trajectories(), recent)
 
 
 if __name__ == "__main__":

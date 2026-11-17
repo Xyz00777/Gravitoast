@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Final
@@ -153,6 +154,13 @@ class AimFeedback:
     history: dict[ShotKey, list[ShotOutcome]] = field(default_factory=dict)
     best_outcome: dict[ShotKey, ShotOutcome] = field(default_factory=dict)
     engage_stall: dict[ShotKey, int] = field(default_factory=dict)
+    recent_shots: deque[tuple[float, float, float, float]] = field(default_factory=lambda: deque(maxlen=16))
+
+    def record_shot(self, origin: Point, angle: float, speed: float) -> None:
+        self.recent_shots.append((origin.x, origin.y, angle % 360.0, speed))
+
+    def recent_trajectories(self) -> tuple[tuple[float, float, float, float], ...]:
+        return tuple(self.recent_shots)
 
     def clear(self) -> None:
         self.observations.clear()
