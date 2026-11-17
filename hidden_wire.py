@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum, unique
 
 from gravity import GravityField, Point
-from strategy import PLAYER_RADIUS, ShotPlan, _capture_radius, _single_target_eval
+from strategy import PLAYER_RADIUS, ShotPlan, _capture_radius, _single_target_eval, _wire_angle_4dp
 
 WIRE_DT = 0.04
 ORDINARY_HORIZON_FRAMES = 600
@@ -53,8 +53,7 @@ class WirePlanChoice:
 
 
 def wire_angle(angle: float) -> float:
-    rounded = float(f"{angle % 360.0:.4f}")
-    return 0.0 if rounded >= 360.0 else rounded
+    return _wire_angle_4dp(angle)
 
 
 def _finite(value: float) -> float:

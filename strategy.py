@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -2928,6 +2929,44 @@ def _sync_hidden_grid_c(gravity: GravityField) -> tuple[
     return result
 
 
+def _wire_angle_4dp(angle: float) -> float:
+    rounded = float(f"{angle % 360.0:.4f}")
+    return 0.0 if rounded >= 360.0 else rounded
+
+
+def _verify_hidden_wire_window(
+    finalists: tuple[EvaluationInput, ...],
+    evaluator: Callable[[EvaluationInput], EvaluationResult],
+) -> tuple[EvaluationInput, EvaluationResult] | None:
+    if any(candidate.min_slingshots > 0 for candidate in finalists):
+        return None
+    for candidate in finalists[:2]:
+        wire_angle = _wire_angle_4dp(candidate.angle)
+        wire_candidate = EvaluationInput(
+            wire_angle, candidate.speed, candidate.target, candidate.min_slingshots,
+            candidate.horizon_frames,
+        )
+        center = evaluator(wire_candidate)
+        if not math.isfinite(center.miss) or center.miss > PLAYER_RADIUS or center.target != candidate.target:
+            continue
+        neighbors_hit = True
+        for offset in (-0.004, 0.004):
+            neighbor = EvaluationInput(
+                (wire_angle + offset) % 360.0, candidate.speed, candidate.target,
+                candidate.min_slingshots, candidate.horizon_frames,
+            )
+            result = evaluator(neighbor)
+            if (
+                not math.isfinite(result.miss)
+                or result.miss > PLAYER_RADIUS + 0.25
+                or result.target != candidate.target
+            ):
+                neighbors_hit = False
+        if neighbors_hit:
+            return wire_candidate, center
+    return None
+
+
 # ── Slingshot Verification & Geometry Helpers ────────────────────────────────
 
 def _normalize_planet_tuples(
@@ -4168,14 +4207,28 @@ def choose_hidden_shot(
             RefinementRequest(finalists_wire, energy, min_slingshots, crashed_angles, max_distance),
             evaluate_hidden_wire,
         )
-        if refined_hidden.plan is not None:
-            refined_target = Point(*refined_hidden.plan.target)
+        refined_plan = refined_hidden.plan
+        if refined_plan is not None and min_slingshots == 0:
+            verification_candidates = (refined_plan, *(candidate for candidate in finalists_wire if candidate != refined_plan))
+            verified_window = _verify_hidden_wire_window(verification_candidates, evaluate_hidden_wire)
+            if verified_window is not None:
+                verified_candidate, center_result = verified_window
+                return ShotPlan(
+                    verified_candidate.angle,
+                    verified_candidate.speed,
+                    True,
+                    Point(*verified_candidate.target),
+                    min_slingshots,
+                    center_result.flight_frames,
+                )
+        elif refined_plan is not None:
+            refined_target = Point(*refined_plan.target)
             refined_flight = (
                 final_flight if refined_hidden.evaluation is None else refined_hidden.evaluation.flight_frames
             )
             return ShotPlan(
-                refined_hidden.plan.angle,
-                refined_hidden.plan.speed,
+                refined_plan.angle,
+                refined_plan.speed,
                 True,
                 refined_target,
                 min_slingshots,
