@@ -3281,6 +3281,53 @@ def _planning_frames(trajectory: ShotTrajectory) -> int:
     return constrained_horizon_frames(distance, trajectory.speed, min_slingshots=min_slingshots)
 
 
+def _refine_horizon_frames(min_slingshots: int, estimated_frames: int, coarse_frames: float = 0.0) -> int:
+    """Bound refinement cost while preserving long coarse corridors.
+
+    Ordinary shots normally cap at 320 frames; a genuinely long corridor keeps
+    the 600-frame cap so its route is not truncated. Constrained shots retain
+    the full 1200-frame allowance.
+    """
+    if min_slingshots > 0:
+        return min(1200, max(55, estimated_frames))
+    cap = 600 if coarse_frames >= 250.0 else 320
+    return min(cap, max(55, estimated_frames))
+
+
+def _select_hidden_finalists(
+    ranked: list[tuple[bool, float, float, float, int, float, float, int]],
+    min_slingshots: int,
+    enemies: tuple[Point, ...],
+) -> list[tuple[bool, float, float, float, int, float, float, int]]:
+    max_finalists = 4
+    finalists: list[tuple[bool, float, float, float, int, float, float, int]] = []
+
+    def distinct(choice: tuple[bool, float, float, float, int, float, float, int]) -> bool:
+        for finalist in finalists:
+            angle_delta = abs((choice[3] - finalist[3] + 180.0) % 360.0 - 180.0)
+            same_target = math.hypot(
+                enemies[choice[4]].x - enemies[finalist[4]].x,
+                enemies[choice[4]].y - enemies[finalist[4]].y,
+            ) <= PLAYER_RADIUS
+            if min_slingshots > 0 and same_target and abs(choice[2] - finalist[2]) <= 0.5 and angle_delta < 3.0:
+                return False
+            if choice[2] == finalist[2] and angle_delta < 3.0:
+                return False
+        return True
+
+    for choice in ranked:
+        if all(choice[4] != other[4] for other in finalists) and distinct(choice):
+            finalists.append(choice)
+        if len(finalists) >= max_finalists:
+            break
+    for choice in ranked:
+        if len(finalists) >= max_finalists:
+            break
+        if distinct(choice):
+            finalists.append(choice)
+    return finalists
+
+
 def _trajectory_score(
     trajectory: ShotTrajectory,
     angle: float,
@@ -3812,18 +3859,7 @@ def choose_hidden_shot(
         return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories)
 
     ranked = sorted(choices)
-    max_finalists = 6 if min_slingshots > 0 else 4
-    finalists: list[tuple[bool, float, float, float, int, float, float, int]] = []
-    for choice in ranked:
-        if all(choice[4] != other[4] for other in finalists):
-            finalists.append(choice)
-        if len(finalists) == max_finalists:
-            break
-    for choice in ranked:
-        if len(finalists) >= max_finalists:
-            break
-        if all(choice[2] != other[2] or abs((choice[3] - other[3] + 180) % 360 - 180) >= 3.0 for other in finalists):
-            finalists.append(choice)
+    finalists = _select_hidden_finalists(ranked, min_slingshots, context.enemies)
 
     # Stage 2: Refine each finalist corridor with exact continuous planet gravity (dt=0.5)
     stage2_winners: list[tuple[float, float, float, float, int, int, list[tuple[float, float]]]] = []
@@ -3837,7 +3873,7 @@ def choose_hidden_shot(
         target_pt = context.enemies[index]
         dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
         est_frames = max(int(coarse_flight) + 28, int(1.3 * dist_to_target / speed) + 20)
-        refine_frames = min(1200 if min_slingshots > 0 else 600, max(55, est_frames))
+        refine_frames = _refine_horizon_frames(min_slingshots, est_frames, coarse_flight)
         s2_dt = 0.5 if _FASTSIM is not None else 1.0
         refine_steps = round(refine_frames / s2_dt)
 
