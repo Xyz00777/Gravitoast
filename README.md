@@ -26,6 +26,14 @@ closest approach too far off the target plane); and planet-region hypotheses.
 Stdout then stays limited to shots accepted, aiming decisions, feedback
 corrections and measurements, and reset events.
 
+Servers enforce connection byte rate limits (`limit -= nbytes`), with remote
+connections replenishing bytes slowly. `--min-shot-interval SECONDS` sets the
+minimum delay between shot launches. When omitted, the bot does not add a delay
+on loopback (`127.0.0.1` / `::1`); remote hosts default to 0.3 s to reduce
+rate-limit disconnections (`server closed the connection` / `Connection reset by peer`).
+Pass `--min-shot-interval 0` to disable the delay explicitly, or choose a larger
+interval for especially constrained remote connections.
+
 Add `--name-animation PRESET` to animate the player name on the game display.
 Presets are `spinner`, `marquee`, `typewriter`, `scanner`, `bounce`, and
 `glitch`; `--animate-name` is shorthand for `spinner`, and
