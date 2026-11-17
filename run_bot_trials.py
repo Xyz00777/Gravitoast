@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -22,67 +21,18 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
-from enum import StrEnum, unique
+from dataclasses import asdict
 from pathlib import Path
 from typing import assert_never
 
 from trial_process import LoggedProcess, launch, monitor
-
-
-@unique
-class Variant(StrEnum):
-    HIDDEN = "hidden"
-    INFORMED = "informed"
-
-
-@dataclass(frozen=True, slots=True)
-class TrialConfig:
-    server_source: Path
-    bot_script: Path
-    variant: Variant
-    bot_count: int
-    duration: float
-    round_time: int
-    throttle_ms: int
-    bonus_frames: int
-    seed: int = 42
-    output_directory: Path = Path("trial-results")
-    min_slingshots: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class BotOutcome:
-    name: str
-    points: int
-    kills: int
-    deaths: int
-    aims: int
-    speed_min: float
-    speed_max: float
-    angle_min: float
-    angle_max: float
-    paths: int
-    planet_regions: int
-    failures: int
-    resets: int
-    accepted_shots: int
-    feedback_corrections: int
-    kills_per_shot: float | None
-    kills_per_minute: float
-    mean_planning_ms: float | None
-    max_planning_ms: float | None
-
-
-@dataclass(frozen=True, slots=True)
-class TrialOutcome:
-    variant: Variant
-    bots: tuple[BotOutcome, ...]
-    planet_layouts: int
-    early_exits: tuple[str, ...]
+from shot_telemetry import parse_shot_events
+from shot_validation import parse_planet_events, validate_shot_artifacts
+from trial_errors import TestServerAnchorError
+from trial_scores import parse_score_totals
+from test_server_build import build_test_server
+from trial_types import BotOutcome, TrialConfig, TrialOutcome, Variant
 
 
 def prepare_test_server(source: Path, destination: Path, bonus_frames: int) -> None:
@@ -95,37 +45,111 @@ def prepare_test_server(source: Path, destination: Path, bonus_frames: int) -> N
     score_probe = (
         "int awarded = player[p2].extrapoints + 1;\n"
         "      player[p].kills += awarded;\n"
-        '      printf("BOTTEST_SCORE %s %d %d %s\\n", player[p].name, awarded, player[p].kills, player[p2].name);'
+        '      bottest_event(); printf("BOTTEST_SCORE %llu %llu %llu %s %llu %llu %d %d %d %s %s\\n", bottest_sequence, bottest_tick, (unsigned long long)bottest_round, s->bottest_kind ? "primary" : "debris", (unsigned long long)s->bottest_id, (unsigned long long)s->bottest_debris_id, p, p2, awarded, player[p].name, player[p2].name);'
     )
     bonus_line = "p->extrapoints = p->framesalive/1024;"
     planet_line = 'printf("pmin: %.2lf pmax: %.2lf (%d tries)\\n", pmin, pmax, tries);'
     if code.count(score_line) != 1 or code.count(bonus_line) != 1 or code.count(planet_line) != 1:
-        raise RuntimeError("upstream simulation.c did not match the expected test instrumentation points")
+        raise TestServerAnchorError("upstream simulation.c did not match the expected test instrumentation points")
     code = code.replace(score_line, score_probe)
     code = code.replace(bonus_line, f"p->extrapoints = p->framesalive/{bonus_frames};")
     code = code.replace(
         planet_line,
         planet_line
-        + '\n    for(int i = 0; i < conf.numPlanets; ++i) '
-        'printf("BOTTEST_PLANET %.2lf %.2lf\\n", planet[i].position.x, planet[i].position.y);',
+        + '\n    if(getenv("BOTTEST_TRACE") && atoi(getenv("BOTTEST_TRACE")) == 1) for(int i = 0; i < conf.numPlanets; ++i) '
+        'printf("BOTTEST_PLANET %d %.2lf %.2lf %.2lf %.2lf\\n", bottest_round, planet[i].position.x, planet[i].position.y, planet[i].radius, planet[i].mass);',
     )
+    instrumentation = r'''
+static unsigned long long bottest_next_id = 0, bottest_next_debris_id = 0, bottest_sequence = 0;
+static unsigned long long bottest_tick = 0;
+static int bottest_round = 1, bottest_substep = 0;
+static const char* bottest_terminal_reason = "player";
+static void bottest_event(void) { ++bottest_sequence; }
+static void bottest_record_terminal(SimShot* s, const char* reason)
+{
+   if(s->bottest_id && !s->bottest_terminal)
+   {
+      s->bottest_terminal = 1; s->bottest_path_pending = 1; s->bottest_terminal_tick = bottest_tick;
+      s->bottest_terminal_type = (strcmp(reason, "planet") == 0) ? 2 : ((strcmp(reason, "player") == 0) ? 1 : 3);
+      bottest_event(); printf("BOTTEST_SHOT_END %llu %llu %llu %llu %s %d\n", bottest_sequence, bottest_tick, (unsigned long long)s->bottest_id, (unsigned long long)bottest_round, reason, s->length + 1);
+   }
+}
+'''
+    code = code.replace("static void initPlanets(void)", instrumentation + "\nstatic void initPlanets(void)", 1)
+    code = code.replace("static void playerHit(SimShot* s, int p, int p2)\n{", """static void playerHit(SimShot* s, int p, int p2)
+{
+   if(s->bottest_kind == 1 && s->bottest_id)
+   {
+      const unsigned long long hit_shot_id = s->bottest_id;
+      const unsigned long long hit_round = (unsigned long long)bottest_round;
+      const int hit_prefix = s->bottest_prefix;
+      const double victim_x = player[p2].position.x, victim_y = player[p2].position.y;
+      bottest_record_terminal(s, "player");
+      bottest_event(); printf("BOTTEST_SHOT_HIT %llu %llu %llu %llu %d %d %d %d %.9g %.9g %d\\n", bottest_sequence, bottest_tick, hit_shot_id, hit_round, p, p2, p == p2, hit_prefix, victim_x, victim_y, bottest_substep);
+   }
+   else if(s->bottest_kind == 0 && s->bottest_debris_id)
+   {
+      bottest_event(); printf("BOTTEST_DEBRIS_HIT %llu %llu %llu %llu %d %d %d\\n", bottest_sequence, bottest_tick, (unsigned long long)bottest_round, s->bottest_debris_id, p, p2, p == p2);
+   }""", 1)
+    code = code.replace("   m->position = p->position;", """   if(s->bottest_id && m->live && !s->bottest_terminal)
+   {
+      bottest_event(); printf("BOTTEST_SHOT_CENSOR %llu %llu %llu %llu slot_reuse\\n", bottest_sequence, bottest_tick, (unsigned long long)s->bottest_id, (unsigned long long)bottest_round);
+   }
+     s->bottest_id = ++bottest_next_id; s->bottest_debris_id = 0; s->bottest_terminal = 0; s->bottest_path_pending = 0; s->bottest_kind = 1;
+   s->bottest_prefix = 1;
+   m->position = p->position;""", 1)
+    code = code.replace("   s->velocity = p->velocity;", """   s->velocity = p->velocity;
+    bottest_event(); printf("BOTTEST_SHOT_LAUNCH %llu %llu %llu %d %d %d %.9g %.9g %.9g %.9g %s primary\\n", bottest_sequence, bottest_tick, (unsigned long long)s->bottest_id, pl, p->currentShot, bottest_round, s->angle, s->velocity, m->position.x, m->position.y, p->name);""", 1)
+    if code.count("s->velocity = conf.debrisSpeed;") != 1:
+        raise TestServerAnchorError("unsupported upstream debris velocity initialization")
+    code = code.replace("s->velocity = conf.debrisSpeed;", """s->velocity = conf.debrisSpeed;
+       s->bottest_id = 0; s->bottest_kind = 0; s->bottest_debris_id = ++bottest_next_debris_id;
+       s->bottest_terminal = 0; s->bottest_path_pending = 0; s->bottest_terminal_tick = 0; s->bottest_terminal_type = 0; s->bottest_prefix = 0;
+       bottest_event(); printf("BOTTEST_DEBRIS_LAUNCH %llu %llu %llu %llu %d %d\\n", bottest_sequence, bottest_tick, (unsigned long long)bottest_round, s->bottest_debris_id, pl, p->currentShot);""", 1)
+    code = code.replace("         s->missile.live = 0;\n         s->length = 0;", "         s->missile.live = 0;\n         s->bottest_id = 0; s->bottest_debris_id = 0; s->bottest_terminal = 0; s->bottest_path_pending = 0; s->bottest_kind = 0; s->bottest_prefix = 0; s->bottest_terminal_tick = 0; s->bottest_terminal_type = 0;\n         s->length = 0;", 1)
+    code = code.replace("static void missileEnd(SimShot* s)\n{\n   s->missile.live = 0;", "static void missileEnd(SimShot* s)\n{\n   bottest_record_terminal(s, bottest_terminal_reason);\n   s->missile.live = 0;", 1)
+    code = code.replace("      for(sh = 0; sh < conf.numShots; ++sh)\n      {\n         SimShot* s = &(p->shot[sh]);\n         SimMissile* m = &(s->missile);", """      for(sh = 0; sh < conf.numShots; ++sh)
+      {
+         SimShot* s = &(p->shot[sh]);
+         SimMissile* m = &(s->missile);
+         if(m->live && s->bottest_id) s->bottest_prefix = s->length;
+""", 1)
+    code = code.replace("            for(j = 0; j < conf.numPlanets; ++j)", "            bottest_substep = i;\n            for(j = 0; j < conf.numPlanets; ++j)", 1)
+    if code.count("missileEnd(s);") != 4:
+        raise TestServerAnchorError("unsupported upstream missile terminal call count")
+    terminal_parts = code.split("missileEnd(s);")
+    terminal_reasons = ("player", "planet", "bounds", "trace_cap")
+    code = terminal_parts[0]
+    for terminal_reason, trailing_source in zip(terminal_reasons, terminal_parts[1:]):
+        code += f'bottest_terminal_reason = "{terminal_reason}"; missileEnd(s);' + trailing_source
+    code = code.replace("   s->dot[s->length++] = d2f(s->missile.position);", """   s->dot[s->length++] = d2f(s->missile.position);
+     if(s->bottest_path_pending)
+     {
+        if(s->bottest_id && getenv("BOTTEST_TRACE") && atoi(getenv("BOTTEST_TRACE")) == 1)
+           for(int k = 0; k < s->length; ++k) { bottest_event(); printf("BOTTEST_SHOT_DOT %llu %llu %llu %llu %.9g %.9g\\n", bottest_sequence, bottest_tick, (unsigned long long)bottest_round, (unsigned long long)s->bottest_id, s->dot[k].x, s->dot[k].y); }
+        s->bottest_path_pending = 0;
+     }""", 1)
+    code = code.replace("void stepSimulation(void)\n{\n   int pl;", "void stepSimulation(void)\n{\n   ++bottest_tick;\n   int pl;")
+    code = code.replace("         reinitialize();", "         bottest_round++; bottest_event(); printf(\"BOTTEST_ROUND %llu %llu %d\\n\", bottest_sequence, bottest_tick, bottest_round);\n         reinitialize();", 1)
     with simulation.open("w", encoding="utf-8") as source_file:
         source_file.write(code)
+    simulation_header = destination / "simulation.h"
+    header = simulation_header.read_text(encoding="utf-8")
+    header = header.replace("   double velocity;\n} SimShot;", "   double velocity;\n   unsigned long long bottest_id;\n   unsigned long long bottest_debris_id;\n   unsigned long long bottest_terminal_tick;\n   int bottest_terminal;\n   int bottest_path_pending;\n   int bottest_terminal_type;\n   int bottest_kind;\n   int bottest_prefix;\n} SimShot;")
+    telemetry_anchors = ("BOTTEST_SHOT_LAUNCH", "BOTTEST_SHOT_END", "BOTTEST_SHOT_HIT", "BOTTEST_SHOT_CENSOR", "BOTTEST_SHOT_DOT", "BOTTEST_DEBRIS_LAUNCH", "BOTTEST_DEBRIS_HIT", "BOTTEST_SCORE", "BOTTEST_ROUND")
+    if any(code.count(anchor) != 1 for anchor in telemetry_anchors) or header.count("bottest_terminal_tick") != 1:
+        raise TestServerAnchorError("upstream simulation lifecycle instrumentation anchors are unsupported")
+    simulation_header.write_text(header, encoding="utf-8")
     main_source = destination / "main.c"
     code = main_source.read_text(encoding="utf-8")
     if code.count("srand(time(0));") != 1:
-        raise RuntimeError("unsupported upstream random-seed initialization")
+        raise TestServerAnchorError("unsupported upstream random-seed initialization")
     main_source.write_text(code.replace("srand(time(0));", 'srand(atoi(getenv("BOTTEST_SEED")));'), encoding="utf-8")
     network_source = destination / "network.c"
     code = network_source.read_text(encoding="utf-8")
     if code.count('#define PORT "3490"') != 1:
-        raise RuntimeError("unsupported upstream listening-port definition")
+        raise TestServerAnchorError("unsupported upstream listening-port definition")
     network_source.write_text(code.replace('#define PORT "3490"', '#define PORT getenv("BOTTEST_PORT")'), encoding="utf-8")
-
-
-def build_test_server(source: Path) -> None:
-    build = "gcc -O2 -Wall -Wextra -o nw -DTARGET_GLUT color.c config.c display.c main.c network.c simulation.c vector.c -lGL -lGLU -lglut -lm"
-    subprocess.run(["nix-shell", "-p", "gcc", "freeglut", "libGL", "libGLU", "--run", build], cwd=source, check=True)
 
 
 def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
@@ -134,7 +158,7 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    environment = os.environ | {"BOTTEST_SEED": str(config.seed), "BOTTEST_PORT": str(port), "BOTTEST_CWD": str(test_server)}
+    environment = os.environ | {"BOTTEST_SEED": str(config.seed), "BOTTEST_PORT": str(port), "BOTTEST_CWD": str(test_server), "BOTTEST_TRACE": "1" if config.min_slingshots > 0 else "0"}
     with ExitStack() as cleanup:
         display_path = log_directory / "display.txt"
         with display_path.open("w", encoding="utf-8") as display_file:
@@ -156,10 +180,15 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
                 assert_never(unreachable)
         server_command = [
             "stdbuf", "-oL", str(test_server / "nw"), "players", str(config.bot_count),
-            "roundtime", str(config.round_time), "rate", "10", "limit", "200",
+            "roundtime", str(config.round_time),
+        ]
+        if abs(config.rate - 100.0) >= 1e-9:
+            server_command.extend(["rate", f"{config.rate:g}"])
+        server_command.extend([
+            "limit", f"{config.energy_limit:g}",
             "sendplanets", send_planets, "fastmode", "0", "throttle", str(config.throttle_ms),
             "extrapoints", "oldest",
-        ]
+        ])
         server = launch(server_command, log_directory / "server.log", environment)
         cleanup.callback(server.stop)
         server.wait_ready("waiting for connections")
@@ -179,33 +208,35 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
         early_exits = monitor((server, *(child for _, child in bots)), config.duration)
     outputs = tuple((name, child.text()) for name, child in bots)
     server_output = server.text()
-    points: dict[str, int] = {}
-    kills: dict[str, int] = {}
-    deaths: dict[str, int] = {}
-    for match in re.finditer(r"BOTTEST_SCORE (\S+) (\d+) (\d+)(?: (\S+))?", server_output):
-        name = match.group(1)
-        award = int(match.group(2))
-        victim = match.group(4)
-        points[name] = points.get(name, 0) + award
-        kills[name] = kills.get(name, 0) + 1
-        if victim:
-            deaths[victim] = deaths.get(victim, 0) + 1
+    shots, shot_summary = parse_shot_events(server_output, config.min_slingshots > 0)
+    validate_shot_artifacts(shots, shot_summary)
+    planets = parse_planet_events(server_output, config.min_slingshots > 0)
+    if config.min_slingshots > 0:
+        with (log_directory / "planets.jsonl").open("w", encoding="utf-8") as planet_file:
+            for planet in planets:
+                planet_file.write(json.dumps(asdict(planet), separators=(",", ":")) + "\n")
+    with (log_directory / "shots.jsonl").open("w", encoding="utf-8") as shot_file:
+        for shot in shots:
+            shot_file.write(json.dumps(asdict(shot), separators=(",", ":")) + "\n")
+    score_totals = parse_score_totals(server_output)
     bot_outcomes: list[BotOutcome] = []
     for name, output in outputs:
+        score = score_totals.for_player(name)
         speed_angles = re.findall(r"aiming with .* at speed=([0-9.]+), angle=([-0-9.]+)", output)
         speeds = tuple(float(speed) for speed, _ in speed_angles)
         angles = tuple(float(angle) for _, angle in speed_angles)
         accepted_shots = output.count("shot accepted:")
         planning_ms = tuple(float(value) for value in re.findall(r"planning_ms=([0-9.]+)", output))
+        total_aim_ms = tuple(float(value) for value in re.findall(r"total_aim_ms=([0-9.]+)", output))
         progress = re.findall(r"learning progress: (\d+) paths, \d+ samples, \d+ cells, (\d+) regions", output)
         paths = int(progress[-1][0]) if progress else output.count("observed player")
         planet_regions = int(progress[-1][1]) if progress else output.count("possible planet region")
         bot_outcomes.append(
             BotOutcome(
                 name,
-                points.get(name, 0),
-                kills.get(name, 0),
-                deaths.get(name, 0),
+                score.points,
+                score.kills,
+                score.deaths,
                 output.count("aiming with"),
                 min(speeds, default=0.0),
                 max(speeds, default=0.0),
@@ -217,89 +248,27 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
                 output.count("reset learned"),
                 accepted_shots,
                 output.count("feedback correction:"),
-                kills.get(name, 0) / accepted_shots if accepted_shots else None,
-                kills.get(name, 0) * 60.0 / config.duration,
+                score.kills / accepted_shots if accepted_shots else None,
+                score.kills * 60.0 / config.duration,
                 sum(planning_ms) / len(planning_ms) if planning_ms else None,
                 max(planning_ms) if planning_ms else None,
+                sum(total_aim_ms) / len(total_aim_ms) if total_aim_ms else None,
+                max(total_aim_ms) if total_aim_ms else None,
             )
         )
     outcomes = tuple(bot_outcomes)
-    layout_count = server_output.count("BOTTEST_PLANET") // 24
-    return TrialOutcome(config.variant, outcomes, layout_count, early_exits)
+    layout_count = (
+        server_output.count("BOTTEST_PLANET") // 24
+        if config.min_slingshots > 0
+        else server_output.count("pmin:")
+    )
+    return TrialOutcome(config.variant, outcomes, layout_count, early_exits, shot_summary)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run isolated NewtonWars bots against both planet-information variants.")
-    parser.add_argument("server_source", type=Path, help="NewtonWars source checkout")
-    parser.add_argument("--variant", choices=("both", "hidden", "informed"), default="both")
-    parser.add_argument("--bots", type=int, default=8, choices=range(2, 13))
-    parser.add_argument("--duration", type=float, default=30.0, help="seconds to run each variant")
-    parser.add_argument("--round-time", type=int, default=30, help="accelerated round length in game seconds")
-    parser.add_argument("--throttle-ms", type=int, default=5)
-    parser.add_argument("--bonus-frames", type=int, default=64, help="test-only oldest-player bonus interval")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--min-slingshots",
-        "--slingshots",
-        type=int,
-        default=0,
-        dest="min_slingshots",
-        help="minimum planet slingshots required before bots may hit another player",
-    )
-    parser.add_argument("--output-dir", type=Path, help="new directory for raw logs and summary.json")
-    parser.add_argument("--bot-script", type=Path, help="alternative bot entrypoint, e.g. round_audit_bot.py")
-    args = parser.parse_args()
-    if args.duration <= 0.0 or args.round_time <= 0 or args.throttle_ms < 0 or args.bonus_frames <= 0 or args.min_slingshots < 0:
-        parser.error("duration and round/bonus frames must be positive; throttle-ms and min-slingshots cannot be negative")
-    for executable in ("nix-shell", "Xvfb", "stdbuf"):
-        if shutil.which(executable) is None:
-            parser.error(f"required tool not found: {executable}")
-    bot_script = (args.bot_script or Path(__file__).with_name("newtonwars_bot.py")).resolve()
-    if not bot_script.is_file():
-        parser.error(f"bot script does not exist: {bot_script}")
-    output_directory = args.output_dir or Path("trial-results") / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    output_directory.mkdir(parents=True, exist_ok=False)
-    variants = tuple(Variant) if args.variant == "both" else (Variant(args.variant),)
-    with tempfile.TemporaryDirectory(prefix="newtonwars-bot-trial-") as temporary_directory:
-        test_server = Path(temporary_directory) / "NewtonWars"
-        prepare_test_server(args.server_source.resolve(), test_server, args.bonus_frames)
-        build_test_server(test_server)
-        outcomes = tuple(
-            run_trial(
-                TrialConfig(
-                    test_server,
-                    bot_script,
-                    variant,
-                    args.bots,
-                    args.duration,
-                    args.round_time,
-                    args.throttle_ms,
-                    args.bonus_frames,
-                    args.seed,
-                    output_directory,
-                    args.min_slingshots,
-                ),
-                test_server,
-            )
-            for variant in variants
-        )
-    failed = False
-    for result in outcomes:
-        print(f"{result.variant.value}: {len(result.bots)} isolated bots; observed {result.planet_layouts} layouts")
-        print("  bot             points  kills deaths  aims  speed-range  angle-range  traces  regions  errors resets shots adjusts")
-        for bot in result.bots:
-            speed_range = f"{bot.speed_min:.0f}-{bot.speed_max:.0f}" if bot.aims else "-"
-            angle_range = f"{bot.angle_min:.0f}-{bot.angle_max:.0f}" if bot.aims else "-"
-            print(
-                f"  {bot.name:<15} {bot.points:>6} {bot.kills:>6} {bot.deaths:>6} {bot.aims:>5} "
-                f"{speed_range:>12} {angle_range:>12} {bot.paths:>7} "
-                f"{bot.planet_regions:>8} {bot.failures:>7} {bot.resets:>6} {bot.accepted_shots:>5} {bot.feedback_corrections:>7}"
-            )
-        failed |= bool(result.early_exits) or any(bot.accepted_shots == 0 or bot.failures > 0 for bot in result.bots)
-    report = {"seed": args.seed, "duration": args.duration, "round_time": args.round_time, "throttle_ms": args.throttle_ms, "bonus_frames": args.bonus_frames, "bot_script": str(bot_script), "passed": not failed, "variants": [asdict(result) for result in outcomes]}
-    (output_directory / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Saved logs and report: {output_directory}")
-    return int(failed)
+    from trial_cli import main as run_cli
+
+    return run_cli()
 
 
 if __name__ == "__main__":
