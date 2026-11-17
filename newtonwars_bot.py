@@ -450,7 +450,15 @@ def run(options: Options) -> None:
                         feedback.discard_position(previous)
                         for record in shot_history:
                             if record.target_pid == player_id and record.target_generation < new_generation:
-                                record.target_moved = True
+                                if math.hypot(
+                                    position.x - record.target_point.x,
+                                    position.y - record.target_point.y,
+                                ) > PLAYER_RADIUS:
+                                    record.target_moved = True
+                                else:
+                                    context, plan, target_pid, _ = record.attempt
+                                    record.target_generation = new_generation
+                                    record.attempt = (context, plan, target_pid, new_generation)
                         lock = in_flight_targets.get(player_id)
                         if lock is not None and lock[0] < new_generation:
                             in_flight_targets.pop(player_id, None)

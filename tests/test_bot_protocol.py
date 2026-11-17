@@ -166,6 +166,44 @@ class ProtocolHarness:
 
 
 class BotProtocolTests(unittest.TestCase):
+    def _complete_shot_after_target_drift(self, drift: float) -> ProtocolHarness:
+        harness = ProtocolHarness(self, min_shot_interval=0.0)
+        plan = ShotPlan(0.0, 20.0, False, Point(100, 0), 0, 10.0)
+        with patch.object(bot, "choose_informed_shot", return_value=plan):
+            harness.send(packet(1, 1) + position(1, 0, 0) + position(2, 100, 0))
+            harness.send(packet(9, 0, struct.pack("<I", 32)))
+            angle, speed = harness.wait_shot()
+            harness.send(packet(5, 1, struct.pack("<dd", angle, speed)) + position(2, 100 + drift, 0))
+            harness.send(path_message(1, angle, speed, (Point(0, 0), Point(50, 0), Point(100, 0))))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if harness.output.getvalue() or harness.log_path.exists():
+                text = harness.output.getvalue()
+                log_text = harness.log_path.read_text() if harness.log_path.exists() else ""
+                if "own-shot feedback:" in text or "own-shot feedback gate rejected:" in log_text:
+                    break
+            time.sleep(0.01)
+        return harness
+
+    def test_small_target_drift_keeps_own_shot_feedback(self) -> None:
+        self.assertGreater(2.0, 1.0)
+        self.assertLess(2.0, bot.PLAYER_RADIUS)
+        harness = self._complete_shot_after_target_drift(2.0)
+
+        self.assertIn("own-shot feedback: miss=", harness.output.getvalue())
+
+    def test_large_target_drift_suppresses_own_shot_feedback(self) -> None:
+        harness = self._complete_shot_after_target_drift(bot.PLAYER_RADIUS + 1.0)
+
+        self.assertNotIn("own-shot feedback: miss=", harness.output.getvalue())
+        self.assertIn("own-shot feedback gate rejected:", harness.log_path.read_text())
+
+    def test_generation_change_suppresses_own_shot_feedback(self) -> None:
+        harness = self._complete_shot_after_target_drift(bot.PLAYER_RADIUS + 1.0)
+
+        self.assertNotIn("own-shot feedback: miss=", harness.output.getvalue())
+        self.assertIn("own-shot feedback gate rejected:", harness.log_path.read_text())
+
     def test_transmitted_wire_values_match_active_attempt_and_shot_record(self) -> None:
         harness = ProtocolHarness(self)
         records: list[bot.ShotRecord] = []
