@@ -3162,6 +3162,8 @@ def _exploration_shot(
     obstacles: tuple[tuple[float, float, float], ...] = (),
     exhausted_targets: set[tuple[Point, float]] | frozenset[tuple[Point, float]] = frozenset(),
     gravity: GravityField | None = None,
+    crashed_angles: tuple[tuple[float, float], ...] = (),
+    recent_trajectories: tuple[tuple[float, float, float, float], ...] = (),
 ) -> ShotPlan:
     min_slingshots = context.min_slingshots
     ordered = sorted(context.enemies, key=lambda enemy: math.hypot(enemy.x - context.origin.x, enemy.y - context.origin.y))
@@ -3184,7 +3186,7 @@ def _exploration_shot(
         candidate_speeds = list(speeds)
     else:
         offsets = (0.0, -1.2, 1.2, -2.5, 2.5, -4.5, 4.5, -7.5, 7.5, -12.0, 12.0, -18.0, 18.0, -26.0, 26.0)
-        offset_index = (context.shot_number * 3) % len(offsets)
+        offset_index = context.shot_number % len(offsets)
         rotated_offsets = offsets[offset_index:] + offsets[:offset_index]
         candidate_speeds = (
             [s for s in (8.0, 10.0, 7.0, 15.0, 20.0) if s in speeds]
@@ -3214,6 +3216,11 @@ def _exploration_shot(
             traj = ShotTrajectory(context, speed)
             for offset in rotated_offsets:
                 cand_angle = (b + offset) % 360.0
+                crashed = any(
+                    abs(speed - crashed_speed) < 0.1
+                    and abs((cand_angle - crashed_angle + 180.0) % 360.0 - 180.0) <= 1.4
+                    for crashed_speed, crashed_angle in crashed_angles
+                )
                 rad = math.radians(cand_angle)
                 ray_dx = dist * math.cos(rad)
                 ray_dy = -dist * math.sin(rad)
@@ -3248,9 +3255,15 @@ def _exploration_shot(
                         # Avoid accidentally hitting an enemy with 0 slingshots during exploration!
                         clear = False
                         min_obstacle_clearance = min(min_obstacle_clearance, -25.0)
-                if clear:
+                recent = any(
+                    math.hypot(origin_x - recent_x, origin_y - recent_y) <= 12.0
+                    and abs(speed - recent_speed) <= 0.6
+                    and abs((cand_angle - recent_angle + 180.0) % 360.0 - 180.0) <= 2.5
+                    for recent_x, recent_y, recent_angle, recent_speed in recent_trajectories
+                )
+                if clear and not crashed and not recent:
                     return ShotPlan(cand_angle, speed, False, enemy, 0)
-                if best_candidate is None or min_obstacle_clearance > best_candidate[0]:
+                if not crashed and (best_candidate is None or min_obstacle_clearance > best_candidate[0]):
                     best_candidate = (min_obstacle_clearance, ShotPlan(cand_angle, speed, False, enemy, 0))
 
     if best_candidate is not None:
@@ -3616,6 +3629,7 @@ def choose_hidden_shot(
     engaged_target: Point | None = None,
     exhausted_targets: set[tuple[Point, float]] | frozenset[tuple[Point, float]] = frozenset(),
     crashed_angles: tuple[tuple[float, float], ...] = (),
+    recent_trajectories: tuple[tuple[float, float, float, float], ...] = (),
 ) -> ShotPlan | None:
     """Choose a physics-simulated, obstacle-avoiding angle and speed (with min_slingshots constraint), or wait for energy."""
     min_slingshots = context.min_slingshots
@@ -3652,7 +3666,7 @@ def choose_hidden_shot(
                 return ShotPlan(inf_plan.angle, inf_plan.speed, True, inf_plan.target, inf_plan.slingshots, inf_plan.flight_frames)
     planets_tuple = gravity.planet_tuple()
     if min_slingshots > 0 or (gravity.paths_seen == 0 and not obstacles):
-        return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
+        return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories)
 
     obstacle_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
@@ -3795,7 +3809,7 @@ def choose_hidden_shot(
                 choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
-        return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity)
+        return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories)
 
     ranked = sorted(choices)
     max_finalists = 6 if min_slingshots > 0 else 4
