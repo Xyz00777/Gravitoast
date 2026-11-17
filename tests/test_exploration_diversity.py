@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gravity import GravityField, Point
-from strategy import AimContext, ShotPlan, _exploration_shot
+from strategy import AimContext, ShotPlan, _exploration_shot, _is_recent_route
 
 
 class ExplorationDiversityTests(unittest.TestCase):
@@ -58,6 +58,16 @@ class ExplorationDiversityTests(unittest.TestCase):
             )
 
         self.assertEqual(plan.speed, 30.0)
+
+    def test_recent_route_matches_same_origin_speed_and_nearby_angle(self) -> None:
+        self.assertTrue(_is_recent_route(100.0, 100.0, 30.0, 20.0, ((100.0, 100.0, 30.0, 20.0),)))
+
+    def test_recent_route_respects_angle_wraparound(self) -> None:
+        self.assertTrue(_is_recent_route(100.0, 100.0, 359.5, 20.0, ((100.0, 100.0, 0.5, 20.0),)))
+
+    def test_recent_route_ignores_far_origin_speed_and_angle(self) -> None:
+        recent = ((200.0, 100.0, 30.0, 20.0), (100.0, 100.0, 30.0, 40.0), (100.0, 100.0, 90.0, 20.0))
+        self.assertFalse(_is_recent_route(100.0, 100.0, 30.0, 20.0, recent))
 
     def test_bot_records_canonical_wire_angle_and_speed(self) -> None:
         source = Path("newtonwars_bot.py").read_text()

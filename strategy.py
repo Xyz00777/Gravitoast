@@ -3294,12 +3294,7 @@ def _exploration_shot(
                         # Avoid accidentally hitting an enemy with 0 slingshots during exploration!
                         clear = False
                         min_obstacle_clearance = min(min_obstacle_clearance, -25.0)
-                recent = any(
-                    math.hypot(origin_x - recent_x, origin_y - recent_y) <= 12.0
-                    and abs(speed - recent_speed) <= 0.6
-                    and abs((cand_angle - recent_angle + 180.0) % 360.0 - 180.0) <= 2.5
-                    for recent_x, recent_y, recent_angle, recent_speed in recent_trajectories
-                )
+                recent = _is_recent_route(origin_x, origin_y, cand_angle, speed, recent_trajectories)
                 if clear and not crashed and not recent:
                     return ShotPlan(cand_angle, speed, False, enemy, 0)
                 if not crashed and (best_candidate is None or min_obstacle_clearance > best_candidate[0]):
@@ -3705,6 +3700,21 @@ def _single_target_eval(
     bearing = math.degrees(math.atan2(origin_y - ey, ex - origin_x))
     sign = 1.0 if ((angle - bearing + 180.0) % 360.0 - 180.0) >= 0.0 else -1.0
     return sign * miss, miss, conf, steps * dt
+
+
+def _is_recent_route(
+    origin_x: float,
+    origin_y: float,
+    angle: float,
+    speed: float,
+    recent_trajectories: tuple[tuple[float, float, float, float], ...],
+) -> bool:
+    return any(
+        math.hypot(origin_x - recent_x, origin_y - recent_y) <= 12.0
+        and abs(speed - recent_speed) <= 0.6
+        and abs((angle - recent_angle + 180.0) % 360.0 - 180.0) <= 2.5
+        for recent_x, recent_y, recent_angle, recent_speed in recent_trajectories
+    )
 
 
 def choose_hidden_shot(
