@@ -3,17 +3,105 @@
 from __future__ import annotations
 
 import math
+import ctypes
+import glob
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from array import array
 from dataclasses import dataclass, field
+
+ARENA_AREA = 2_000_000.0
+ARENA_ASPECT = 16.0 / 9.0
+BATTLEFIELD_W = math.sqrt(ARENA_AREA * ARENA_ASPECT)
+BATTLEFIELD_H = math.sqrt(ARENA_AREA / ARENA_ASPECT)
 
 CELL_SIZE = 100.0
 VOTE_BIN_SIZE = 60.0
 FREE_SPACE_BIN = 20.0
 MAX_ACCELERATION = 8.0
 MIN_SOURCE_ACCELERATION = 0.12
-PLANET_PLAYER_CLEARANCE = 15.0
-RAW_SAMPLES_PER_CELL = 48
+PLANET_PLAYER_CLEARANCE = 4.0
+RAW_SAMPLES_PER_CELL = 96
 RESIDUAL_GRID = 20.0
 """Residual (unexplained) acceleration is smooth, so it is cached on a 20-unit grid."""
+
+
+_RESIDUAL_C_SOURCE = r"""
+#include <math.h>
+#include <stddef.h>
+void batch_cell_residuals(const double *samples, const size_t *offsets,
+                          const double *planets, size_t planet_count,
+                          size_t cell_count, const double *consistency,
+                          double *results) {
+    for (size_t c = 0; c < cell_count; ++c) {
+        double sx = 0.0, sy = 0.0;
+        size_t valid = 0;
+        for (size_t i = offsets[c]; i < offsets[c + 1]; ++i) {
+            const double px = samples[4*i], py = samples[4*i+1];
+            double pax = 0.0, pay = 0.0;
+            int overlaps = 0;
+            for (size_t p = 0; p < planet_count; ++p) {
+                const double dx = planets[4*p] - px;
+                const double dy = planets[4*p+1] - py;
+                double d2 = dx*dx + dy*dy;
+                const double r2 = planets[4*p+2];
+                if (d2 < r2 * 0.90) { overlaps = 1; break; }
+                if (d2 < r2) d2 = r2;
+                const double f = planets[4*p+3] / (d2 * sqrt(d2));
+                pax += dx*f; pay += dy*f;
+            }
+            if (overlaps) continue;
+            sx += samples[4*i+2] - pax;
+            sy += samples[4*i+3] - pay;
+            ++valid;
+        }
+        if (valid == 0) {
+            results[3*c] = results[3*c+1] = results[3*c+2] = 0.0;
+        } else {
+            results[3*c] = sx / (double)valid;
+            results[3*c+1] = sy / (double)valid;
+            results[3*c+2] = fmin(1.0, (double)valid / 6.0) * consistency[c];
+        }
+    }
+}
+"""
+
+
+def _load_residual_accelerator() -> ctypes.CDLL | None:
+    """Compile and load the exact residual batch kernel, or fall back without gcc."""
+    digest = hashlib.sha256(_RESIDUAL_C_SOURCE.encode()).hexdigest()[:16]
+    library = os.path.join(tempfile.gettempdir(), f"nw_residual_{digest}.so")
+    if not os.path.exists(library):
+        source = os.path.join(tempfile.gettempdir(), f"nw_residual_{digest}.c")
+        with open(source, "w", encoding="utf-8") as handle:
+            handle.write(_RESIDUAL_C_SOURCE)
+        try:
+            compiler = shutil.which("gcc")
+            if compiler is None:
+                nix_compilers = sorted(glob.glob("/nix/store/*-gcc-wrapper-*/bin/gcc"))
+                compiler = (
+                    "/nix/store/vdaz6sk455r8sbpi7wzaf9vlz5i9yyvx-gcc-wrapper-15.2.0/bin/gcc"
+                    if os.path.isfile("/nix/store/vdaz6sk455r8sbpi7wzaf9vlz5i9yyvx-gcc-wrapper-15.2.0/bin/gcc")
+                    else nix_compilers[-1] if nix_compilers else None
+                )
+            if compiler is None:
+                return None
+            subprocess.run(
+                [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", source, "-o", library, "-lm"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    try:
+        return ctypes.CDLL(library)
+    except OSError:
+        return None
+
+
+_RESIDUAL_ACCELERATOR = _load_residual_accelerator()
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +159,16 @@ class AccelerationCell:
         if len(self.raw) < RAW_SAMPLES_PER_CELL:
             self.raw.append((position.x, position.y, acceleration.x, acceleration.y))
         else:
-            self.raw[self.count % RAW_SAMPLES_PER_CELL] = (position.x, position.y, acceleration.x, acceleration.y)
+            idx = self.count % RAW_SAMPLES_PER_CELL
+            new_sq = acceleration.x * acceleration.x + acceleration.y * acceleration.y
+            old = self.raw[idx]
+            if new_sq >= old[2] * old[2] + old[3] * old[3] or new_sq >= 0.04:
+                self.raw[idx] = (position.x, position.y, acceleration.x, acceleration.y)
+            else:
+                alt = (self.count * 7 + 3) % RAW_SAMPLES_PER_CELL
+                aold = self.raw[alt]
+                if aold[2] * aold[2] + aold[3] * aold[3] < 0.04:
+                    self.raw[alt] = (position.x, position.y, acceleration.x, acceleration.y)
         self.x_total += acceleration.x
         self.y_total += acceleration.y
         self.position_x_total += position.x
@@ -137,6 +234,39 @@ class GravityField:
             and self._cached_residuals_version == self.planet_version
         ):
             return self._cached_residuals_list
+        planets = self.planet_tuple()
+        dirty: list[tuple[tuple[int, int], AccelerationCell]] = []
+        for key, sample in self.cells.items():
+            cached = self._residual_cells.get(key)
+            if sample.count > 0 and (cached is None or cached[3] != sample.count):
+                dirty.append((key, sample))
+        accelerator = _RESIDUAL_ACCELERATOR
+        if dirty and accelerator is not None:
+            flat_samples = array("d")
+            offsets = array("Q")
+            offsets.append(0)
+            for _, sample in dirty:
+                for raw in sample.raw:
+                    flat_samples.extend(raw)
+                offsets.append(offsets[-1] + len(sample.raw))
+            flat_planets = array("d", (value for planet in planets for value in planet))
+            consistency = array("d", (sample.cached_consistency for _, sample in dirty))
+            sample_array = (ctypes.c_double * len(flat_samples)).from_buffer(flat_samples)
+            offset_array = (ctypes.c_size_t * len(offsets)).from_buffer(offsets)
+            planet_array = (ctypes.c_double * len(flat_planets)).from_buffer(flat_planets)
+            consistency_array = (ctypes.c_double * len(consistency)).from_buffer(consistency)
+            results = (ctypes.c_double * (3 * len(dirty)))()
+            kernel = accelerator.batch_cell_residuals
+            double_ptr = ctypes.POINTER(ctypes.c_double)
+            size_ptr = ctypes.POINTER(ctypes.c_size_t)
+            kernel.argtypes = [double_ptr, size_ptr, double_ptr, ctypes.c_size_t,
+                               ctypes.c_size_t, double_ptr, double_ptr]
+            kernel.restype = None
+            kernel(sample_array, offset_array, planet_array, len(planets), len(dirty), consistency_array, results)
+            for index, (key, sample) in enumerate(dirty):
+                self._residual_cells[key] = (
+                    results[3 * index], results[3 * index + 1], results[3 * index + 2], sample.count,
+                )
         out: list[tuple[float, float, float, float, float, int]] = []
         for key, sample in self.cells.items():
             if sample.count > 0:
@@ -167,22 +297,50 @@ class GravityField:
 
     def _cell_residual(self, key: tuple[int, int], sample: AccelerationCell) -> tuple[float, float, float]:
         """Mean acceleration NOT explained by confirmed planets, with a 0..1 reliability weight."""
+        planets = self.planet_tuple()
         if self._residual_version != self.planet_version:
-            self._residual_cells.clear()
             self._residual_version = self.planet_version
         cached = self._residual_cells.get(key)
         if cached is not None and cached[3] == sample.count:
             return cached[0], cached[1], cached[2]
-        planets = self.planet_tuple()
-        cx0, cy0 = sample.center_x, sample.center_y
-        for cx, cy, r_sq, _ in planets:
-            if (cx - cx0) ** 2 + (cy - cy0) ** 2 < r_sq * 1.65:
-                self._residual_cells[key] = (0.0, 0.0, 0.0, sample.count)
-                return 0.0, 0.0, 0.0
-        pax, pay = self.analytic_at_xy(cx0, cy0)
-        rx = sample.mean_ax - pax
-        ry = sample.mean_ay - pay
-        weight = min(1.0, sample.count / 6.0) * sample.cached_consistency
+        residual_x = residual_y = 0.0
+        residual_count = 0
+        far_planets: list[tuple[float, float, float, float]] = []
+        near_planets: list[tuple[float, float, float, float]] = []
+        for cx, cy, r_sq, mass in planets:
+            dx, dy = cx - sample.center_x, cy - sample.center_y
+            (far_planets if dx * dx + dy * dy > 440.0 * 440.0 else near_planets).append((cx, cy, r_sq, mass))
+        far_ax = far_ay = 0.0
+        for cx, cy, r_sq, mass in far_planets:
+            dx, dy = cx - sample.center_x, cy - sample.center_y
+            d_sq = max(dx * dx + dy * dy, r_sq)
+            factor = mass / (d_sq * math.sqrt(d_sq))
+            far_ax += dx * factor
+            far_ay += dy * factor
+        for px, py, ax, ay in sample.raw:
+            pax, pay = far_ax, far_ay
+            overlaps = False
+            for cx, cy, r_sq, mass in near_planets:
+                dx, dy = cx - px, cy - py
+                d_sq = dx * dx + dy * dy
+                if d_sq < r_sq * 0.90:
+                    overlaps = True
+                    break
+                d_sq = max(d_sq, r_sq)
+                factor = mass / (d_sq * math.sqrt(d_sq))
+                pax += dx * factor
+                pay += dy * factor
+            if overlaps:
+                continue
+            residual_x += ax - pax
+            residual_y += ay - pay
+            residual_count += 1
+        if not residual_count:
+            self._residual_cells[key] = (0.0, 0.0, 0.0, sample.count)
+            return 0.0, 0.0, 0.0
+        rx = residual_x / residual_count
+        ry = residual_y / residual_count
+        weight = min(1.0, residual_count / 6.0) * sample.cached_consistency
         self._residual_cells[key] = (rx, ry, weight, sample.count)
         return rx, ry, weight
 
@@ -271,13 +429,200 @@ class GravityField:
                 self.acceleration_cache.pop((kx, ky), None)
                 self.residual_cache.pop((kx, ky), None)
 
-    def _refit_cluster(self, cluster: ImpactCluster) -> None:
-        """Fit planet center and radius to surface contacts, exterior pre-points, inward normals, and free space."""
+    def _local_residual_samples(
+        self,
+        cx: float,
+        cy: float,
+        exclude: ImpactCluster | tuple[ImpactCluster, ...] | None = None,
+        max_dist: float = 155.0,
+    ) -> list[tuple[float, float, float, float]]:
+        """Collect nearby raw (x, y, rax, ray) samples after subtracting other known clusters."""
+        cell_x = math.floor(cx / CELL_SIZE)
+        cell_y = math.floor(cy / CELL_SIZE)
+        max_d_sq = max_dist * max_dist
+        excluded = (
+            set() if exclude is None else ({id(exclude)} if isinstance(exclude, ImpactCluster) else {id(e) for e in exclude})
+        )
+        limit_other_sq = (max_dist + 180.0) ** 2
+        others = [
+            o for o in self.impact_clusters
+            if id(o) not in excluded and 144.0 < (o.center_x - cx) ** 2 + (o.center_y - cy) ** 2 <= limit_other_sq
+        ]
+        candidates: list[tuple[float, float, float, float, float]] = []
+        for xi in range(cell_x - 1, cell_x + 2):
+            for yi in range(cell_y - 1, cell_y + 2):
+                cell = self.cells.get((xi, yi))
+                if cell is None:
+                    continue
+                for px, py, ax, ay in cell.raw:
+                    d_sq = (cx - px) ** 2 + (cy - py) ** 2
+                    if d_sq > max_d_sq or d_sq < 324.0:
+                        continue
+                    rax, ray = ax, ay
+                    skip = False
+                    for o in others:
+                        odx = o.center_x - px
+                        ody = o.center_y - py
+                        od_sq = odx * odx + ody * ody
+                        if od_sq <= o.radius * o.radius * 0.90:
+                            skip = True
+                            break
+                        od = math.sqrt(od_sq)
+                        oa = o.mass / (od_sq * od)
+                        rax -= odx * oa
+                        ray -= ody * oa
+                    if skip:
+                        continue
+                    rmag_sq = rax * rax + ray * ray
+                    if rmag_sq < 0.0049:
+                        continue
+                    candidates.append((d_sq / (rmag_sq + 0.05), px, py, rax, ray))
+        candidates.sort()
+        return [(px, py, rax, ray) for _, px, py, rax, ray in candidates[:18]]
+
+    def _gravity_fit_loss(
+        self,
+        cx: float,
+        cy: float,
+        r: float,
+        samples: list[tuple[float, float, float, float]],
+    ) -> float:
+        """Robust normalized acceleration error for planet (cx, cy, r) against local residual samples."""
+        if not samples:
+            return 0.0
+        m = (r ** 3) / 10.0
+        r_in_sq = (r - 1.2) ** 2
+        total = 0.0
+        for px, py, rax, ray in samples:
+            dx = cx - px
+            dy = cy - py
+            d_sq = dx * dx + dy * dy
+            if d_sq < r_in_sq:
+                total += 0.40
+                continue
+            d = math.sqrt(d_sq)
+            f = m / (d_sq * d)
+            err_sq = (rax - dx * f) ** 2 + (ray - dy * f) ** 2
+            norm = 0.08 + rax * rax + ray * ray
+            total += min(0.35, err_sq / norm)
+        return total / len(samples)
+
+    def _gravity_radius_estimates(
+        self,
+        cx: float,
+        cy: float,
+        samples: list[tuple[float, float, float, float]],
+    ) -> list[float]:
+        """Compute direct radius estimates R = (10 * d * (a · r_hat))^(1/3) from aligned samples."""
+        ests: list[float] = []
+        for px, py, rax, ray in samples:
+            dx = cx - px
+            dy = cy - py
+            d_sq = dx * dx + dy * dy
+            d = math.sqrt(d_sq)
+            if d < 19.0 or d > 145.0:
+                continue
+            amag = math.hypot(rax, ray)
+            if amag < 0.08:
+                continue
+            dot = rax * dx + ray * dy
+            if dot / (amag * d) >= 0.72:
+                m_est = dot * d
+                if 650.0 <= m_est <= 7000.0:
+                    r_est = max(20.0, min(40.0, (10.0 * m_est) ** (1.0 / 3.0)))
+                    ests.append(r_est)
+        ests.sort()
+        return ests
+
+    def _local_free_points(self, cx: float, cy: float, radius: float = 65.0) -> list[tuple[float, float]]:
+        bx = math.floor(cx / FREE_SPACE_BIN)
+        by = math.floor(cy / FREE_SPACE_BIN)
+        span = int(math.ceil(radius / FREE_SPACE_BIN))
+        r_sq = radius * radius
+        pts: list[tuple[float, float]] = []
+        for ix in range(bx - span, bx + span + 1):
+            for iy in range(by - span, by + span + 1):
+                bucket = self.free_space.get((ix, iy))
+                if bucket:
+                    for fx, fy in bucket:
+                        if (fx - cx) ** 2 + (fy - cy) ** 2 <= r_sq:
+                            pts.append((fx, fy))
+        return pts
+
+    def _refit_cluster(
+        self,
+        cluster: ImpactCluster,
+        exclude: ImpactCluster | tuple[ImpactCluster, ...] | None = None,
+        use_gravity: bool = True,
+    ) -> None:
+        """Fit planet center and radius to surface contacts, gravity acceleration samples, normals, and free space."""
         contacts = cluster.contacts[-24:]
         pre_points = cluster.pre_points[-24:]
         normals = cluster.normals[-24:]
         k = len(contacts)
+        local_raw = (
+            self._local_residual_samples(cluster.center_x, cluster.center_y, exclude=exclude or cluster)
+            if use_gravity
+            else []
+        )
+        grav_weight = 0.0 if not local_raw else (14.0 if len(local_raw) >= 4 else 8.0)
+        local_free = self._local_free_points(cluster.center_x, cluster.center_y)
+
+        def fast_clear_r(cx: float, cy: float) -> float:
+            min_sq = 1681.0
+            for fx, fy in local_free:
+                dx = cx - fx
+                if -41.0 < dx < 41.0:
+                    dy = cy - fy
+                    if -41.0 < dy < 41.0:
+                        d_sq = dx * dx + dy * dy
+                        if d_sq < min_sq:
+                            min_sq = d_sq
+            return math.sqrt(min_sq)
+
         if k == 0:
+            if len(local_raw) < 2:
+                return
+            best_cx, best_cy = cluster.center_x, cluster.center_y
+            r_ests = self._gravity_radius_estimates(best_cx, best_cy, local_raw)
+            best_r = r_ests[len(r_ests) // 2] if r_ests else max(20.0, min(40.0, cluster.radius))
+
+            def score_flyby(cx: float, cy: float, r: float) -> float:
+                loss = grav_weight * self._gravity_fit_loss(cx, cy, r, local_raw)
+                clear_r = fast_clear_r(cx, cy)
+                if clear_r < r - 0.5:
+                    loss += 60.0 * (r - 0.5 - clear_r) ** 2
+                return loss
+
+            best_loss = score_flyby(best_cx, best_cy, best_r)
+            for step in (3.0, 0.8):
+                for _ in range(6):
+                    improved = False
+                    bx, by = best_cx, best_cy
+                    for dx in (-step, 0.0, step):
+                        for dy in (-step, 0.0, step):
+                            if dx == 0.0 and dy == 0.0:
+                                continue
+                            nx_c, ny_c = bx + dx, by + dy
+                            r_cand_list = self._gravity_radius_estimates(nx_c, ny_c, local_raw)
+                            nr = r_cand_list[len(r_cand_list) // 2] if r_cand_list else best_r
+                            l = score_flyby(nx_c, ny_c, nr)
+                            if l + 1e-4 < best_loss:
+                                best_loss = l
+                                best_cx, best_cy, best_r = nx_c, ny_c, nr
+                                improved = True
+                    if not improved:
+                        break
+            for r_step in (1.5, 0.4):
+                for dr in (-r_step, r_step):
+                    nr = max(20.0, min(40.0, best_r + dr))
+                    l = score_flyby(best_cx, best_cy, nr)
+                    if l + 1e-4 < best_loss:
+                        best_loss, best_r = l, nr
+            cluster.center_x = best_cx
+            cluster.center_y = best_cy
+            cluster.radius = best_r
+            cluster.mass = (best_r ** 3) / 10.0
             return
 
         if k == 1:
@@ -286,60 +631,93 @@ class GravityField:
             nx, ny = normals[0]
             base_angle = math.atan2(ny, nx)
             r0 = max(20.0, min(40.0, cluster.radius))
+            r_cands = (20.0, 24.0, 28.0, 32.0, 36.0, 40.0)
             best_loss = math.inf
             best_cx, best_cy, best_r = cluster.center_x, cluster.center_y, r0
-            for deg_off in (0.0, -10.0, 10.0, -20.0, 20.0, -32.0, 32.0):
+            for deg_off in (0.0, -10.0, 10.0, -22.0, 22.0):
                 ang = base_angle + math.radians(deg_off)
                 ux, uy = math.cos(ang), math.sin(ang)
-                for r in (r0, 28.0, 24.0, 33.0, 21.0, 38.0):
+                for r in r_cands:
                     cx = p.x + r * ux
                     cy = p.y + r * uy
                     dq = math.hypot(q.x - cx, q.y - cy)
-                    clear_r = self.max_clear_radius(cx, cy)
-                    loss = abs(r - r0) * 0.4 + abs(deg_off) * 0.12
-                    if dq <= r + 0.5:
-                        loss += 60.0 * (r + 1.0 - dq) ** 2
-                    if clear_r < r - 1.0:
-                        loss += 80.0 * (r - 1.0 - clear_r) ** 2
+                    clear_r = fast_clear_r(cx, cy)
+                    loss = (abs(r - r0) * 0.05 if not local_raw else 0.0) + abs(deg_off) * 0.06
+                    if dq <= r + 0.3:
+                        loss += 60.0 * (r + 0.8 - dq) ** 2
+                    if clear_r < r - 0.8:
+                        loss += 80.0 * (r - 0.8 - clear_r) ** 2
+                    if local_raw:
+                        loss += grav_weight * self._gravity_fit_loss(cx, cy, r, local_raw)
                     if loss < best_loss:
                         best_loss = loss
                         best_cx, best_cy, best_r = cx, cy, r
+            if local_raw:
+                for r_step in (1.5, 0.4):
+                    for _ in range(3):
+                        changed = False
+                        for dr in (-r_step, r_step):
+                            nr = max(20.0, min(40.0, best_r + dr))
+                            ux = (best_cx - p.x) / (math.hypot(best_cx - p.x, best_cy - p.y) + 1e-6)
+                            uy = (best_cy - p.y) / (math.hypot(best_cx - p.x, best_cy - p.y) + 1e-6)
+                            nx_c, ny_c = p.x + nr * ux, p.y + nr * uy
+                            clear_r = fast_clear_r(nx_c, ny_c)
+                            l = grav_weight * self._gravity_fit_loss(nx_c, ny_c, nr, local_raw)
+                            if clear_r < nr - 0.8:
+                                l += 80.0 * (nr - 0.8 - clear_r) ** 2
+                            if l + 1e-4 < best_loss:
+                                best_loss, best_cx, best_cy, best_r = l, nx_c, ny_c, nr
+                                changed = True
+                        if not changed:
+                            break
             cluster.center_x = best_cx
             cluster.center_y = best_cy
             cluster.radius = max(20.0, min(40.0, best_r))
             cluster.mass = (cluster.radius ** 3) / 10.0
             return
 
-        def score_center(cx: float, cy: float) -> tuple[float, float]:
+        def score_state(
+            cx: float,
+            cy: float,
+            r_override: float | None = None,
+            with_grav: bool = True,
+            with_clear: bool = True,
+        ) -> tuple[float, float]:
             dists = [math.hypot(p.x - cx, p.y - cy) for p in contacts]
             mean_d = sum(dists) / k
-            r = max(20.0, min(40.0, mean_d))
+            r = max(20.0, min(40.0, mean_d if r_override is None else r_override))
             loss = sum((d - r) ** 2 for d in dists) / k
-            if mean_d < 20.0 or mean_d > 40.0:
+            if k <= 2:
+                radius_prior = 0.03 if local_raw else 0.12
+                loss = 0.15 * loss + radius_prior * (r - cluster.radius) ** 2
+            if r_override is None and (mean_d < 20.0 or mean_d > 40.0):
                 loss += 4.0 * (mean_d - r) ** 2
             normal_term = 0.0
             for p, q, (nx, ny), d in zip(contacts, pre_points, normals, dists):
                 dq = math.hypot(q.x - cx, q.y - cy)
-                if dq <= d + 0.5:
-                    loss += 60.0 * (d + 1.0 - dq) ** 2 / k
+                if dq <= r + 0.3:
+                    loss += 60.0 * (r + 0.8 - dq) ** 2 / k
                 cos_n = ((cx - p.x) * nx + (cy - p.y) * ny) / (d + 1e-6)
                 if cos_n < 0.0:
                     normal_term += 40.0 * (0.2 - cos_n) ** 2
                 elif k == 2:
-                    normal_term -= 0.8 * cos_n
+                    normal_term -= 0.4 * cos_n
             loss += normal_term / k
-            clear_r = self.max_clear_radius(cx, cy)
-            if k <= 2 and clear_r < r - 1.0:
-                loss += 80.0 * (r - 1.0 - clear_r) ** 2
-            elif k >= 3 and clear_r < r - 3.0:
-                loss += 40.0 * (r - 3.0 - clear_r) ** 2
+            if with_clear:
+                clear_r = fast_clear_r(cx, cy)
+                if k <= 2 and clear_r < r - 0.8:
+                    loss += 80.0 * (r - 0.8 - clear_r) ** 2
+                elif k >= 3 and clear_r < r - 1.5:
+                    loss += 40.0 * (r - 1.5 - clear_r) ** 2
+            if with_grav and local_raw:
+                loss += grav_weight * self._gravity_fit_loss(cx, cy, r, local_raw)
             return loss, r
 
         seeds: list[tuple[float, float]] = [(cluster.center_x, cluster.center_y)]
-        for p, (nx, ny) in zip(contacts[-8:], normals[-8:]):
-            for r in (22.0, 27.0, 32.0, 37.0):
+        for p, (nx, ny) in zip(contacts[-6:], normals[-6:]):
+            for r in (22.0, 28.0, 35.0):
                 seeds.append((p.x + r * nx, p.y + r * ny))
-        recent_pts = contacts[-8:]
+        recent_pts = contacts[-6:]
         for i, p1 in enumerate(recent_pts):
             for j in range(i + 1, len(recent_pts)):
                 p2 = recent_pts[j]
@@ -349,7 +727,7 @@ class GravityField:
                     continue
                 mx, my = 0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y)
                 px, py = -chord_y / chord, chord_x / chord
-                for r in (24.0, 30.0, 36.0):
+                for r in (23.0, 29.0, 36.0):
                     if chord <= 2.0 * r:
                         h = math.sqrt(max(0.0, r * r - 0.25 * chord * chord))
                         seeds.append((mx + h * px, my + h * py))
@@ -367,34 +745,65 @@ class GravityField:
                         if 19.0 <= cr <= 41.0:
                             seeds.append((ux_c, uy_c))
 
+        # Rank geometric seeds cheaply first, then clear-space check top 24, then gravity on top 8
+        coarse_ranked = sorted(
+            ((score_state(sx, sy, with_grav=False, with_clear=False)[0], sx, sy) for sx, sy in seeds),
+            key=lambda item: item[0],
+        )[:24]
+        geom_ranked = sorted(
+            ((score_state(sx, sy, with_grav=False, with_clear=True)[0], sx, sy) for _, sx, sy in coarse_ranked),
+            key=lambda item: item[0],
+        )[:8]
         best_cx, best_cy = cluster.center_x, cluster.center_y
-        best_loss, best_r = score_center(best_cx, best_cy)
-        for sx, sy in seeds:
-            loss, r = score_center(sx, sy)
+        best_loss, best_r = score_state(best_cx, best_cy)
+        for _, sx, sy in geom_ranked:
+            loss, r = score_state(sx, sy)
             if loss < best_loss:
                 best_loss, best_r = loss, r
                 best_cx, best_cy = sx, sy
+            if local_raw:
+                r_ests = self._gravity_radius_estimates(sx, sy, local_raw)
+                if r_ests:
+                    gr = r_ests[len(r_ests) // 2]
+                    l2, r2 = score_state(sx, sy, gr)
+                    if l2 < best_loss:
+                        best_loss, best_r = l2, r2
+                        best_cx, best_cy = sx, sy
 
-        for step in (3.0, 1.0, 0.25):
-            improved = True
-            while improved:
+        steps = (2.0, 0.5) if use_gravity else (2.0,)
+        for step in steps:
+            for _ in range(4):
                 improved = False
                 base_x, base_y = best_cx, best_cy
                 for dx in (-step, 0.0, step):
                     for dy in (-step, 0.0, step):
                         if dx == 0.0 and dy == 0.0:
                             continue
-                        loss, r = score_center(base_x + dx, base_y + dy)
+                        loss, r = score_state(base_x + dx, base_y + dy)
                         if loss + 1e-4 < best_loss:
                             best_loss, best_r = loss, r
                             best_cx, best_cy = base_x + dx, base_y + dy
                             improved = True
+                if not improved:
+                    break
+        if local_raw or k <= 2:
+            for r_step in (1.5, 0.4):
+                for _ in range(2):
+                    improved = False
+                    for dr in (-r_step, r_step):
+                        nr = max(20.0, min(40.0, best_r + dr))
+                        loss, r = score_state(best_cx, best_cy, nr)
+                        if loss + 1e-4 < best_loss:
+                            best_loss, best_r = loss, r
+                            improved = True
+                    if not improved:
+                        break
 
+        clear_r = fast_clear_r(best_cx, best_cy)
         if k <= 2:
-            clear_r = self.max_clear_radius(best_cx, best_cy)
             final_r = max(20.0, min(40.0, min(best_r, max(20.0, clear_r))))
         else:
-            final_r = max(20.0, min(40.0, best_r))
+            final_r = max(20.0, min(40.0, min(best_r, max(20.0, clear_r + 0.5))))
         cluster.center_x = best_cx
         cluster.center_y = best_cy
         cluster.radius = final_r
@@ -444,29 +853,41 @@ class GravityField:
                     and abs(math.hypot(c1.contacts[0].x - c2.center_x, c1.contacts[0].y - c2.center_y) - c2.radius) <= 5.5
                 )
                 if dist < (c1.radius + c2.radius - 1.5) or contact_on_surface:
-                    trial = ImpactCluster(
-                        center_x=0.5 * (c1.center_x + c2.center_x),
-                        center_y=0.5 * (c1.center_y + c2.center_y),
-                        radius=0.5 * (c1.radius + c2.radius),
-                        mass=c1.mass,
-                        contacts=c1.contacts + c2.contacts,
-                        pre_points=c1.pre_points + c2.pre_points,
-                        normals=c1.normals + c2.normals,
-                        hits=c1.hits + c2.hits,
-                    )
-                    self._refit_cluster(trial)
-                    if self._cluster_fit_valid(trial):
-                        c1.center_x = trial.center_x
-                        c1.center_y = trial.center_y
-                        c1.radius = trial.radius
-                        c1.mass = trial.mass
-                        c1.contacts = trial.contacts
-                        c1.pre_points = trial.pre_points
-                        c1.normals = trial.normals
-                        c1.hits = trial.hits
-                        self.impact_clusters.pop(j)
-                        merged = True
-                        break
+                    c1_tail = c1.contacts[-12:]
+                    c2_tail = c2.contacts[-12:]
+                    span_ok = True
+                    for p1 in c1_tail:
+                        for p2 in c2_tail:
+                            if (p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2 > 6642.0:
+                                span_ok = False
+                                break
+                        if not span_ok:
+                            break
+                    if span_ok:
+                        trial = ImpactCluster(
+                            center_x=0.5 * (c1.center_x + c2.center_x),
+                            center_y=0.5 * (c1.center_y + c2.center_y),
+                            radius=0.5 * (c1.radius + c2.radius),
+                            mass=c1.mass,
+                            contacts=c1.contacts + c2.contacts,
+                            pre_points=c1.pre_points + c2.pre_points,
+                            normals=c1.normals + c2.normals,
+                            hits=c1.hits + c2.hits,
+                        )
+                        self._refit_cluster(trial, exclude=(c1, c2), use_gravity=False)
+                        if self._cluster_fit_valid(trial):
+                            c1.center_x = trial.center_x
+                            c1.center_y = trial.center_y
+                            c1.radius = trial.radius
+                            c1.mass = trial.mass
+                            c1.contacts = trial.contacts
+                            c1.pre_points = trial.pre_points
+                            c1.normals = trial.normals
+                            c1.hits = trial.hits
+                            self.impact_clusters.pop(j)
+                            self._refit_cluster(c1)
+                            merged = True
+                            break
                     # Separate adjacent planets whose estimated radii slightly overlap: clamp the less-constrained one
                     if dist >= 40.0:
                         if len(c1.contacts) >= len(c2.contacts) and len(c1.contacts) >= 3:
@@ -478,7 +899,13 @@ class GravityField:
             if not merged:
                 i += 1
 
-    def observe_path(self, path: tuple[Point, ...], player_positions: tuple[Point, ...] = ()) -> int:
+    def observe_path(
+        self,
+        path: tuple[Point, ...],
+        player_positions: tuple[Point, ...] = (),
+        angle: float | None = None,
+        speed: float | None = None,
+    ) -> int:
         """Estimate frame-level acceleration using full-step central differences and fit planet impact circles."""
         before = self.samples
         path_id = self.paths_seen
@@ -491,6 +918,20 @@ class GravityField:
 
         # 2. Record full-step acceleration samples (exclude path[-1], which is a fractional collision substep)
         touched_cells: set[tuple[int, int]] = set()
+        if angle is not None and speed is not None and len(path) >= 2:
+            vx0 = speed * math.cos(math.radians(angle))
+            vy0 = -speed * math.sin(math.radians(angle))
+            ax0 = 2.0 * (path[1].x - path[0].x - vx0)
+            ay0 = 2.0 * (path[1].y - path[0].y - vy0)
+            if math.hypot(ax0, ay0) <= MAX_ACCELERATION:
+                cell = (math.floor(path[0].x / CELL_SIZE), math.floor(path[0].y / CELL_SIZE))
+                sample = self.cells.setdefault(cell, AccelerationCell())
+                sample.add(path[0], Point(ax0, ay0))
+                sample.path_ids.add(path_id)
+                self.samples += 1
+                touched_cells.add(cell)
+            else:
+                self.dropped += 1
         for previous, current, following in zip(path[:-3], path[1:-2], path[2:-1]):
             ax = following.x - 2.0 * current.x + previous.x
             ay = following.y - 2.0 * current.y + previous.y
@@ -506,16 +947,20 @@ class GravityField:
 
         # 3. Correlate terminal planet impact with pre-impact trajectory and free space
         cluster_changed = False
-        if 3 <= len(path) < 1999:
+        if (len(path) >= 3 or (len(path) == 2 and angle is not None and speed is not None)) and len(path) < 1999:
             end = path[-1]
-            if 0.0 <= end.x <= 1885.0 and 0.0 <= end.y <= 1060.0:
+            if 0.0 <= end.x <= BATTLEFIELD_W and 0.0 <= end.y <= BATTLEFIELD_H:
                 if all(math.hypot(end.x - p.x, end.y - p.y) > 8.0 for p in player_positions):
                     pre = path[-2]
                     if math.hypot(end.x - pre.x, end.y - pre.y) < 0.5 and len(path) >= 3:
                         pre = path[-3]
                     dx, dy = end.x - pre.x, end.y - pre.y
                     dmag = math.hypot(dx, dy)
-                    vux, vuy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (1.0, 0.0)
+                    if angle is not None and speed is not None:
+                        vux = math.cos(math.radians(angle))
+                        vuy = -math.sin(math.radians(angle))
+                    else:
+                        vux, vuy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (1.0, 0.0)
 
                     ux, uy = vux, vuy
                     est_r = 28.0
@@ -541,7 +986,7 @@ class GravityField:
                             uax, uay = ax / amag, ay / amag
                             best_ray_loss = math.inf
                             solved: tuple[float, float, float] | None = None
-                            for s_int in range(18, 95):
+                            for s_int in range(18, 95, 2):
                                 s = float(s_int)
                                 cx = p1.x + s * uax
                                 cy = p1.y + s * uay
@@ -602,7 +1047,7 @@ class GravityField:
                                     normals=[*cluster.normals, (ux, uy)],
                                     hits=cluster.hits + 1,
                                 )
-                                self._refit_cluster(trial)
+                                self._refit_cluster(trial, exclude=cluster, use_gravity=False)
                                 if self._cluster_fit_valid(trial):
                                     best_match_dist = dist_to_center
                                     matched_cluster = cluster
@@ -632,7 +1077,15 @@ class GravityField:
                         self.impact_clusters.append(new_cluster)
                         self._merge_overlapping_clusters()
                         if len(self.impact_clusters) > 32:
-                            self.impact_clusters.pop(0)
+                            weakest = min(
+                                range(len(self.impact_clusters)),
+                                key=lambda idx: (
+                                    self.impact_clusters[idx].hits > 0,
+                                    self.impact_clusters[idx].hits,
+                                    len(self.impact_clusters[idx].contacts),
+                                ),
+                            )
+                            self.impact_clusters.pop(weakest)
                         self._invalidate_cache_around(new_cluster.center_x, new_cluster.center_y)
                         cluster_changed = True
 
@@ -659,69 +1112,110 @@ class GravityField:
 
             for idx in range(2, len(res_accs) - 2):
                 x0, y0, ax0, ay0, m0 = res_accs[idx]
-                if m0 < 0.45 or m0 < res_accs[idx - 1][4] or m0 < res_accs[idx + 1][4]:
+                if m0 < 0.18 or m0 < res_accs[idx - 1][4] or m0 < res_accs[idx + 1][4]:
                     continue
-                x1, y1, ax1, ay1, m1 = res_accs[idx - 2]
-                x2, y2, ax2, ay2, m2 = res_accs[idx + 2]
-                if m1 < 0.22 or m2 < 0.22:
-                    continue
-                u1x, u1y = ax1 / m1, ay1 / m1
-                u2x, u2y = ax2 / m2, ay2 / m2
-                denom = u1x * u2y - u1y * u2x
-                if abs(denom) < 0.24:
-                    continue
-                ox_d, oy_d = x2 - x1, y2 - y1
-                s1 = (ox_d * u2y - oy_d * u2x) / denom
-                s2 = (ox_d * u1y - oy_d * u1x) / denom
-                if not (22.0 <= s1 <= 110.0 and 22.0 <= s2 <= 110.0):
-                    continue
-                cx = x1 + s1 * u1x
-                cy = y1 + s1 * u1y
-                if not (20.0 <= cx <= 1865.0 and 20.0 <= cy <= 1040.0):
-                    continue
-                pdx, pdy = cx - x0, cy - y0
-                d_peak = math.hypot(pdx, pdy)
-                if not (22.0 <= d_peak <= 92.0):
-                    continue
-                if (pdx * ax0 + pdy * ay0) / (d_peak * m0) < 0.95:
-                    continue
-                est_m = m0 * d_peak * d_peak
-                if not (750.0 <= est_m <= 6800.0):
-                    continue
-                est_r = max(20.0, min(40.0, (10.0 * est_m) ** (1.0 / 3.0)))
-                clear_r = self.max_clear_radius(cx, cy)
-                if clear_r < 20.0 or est_r > d_peak - 1.5:
-                    continue
-                est_r = min(est_r, max(20.0, clear_r - 1.0))
-                if any(math.hypot(cx - p.x, cy - p.y) <= PLANET_PLAYER_CLEARANCE for p in player_positions):
-                    continue
-                # Check against existing clusters
-                flyby_matched = False
-                for cl in self.impact_clusters:
-                    dist_cl = math.hypot(cx - cl.center_x, cy - cl.center_y)
-                    if dist_cl < cl.radius + est_r - 2.0:
-                        flyby_matched = True
-                        if not cl.contacts and dist_cl <= 28.0:
-                            w = 1.0 / (cl.hits + 1.0)
-                            cl.center_x = (1.0 - w) * cl.center_x + w * cx
-                            cl.center_y = (1.0 - w) * cl.center_y + w * cy
-                            cl.radius = max(20.0, min(40.0, (1.0 - w) * cl.radius + w * est_r))
-                            cl.mass = (cl.radius ** 3) / 10.0
-                            cl.hits += 1
-                            cluster_changed = True
-                        break
-                if not flyby_matched and len(self.impact_clusters) < 28:
-                    self.impact_clusters.append(
-                        ImpactCluster(
+                found_k = False
+                for k in (2, 3, 1, 4):
+                    if idx - k < 0 or idx + k >= len(res_accs):
+                        continue
+                    x1, y1, ax1, ay1, m1 = res_accs[idx - k]
+                    x2, y2, ax2, ay2, m2 = res_accs[idx + k]
+                    if m1 < 0.08 or m2 < 0.08:
+                        continue
+                    u1x, u1y = ax1 / m1, ay1 / m1
+                    u2x, u2y = ax2 / m2, ay2 / m2
+                    denom = u1x * u2y - u1y * u2x
+                    if abs(denom) < 0.16:
+                        continue
+                    ox_d, oy_d = x2 - x1, y2 - y1
+                    s1 = (ox_d * u2y - oy_d * u2x) / denom
+                    s2 = (ox_d * u1y - oy_d * u1x) / denom
+                    if not (18.0 <= s1 <= 150.0 and 18.0 <= s2 <= 150.0):
+                        continue
+                    cx = x1 + s1 * u1x
+                    cy = y1 + s1 * u1y
+                    if not (20.0 <= cx <= 1865.0 and 20.0 <= cy <= 1040.0):
+                        continue
+                    pdx, pdy = cx - x0, cy - y0
+                    d_peak = math.hypot(pdx, pdy)
+                    if not (18.0 <= d_peak <= 140.0):
+                        continue
+                    if (pdx * ax0 + pdy * ay0) / (d_peak * m0) < 0.88:
+                        continue
+                    est_m = m0 * d_peak * d_peak
+                    if not (600.0 <= est_m <= 7200.0):
+                        continue
+                    est_r = max(20.0, min(40.0, (10.0 * est_m) ** (1.0 / 3.0)))
+                    clear_r = self.max_clear_radius(cx, cy)
+                    if clear_r < 20.0 or est_r > d_peak - 1.5:
+                        continue
+                    est_r = min(est_r, max(20.0, clear_r - 1.0))
+                    if any(
+                        math.hypot(cx - p.x, cy - p.y) < est_r + PLANET_PLAYER_CLEARANCE
+                        for p in player_positions
+                    ):
+                        continue
+                    # Check against existing clusters
+                    flyby_matched = False
+                    for cl in self.impact_clusters:
+                        dist_cl = math.hypot(cx - cl.center_x, cy - cl.center_y)
+                        if dist_cl < cl.radius + est_r - 2.0:
+                            flyby_matched = True
+                            if not cl.contacts and dist_cl <= 28.0:
+                                w = 1.0 / (cl.hits + 1.0)
+                                cl.center_x = (1.0 - w) * cl.center_x + w * cx
+                                cl.center_y = (1.0 - w) * cl.center_y + w * cy
+                                cl.radius = max(20.0, min(40.0, (1.0 - w) * cl.radius + w * est_r))
+                                cl.mass = (cl.radius ** 3) / 10.0
+                                cl.hits += 1
+                                cluster_changed = True
+                            break
+                    if not flyby_matched and len(self.impact_clusters) < 28:
+                        flyby_cl = ImpactCluster(
                             center_x=cx,
                             center_y=cy,
                             radius=est_r,
                             mass=(est_r ** 3) / 10.0,
                             hits=1,
                         )
-                    )
-                    self._invalidate_cache_around(cx, cy)
+                        self._refit_cluster(flyby_cl)
+                        self.impact_clusters.append(flyby_cl)
+                        self._invalidate_cache_around(flyby_cl.center_x, flyby_cl.center_y)
+                        cluster_changed = True
+                    found_k = True
+                    break
+
+        if self.impact_clusters:
+            # Always prune flyby-only clusters intersected by free space
+            kept = [
+                cl for cl in self.impact_clusters
+                if cl.contacts or self.max_clear_radius(cl.center_x, cl.center_y) >= 19.5
+            ]
+            if len(kept) != len(self.impact_clusters):
+                self.impact_clusters = kept
+                cluster_changed = True
+            if self.impact_clusters:
+                # O(1) amortized round-robin multi-planet refinement as neighbors are discovered
+                rr_idx = self.paths_seen % len(self.impact_clusters)
+                rr_cl = self.impact_clusters[rr_idx]
+                old_sig = (round(rr_cl.center_x, 1), round(rr_cl.center_y, 1), round(rr_cl.radius, 1))
+                self._refit_cluster(rr_cl)
+                if not rr_cl.contacts:
+                    local = self._local_residual_samples(rr_cl.center_x, rr_cl.center_y, exclude=rr_cl)
+                    if len(local) >= 2:
+                        null_loss = sum(
+                            min(0.35, (rax * rax + ray * ray) / (0.08 + rax * rax + ray * ray))
+                            for _, _, rax, ray in local
+                        ) / len(local)
+                        fit_loss = self._gravity_fit_loss(rr_cl.center_x, rr_cl.center_y, rr_cl.radius, local)
+                        if fit_loss >= null_loss * 0.78:
+                            self.impact_clusters.pop(rr_idx)
+                            cluster_changed = True
+                            rr_cl = None  # type: ignore[assignment]
+                if rr_cl is not None and (round(rr_cl.center_x, 1), round(rr_cl.center_y, 1), round(rr_cl.radius, 1)) != old_sig:
                     cluster_changed = True
+                if cluster_changed:
+                    self._merge_overlapping_clusters()
 
         if cluster_changed or self.paths_seen <= 16 or self.paths_seen % 4 == 0:
             self._cached_planets = None
@@ -757,29 +1251,39 @@ class GravityField:
         self._cached_residuals_version = -1
         self.planet_version += 1
 
-    def obstacles(self, player_positions: tuple[Point, ...] = ()) -> tuple[tuple[float, float, float], ...]:
+    def obstacles(
+        self,
+        player_positions: tuple[Point, ...] = (),
+        spawn_points: tuple[Point, ...] = (),
+    ) -> tuple[tuple[float, float, float], ...]:
         """Return inferred planet obstacles as (x, y, radius) spheres with safety margin to avoid."""
-        regions = self.planet_regions(player_positions)
+        exclusions = tuple(dict.fromkeys((*player_positions, *spawn_points)))
+        regions = self.planet_regions(player_positions, spawn_points)
         result: list[tuple[float, float, float]] = []
         for region in regions:
             margin = 6.0 if region.hits <= 1 else (4.5 if region.hits == 2 else 3.5)
             r_obs = region.radius + margin
-            min_p_dist = min((math.hypot(region.x - p.x, region.y - p.y) for p in player_positions), default=math.inf)
-            if min_p_dist <= region.radius - 2.0:
+            min_p_dist = min((math.hypot(region.x - p.x, region.y - p.y) for p in exclusions), default=math.inf)
+            if min_p_dist < region.radius + PLANET_PLAYER_CLEARANCE:
                 continue
             if min_p_dist < r_obs + 2.0:
                 r_obs = max(region.radius, min_p_dist - 2.0)
             result.append((region.x, region.y, r_obs))
         return tuple(result)
 
-    def planet_regions(self, player_positions: tuple[Point, ...] = ()) -> tuple[PlanetRegion, ...]:
+    def planet_regions(
+        self,
+        player_positions: tuple[Point, ...] = (),
+        spawn_points: tuple[Point, ...] = (),
+    ) -> tuple[PlanetRegion, ...]:
         """Correlate physical collision clusters, free-space flight paths, and residual gravity rays into planets."""
+        exclusions = tuple(dict.fromkeys((*player_positions, *spawn_points)))
         if self._cached_planets is not None:
-            if not player_positions:
+            if not exclusions:
                 return self._cached_planets
             return tuple(
                 r for r in self._cached_planets
-                if all(math.hypot(r.x - p.x, r.y - p.y) > PLANET_PLAYER_CLEARANCE for p in player_positions)
+                if all(math.hypot(r.x - p.x, r.y - p.y) >= r.radius + PLANET_PLAYER_CLEARANCE for p in exclusions)
             )
 
         final_regions: list[PlanetRegion] = []
@@ -787,8 +1291,9 @@ class GravityField:
         # 1. Primary planets from physical impact clusters
         for cluster in self.impact_clusters:
             if any(
-                math.hypot(cluster.center_x - player.x, cluster.center_y - player.y) <= PLANET_PLAYER_CLEARANCE
-                for player in player_positions
+                math.hypot(cluster.center_x - player.x, cluster.center_y - player.y)
+                < cluster.radius + PLANET_PLAYER_CLEARANCE
+                for player in exclusions
             ):
                 continue
             cell_masses: list[float] = []
@@ -819,27 +1324,21 @@ class GravityField:
                                 if 600.0 <= m <= 7000.0:
                                     cell_masses.append(m)
                                     supporting_paths.update(sample.path_ids)
+            if not cluster.contacts and self.max_clear_radius(cluster.center_x, cluster.center_y) < 19.5:
+                continue
             est_r = cluster.radius
-            if cell_masses and len(cluster.contacts) < 3:
-                cell_masses.sort()
-                med_m = max(800.0, min(6400.0, cell_masses[len(cell_masses) // 2]))
-                cell_r = (10.0 * med_m) ** (1.0 / 3.0)
-                w_contact = min(0.85, 0.45 + 0.20 * len(cluster.contacts))
-                est_r = w_contact * cluster.radius + (1.0 - w_contact) * cell_r
-                clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
-                est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
-            elif len(cluster.contacts) < 3:
-                clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
+            clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
+            if len(cluster.contacts) < 3:
                 est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
             else:
-                est_r = max(20.0, min(40.0, est_r))
+                est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r + 0.5))))
             est_m = (est_r ** 3) / 10.0
-            if len(cluster.contacts) >= 3:
-                cluster.radius = est_r
-                cluster.mass = est_m
+            cluster.radius = est_r
+            cluster.mass = est_m
             near_spawn = any(
-                math.hypot(cluster.center_x - p.x, cluster.center_y - p.y) <= PLANET_PLAYER_CLEARANCE + 20.0
-                for p in player_positions
+                math.hypot(cluster.center_x - p.x, cluster.center_y - p.y)
+                <= cluster.radius + PLANET_PLAYER_CLEARANCE + 20.0
+                for p in exclusions
             )
             final_regions.append(
                 PlanetRegion(
@@ -867,7 +1366,7 @@ class GravityField:
         # 2. Secondary non-collided planets from RESIDUAL curvature rays (after subtracting known impact planets)
         sources: list[tuple[Point, float, float, float, set[int]]] = []
         for sample in self.cells.values():
-            if len(sample.path_ids) < 2 or sample.cached_consistency < 0.70:
+            if sample.cached_consistency < 0.60:
                 continue
             rax = sample.mean_ax
             ray = sample.mean_ay
@@ -889,10 +1388,10 @@ class GravityField:
         votes: dict[tuple[int, int], tuple[set[int], int, float, float]] = {}
         for source_index, (point, dx, dy, _, path_ids) in enumerate(sources):
             for other, ox, oy, _, other_paths in sources[source_index + 1 :]:
-                if len(path_ids | other_paths) < 3:
+                if len(path_ids | other_paths) < 2:
                     continue
                 denominator = dx * oy - dy * ox
-                if abs(denominator) < 0.25:
+                if abs(denominator) < 0.18:
                     continue
                 offset_x, offset_y = other.x - point.x, other.y - point.y
                 distance = (offset_x * oy - offset_y * ox) / denominator
@@ -905,13 +1404,13 @@ class GravityField:
                 if self.max_clear_radius(x, y) < 22.0:
                     continue
                 if any(
-                    math.hypot(x - existing.x, y - existing.y) < existing.radius + 55.0
+                    math.hypot(x - existing.x, y - existing.y) < existing.radius + 20.0
                     for existing in final_regions
                 ):
                     continue
                 if any(
-                    math.hypot(x - player.x, y - player.y) <= PLANET_PLAYER_CLEARANCE
-                    for player in player_positions
+                    math.hypot(x - player.x, y - player.y) < 24.0
+                    for player in exclusions
                 ):
                     continue
                 region = (math.floor(x / VOTE_BIN_SIZE), math.floor(y / VOTE_BIN_SIZE))
@@ -921,12 +1420,12 @@ class GravityField:
 
         candidates: list[PlanetRegion] = []
         for paths, intersections, x_total, y_total in votes.values():
-            if len(paths) < 3 or intersections < 3:
+            if len(paths) < 2 or intersections < 2:
                 continue
             xc = x_total / intersections
             yc = y_total / intersections
             clear_r = self.max_clear_radius(xc, yc)
-            if clear_r < 22.0:
+            if clear_r < 20.0:
                 continue
 
             # Verify nearby residual cells pull inward toward (xc, yc)
@@ -938,14 +1437,14 @@ class GravityField:
                 d = math.hypot(dx, dy)
                 if 20.0 < d < 170.0:
                     cos_align = (ux * dx + uy * dy) / d
-                    if cos_align >= 0.65:
+                    if cos_align >= 0.60:
                         m = mag * (d * d)
-                        if 700.0 <= m <= 6800.0:
+                        if 600.0 <= m <= 7200.0:
                             inward_masses.append(m)
-                    elif cos_align < -0.10:
+                    elif cos_align < -0.15:
                         outward_count += 1
 
-            if len(inward_masses) < 3 or len(inward_masses) <= outward_count * 2:
+            if len(inward_masses) < 2 or len(inward_masses) <= outward_count * 2:
                 continue
 
             inward_masses.sort()
@@ -954,9 +1453,11 @@ class GravityField:
             est_r = min(est_r, max(20.0, clear_r - 2.0))
             est_m = (est_r ** 3) / 10.0
             near_spawn = any(
-                math.hypot(xc - player.x, yc - player.y) <= PLANET_PLAYER_CLEARANCE + 20.0
-                for player in player_positions
+                math.hypot(xc - player.x, yc - player.y) <= est_r + PLANET_PLAYER_CLEARANCE + 20.0
+                for player in exclusions
             )
+            if any(math.hypot(xc - p.x, yc - p.y) < est_r + PLANET_PLAYER_CLEARANCE for p in exclusions):
+                continue
             candidates.append(PlanetRegion(xc, yc, len(paths), intersections, near_spawn, est_m, est_r))
 
         if len(final_regions) > 24:
