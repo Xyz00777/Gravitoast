@@ -60,6 +60,7 @@ NAME_GLITCH_ALPHABET: Final = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     "!@#$%^&*()-_=+[]{};:,.<>/?|~"
 )
+DUMMY_KEEPALIVE_INTERVAL: Final = 30.0
 
 _debug_log: str | None = None
 
@@ -92,6 +93,7 @@ class Options:
     min_slingshots: int = 0
     min_shot_interval: float | None = None
     remote_byte_rate: float | None = None
+    dummy: bool = False
 
 
 @dataclass(slots=True)
@@ -243,6 +245,27 @@ def animate_name(
             return
 
 
+def run_dummy(connection: socket.socket, name: str, keepalive_interval: float = DUMMY_KEEPALIVE_INTERVAL) -> None:
+    """Stay connected as a passive target: drain protocol traffic without planning or firing.
+
+    The server only pushes events, so draining keeps its send buffer clear. A rare
+    name update resets the server's idle timer; it is the least invasive valid
+    input and does not create a shot, request energy, or change game state.
+    """
+    keepalive_at = time.monotonic() + keepalive_interval
+    while True:
+        readable, _, _ = select.select([connection], [], [], 1.0)
+        if readable and not connection.recv(65536):
+            return
+        now = time.monotonic()
+        if now >= keepalive_at:
+            try:
+                connection.sendall(f"n {name}\n".encode())
+            except OSError:
+                return
+            keepalive_at = now + keepalive_interval
+
+
 def run(options: Options) -> None:
     global _debug_log
     if options.debug and _debug_log is None:
@@ -303,6 +326,10 @@ def run(options: Options) -> None:
         read_welcome(connection)
         send(b"b 9\n")
         while connection.recv(4, socket.MSG_PEEK) != b"\x01\x00\x00\x00": (time.sleep(0.001) if (pk := connection.recv(4, socket.MSG_PEEK)) and b"\x01\x00\x00\x00".startswith(pk) else connection.recv(1))
+        if options.dummy:
+            print("passive dummy mode: connected, draining updates, not firing", flush=True)
+            run_dummy(connection, options.name)
+            return
         if options.name_animation is not None or options.name_animation_frames is not None:
             interval = options.name_animation_interval or name_animation_interval(options.host, options.port)
             frames = name_animation_frames(options.name, options.name_animation, options.name_animation_frames)
@@ -806,6 +833,7 @@ def run(options: Options) -> None:
                                         engaged_target=last_target_pt,
                                         exhausted_targets=exhausted,
                                         crashed_angles=feedback.crashed_for_origin(pending_context.origin),
+                                        recent_trajectories=feedback.recent_trajectories(),
                                     )
                                     aiming_mode = "learned-field" if plan is not None and plan.learned_field else "exploration"
                             planning_ms = (time.monotonic() - planning_started) * 1000.0
@@ -868,6 +896,7 @@ def run(options: Options) -> None:
                                     plan.slingshots,
                                     plan.flight_frames,
                                 )
+                                feedback.record_shot(pending_context.origin, wire_angle, wire_speed)
                                 total_aim_ms = (time.monotonic() - planning_started) * 1000.0
                                 payload_text = (f"v {speed_text}\n" if last_sent_speed is None or abs(wire_speed - last_sent_speed) > 1e-6 else "") + f"{angle_text}\n"
                                 payload = payload_text.encode()
@@ -1022,6 +1051,11 @@ def main() -> None:
         help="steady outgoing byte budget in B/s for remote links; 0 disables byte pacing",
     )
     parser.add_argument(
+        "--dummy",
+        action="store_true",
+        help="passive target for accuracy trials: connect and receive updates but skip planning, shots, learning, and feedback",
+    )
+    parser.add_argument(
         "--animate-name",
         action="store_true",
         help="shorthand for --name-animation spinner",
@@ -1102,6 +1136,7 @@ def main() -> None:
                 args.min_slingshots,
                 args.min_shot_interval,
                 args.remote_byte_rate,
+                args.dummy,
             )
         )
     except ConnectionError as error:
