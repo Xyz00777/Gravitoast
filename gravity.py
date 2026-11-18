@@ -234,7 +234,7 @@ class GravityField:
                     r.radius * r.radius,
                     (
                         r.mass * min(1.0, r.supporting_paths / 4.0, r.ray_intersections / 6.0)
-                        if os.environ.get("NW_HIDDEN_ACCURACY") == "1" and not r.hits
+                        if os.environ.get("NW_HIDDEN_ACCURACY", "1") != "0" and not r.hits
                         else r.mass
                     ),
                 )
@@ -982,7 +982,7 @@ class GravityField:
                     else:
                         vux, vuy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (1.0, 0.0)
 
-                    ux, uy = vux, vuy
+                    ux, uy = (-dx / dmag, -dy / dmag) if dmag > 1e-6 else (vux, vuy)
                     est_r = 28.0
                     est_cx = end.x + est_r * ux
                     est_cy = end.y + est_r * uy
@@ -1169,7 +1169,6 @@ class GravityField:
                     clear_r = self.max_clear_radius(cx, cy)
                     if clear_r < 20.0 or est_r > d_peak - 1.5:
                         continue
-                    est_r = min(est_r, max(20.0, clear_r - 1.0))
                     if any(
                         math.hypot(cx - p.x, cy - p.y) < est_r + PLANET_PLAYER_CLEARANCE
                         for p in player_positions
@@ -1302,13 +1301,18 @@ class GravityField:
         regions = self.planet_regions(player_positions, spawn_points)
         result: list[tuple[float, float, float]] = []
         for region in regions:
+            confidence = 1.0
+            if os.environ.get("NW_HIDDEN_ACCURACY", "1") != "0" and not region.hits:
+                confidence = min(1.0, region.supporting_paths / 4.0, region.ray_intersections / 6.0)
+                if confidence < 0.25:
+                    continue
             margin = 6.0 if region.hits <= 1 else (4.5 if region.hits == 2 else 3.5)
-            r_obs = region.radius + margin
+            r_obs = (region.radius + margin) * confidence
             min_p_dist = min((math.hypot(region.x - p.x, region.y - p.y) for p in exclusions), default=math.inf)
             if min_p_dist < region.radius + PLANET_PLAYER_CLEARANCE:
                 continue
             if min_p_dist < r_obs + 2.0:
-                r_obs = max(region.radius, min_p_dist - 2.0)
+                r_obs = max(region.radius * confidence, min_p_dist - 2.0)
             result.append((region.x, region.y, r_obs))
         return tuple(result)
 
@@ -1368,11 +1372,7 @@ class GravityField:
             if not cluster.contacts and self.max_clear_radius(cluster.center_x, cluster.center_y) < 19.5:
                 continue
             est_r = cluster.radius
-            clear_r = self.max_clear_radius(cluster.center_x, cluster.center_y)
-            if len(cluster.contacts) < 3:
-                est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r))))
-            else:
-                est_r = max(20.0, min(40.0, min(est_r, max(20.0, clear_r + 0.5))))
+            est_r = max(20.0, min(40.0, est_r))
             est_m = (est_r ** 3) / 10.0
             cluster.radius = est_r
             cluster.mass = est_m
@@ -1426,7 +1426,7 @@ class GravityField:
             center = sample.position
             sources.append((center, rax / magnitude, ray / magnitude, magnitude, sample.path_ids))
 
-        votes: dict[tuple[int, int], tuple[set[int], int, float, float]] = {}
+        votes: dict[tuple[int, int], tuple[set[int], set[tuple[int, int]], float, float]] = {}
         for source_index, (point, dx, dy, _, path_ids) in enumerate(sources):
             for other, ox, oy, _, other_paths in sources[source_index + 1 :]:
                 if len(path_ids | other_paths) < 2:
@@ -1455,12 +1455,22 @@ class GravityField:
                 ):
                     continue
                 region = (math.floor(x / VOTE_BIN_SIZE), math.floor(y / VOTE_BIN_SIZE))
-                supporting_paths, intersections, x_total, y_total = votes.setdefault(region, (set(), 0, 0.0, 0.0))
+                supporting_paths, path_pairs, x_total, y_total = votes.setdefault(region, (set(), set(), 0.0, 0.0))
                 supporting_paths.update(path_ids | other_paths)
-                votes[region] = supporting_paths, intersections + 1, x_total + x, y_total + y
+                new_pairs = {
+                    (min(path_a, path_b), max(path_a, path_b))
+                    for path_a in path_ids
+                    for path_b in other_paths
+                    if path_a != path_b
+                }
+                new_pairs -= path_pairs
+                if new_pairs:
+                    path_pairs.update(new_pairs)
+                    votes[region] = supporting_paths, path_pairs, x_total + x, y_total + y
 
         candidates: list[PlanetRegion] = []
-        for paths, intersections, x_total, y_total in votes.values():
+        for paths, path_pairs, x_total, y_total in votes.values():
+            intersections = len(path_pairs)
             # Two independent paths are sufficient for a real low-hit planet, but
             # require several pairwise intersections to avoid one noisy crossing.
             if len(paths) < 2 or intersections < 3:
@@ -1493,7 +1503,6 @@ class GravityField:
             inward_masses.sort()
             est_m = max(800.0, min(6000.0, inward_masses[len(inward_masses) // 2]))
             est_r = max(20.0, min(40.0, (10.0 * est_m) ** (1.0 / 3.0)))
-            est_r = min(est_r, max(20.0, clear_r - 2.0))
             est_m = (est_r ** 3) / 10.0
             near_spawn = any(
                 math.hypot(xc - player.x, yc - player.y) <= est_r + PLANET_PLAYER_CLEARANCE + 20.0
