@@ -77,7 +77,7 @@ class HiddenRefinementRegressionTests(unittest.TestCase):
             max_steps: int,
             *_args: object,
         ) -> tuple[float, float, float, float]:
-            return 1.0, 1.0, 0.9, max_steps * dt
+            return 1.0, 1.0, 0.9, max_steps * dt, 0
 
         with (
             patch.object(strategy, "_FASTSIM", None),
@@ -113,7 +113,7 @@ class ExistingRefinementCharacterizationTests(unittest.TestCase):
             max_steps: int,
             *_args: object,
         ) -> tuple[float, float, float, float]:
-            return 1.0, 1.0, 0.9, max_steps * dt
+            return 1.0, 1.0, 0.9, max_steps * dt, 0
 
         with (
             patch.object(strategy, "_FASTSIM", None),

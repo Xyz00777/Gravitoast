@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from gravity import GravityField, Point
 from visible_refinement import (
@@ -28,6 +28,8 @@ from visible_refinement import (
 )
 
 SHOT_SPEEDS: Final = (5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0)
+_HiddenCandidate = TypeVar("_HiddenCandidate")
+_ClearanceCandidate = TypeVar("_ClearanceCandidate")
 BATTLEFIELD_W: Final = math.sqrt(2_000_000.0 * 16.0 / 9.0)
 BATTLEFIELD_H: Final = math.sqrt(2_000_000.0 * 9.0 / 16.0)
 ARENA_MARGIN: Final = 500.0
@@ -41,6 +43,40 @@ _WINDOW_BRACKET_OFFSETS: Final[tuple[float, ...]] = (
     0.015, 0.035, 0.07, 0.12, 0.20, 0.32, 0.48, 0.70,
 )
 LEARNED_MIN_CONFIDENCE: Final = 0.65
+
+
+def _rank_hidden_hit_robustness(
+    candidates: tuple[tuple[_HiddenCandidate, tuple[bool, float, float, float, int, int, float], float | None], ...],
+) -> tuple[tuple[_HiddenCandidate, tuple[bool, float, float, float, int, int, float], float | None], ...]:
+    if os.environ.get("NW_HIDDEN_HIT_ROBUST") == "1":
+        return tuple(sorted(candidates, key=lambda candidate: (candidate[1], candidate[2] is None, candidate[2] or 0.0)))
+    return tuple(sorted(candidates, key=lambda candidate: candidate[1]))
+
+
+def _rank_hidden_clearance(
+    candidates: tuple[tuple[_ClearanceCandidate, bool, float, float, float, float], ...],
+) -> tuple[tuple[_ClearanceCandidate, bool, float, float, float, float], ...]:
+    """Rank hidden candidates, optionally rewarding clearance for confident hits."""
+    if os.environ.get("NW_HIDDEN_CLEARANCE_RANK") != "1":
+        return tuple(sorted(candidates, key=lambda candidate: (not candidate[1], candidate[4])))
+    return tuple(sorted(
+        candidates,
+        key=lambda candidate: (
+            not candidate[1],
+            _clearance_adjusted_cost(candidate[4], candidate[2], candidate[3], candidate[5]),
+        ),
+    ))
+
+
+def _clearance_adjusted_cost(cost: float, miss: float, confidence: float, clearance: float) -> float:
+    if (
+        os.environ.get("NW_HIDDEN_CLEARANCE_RANK") == "1"
+        and miss <= PLAYER_RADIUS
+        and confidence >= 0.30
+        and clearance < 1e29
+    ):
+        return cost - 0.01 * min(max(clearance, 0.0), 120.0)
+    return cost
 
 SLINGSHOT_FLYBY_MARGIN: Final = 65.0
 SLINGSHOT_MIN_SWEEP: Final = 0.85  # ~48.7 degrees around planet center
@@ -104,6 +140,7 @@ typedef struct {
     double signed_miss;
     double confidence;
     double flight_frames;
+    double min_planet_clearance;
     int target_index;
     int slingshots;
     int max_slingshots;
@@ -941,14 +978,15 @@ static void gravity_quad_accel_impl(__m256d x, __m256d y,
 }
 #endif
 
-static inline int update_slingshots(double rx, double ry, double sdx, double sdy,
+static inline int update_slingshots(double r0x, double r0y, double r1x, double r1y,
+                                    double sdx, double sdy,
                                     double d2, double dx, double dy, double mass,
                                     double vx, double vy, double dt, double v_sq,
                                     double* swept, double* bent, int* approached) {
-    double radial_dot = rx * sdx + ry * sdy;
+    double radial_dot = r1x * sdx + r1y * sdy;
     if (radial_dot < 0.0) *approached = 1;
     if (!*approached) return 0;
-    *swept += (rx * sdy - ry * sdx) / d2;
+    *swept += fabs(atan2(r0x * r1y - r0y * r1x, r0x * r1x + r0y * r1y));
     double inv_d = 1.0 / sqrt(fmax(d2, 1e-6));
     double f = mass * inv_d * inv_d * inv_d;
     double pax = dx * f, pay = dy * f;
@@ -2624,6 +2662,7 @@ void eval_hidden_batch(
         double best_sq = 1e30;
         double best_signed = 1e30;
         double best_conf = 0.0;
+        double min_planet_clearance = 1e30;
         double conf_total = 0.0;
         int best_target = 0;
         int best_step = 1;
@@ -2633,6 +2672,11 @@ void eval_hidden_batch(
             conf_total += c;
             double nx = x + vx * dt + ax * dt_sq_half;
             double ny = y + vy * dt + ay * dt_sq_half;
+            for (int p = 0; p < n_planets; ++p) {
+                double pdx = nx - l_px[p], pdy = ny - l_py[p];
+                double clearance = sqrt(pdx*pdx + pdy*pdy) - sqrt(l_pr_sq[p]);
+                if (clearance < min_planet_clearance) min_planet_clearance = clearance;
+            }
             double sdx = nx - x, sdy = ny - y;
             double abs_dx = sdx < 0.0 ? -sdx : sdx;
             double abs_dy = sdy < 0.0 ? -sdy : sdy;
@@ -2689,9 +2733,15 @@ void eval_hidden_batch(
                     if (completed[i]) continue;
                     double dx = l_px[i] - nx, dy = l_py[i] - ny;
                     double d2 = dx*dx + dy*dy;
-                    if (d2 <= flyby_r_sq[i] && d2 > l_pr_sq[i]) {
-                        double rx = -dx, ry = -dy;
-                        if (update_slingshots(rx, ry, sdx, sdy, d2, dx, dy, l_pm[i], vx, vy, dt, v_sq,
+                    double r0x = x - l_px[i], r0y = y - l_py[i];
+                    double segment_sq = sdx*sdx + sdy*sdy;
+                    double fraction = segment_sq > 0.0 ? -((x - l_px[i]) * sdx + (y - l_py[i]) * sdy) / segment_sq : 1.0;
+                    fraction = fmin(1.0, fmax(0.0, fraction));
+                    double rx = x + fraction * sdx - l_px[i], ry = y + fraction * sdy - l_py[i];
+                    double closest_d2 = rx*rx + ry*ry;
+                    if (closest_d2 <= flyby_r_sq[i] && closest_d2 > l_pr_sq[i]) {
+                        if (update_slingshots(r0x, r0y, nx - l_px[i], ny - l_py[i], sdx, sdy,
+                                              d2, dx, dy, l_pm[i], vx, vy, dt, v_sq,
                                               &swept[i], &bent[i], &approached[i])) {
                             completed[i] = 1;
                             slingshots++;
@@ -2799,6 +2849,7 @@ void eval_hidden_batch(
         results[a].signed_miss = best_signed;
         results[a].confidence = best_sq < 1e29 ? best_conf : 0.0;
         results[a].flight_frames = best_step * dt;
+        results[a].min_planet_clearance = min_planet_clearance;
         results[a].target_index = best_target;
         results[a].slingshots = best_slingshots;
         results[a].max_slingshots = slingshots;
@@ -2813,6 +2864,7 @@ class _CEvalResult(ctypes.Structure):
         ("signed_miss", ctypes.c_double),
         ("confidence", ctypes.c_double),
         ("flight_frames", ctypes.c_double),
+        ("min_planet_clearance", ctypes.c_double),
         ("target_index", ctypes.c_int),
         ("slingshots", ctypes.c_int),
         ("max_slingshots", ctypes.c_int),
@@ -2940,7 +2992,7 @@ def _verify_hidden_wire_window(
 ) -> tuple[EvaluationInput, EvaluationResult] | None:
     if any(candidate.min_slingshots > 0 for candidate in finalists):
         return None
-    for candidate in finalists[:2]:
+    for candidate in finalists[:6]:
         wire_angle = _wire_angle_4dp(candidate.angle)
         wire_candidate = EvaluationInput(
             wire_angle, candidate.speed, candidate.target, candidate.min_slingshots,
@@ -3031,21 +3083,27 @@ def count_path_slingshots(
             dx = px - p1.x
             dy = py - p1.y
             d2 = dx * dx + dy * dy
-            if pr_sq < d2 <= fly_sq:
-                rx, ry = -dx, -dy
-                radial_dot = rx * sdx + ry * sdy
+            seg_sq = sdx * sdx + sdy * sdy
+            projection = ((px - p0.x) * sdx + (py - p0.y) * sdy) / seg_sq
+            fraction = 0.0 if projection <= 0.0 else (1.0 if projection >= 1.0 else projection)
+            rx = p0.x + fraction * sdx - px
+            ry = p0.y + fraction * sdy - py
+            closest_sq = rx * rx + ry * ry
+            if pr_sq < closest_sq <= fly_sq:
+                radial_dot = -dx * sdx - dy * sdy
                 if radial_dot < 0.0:
                     approached[i] = True
                 if approached[i]:
-                    d_theta = (rx * sdy - ry * sdx) / d2
-                    swept[i] += d_theta
+                    r0x, r0y = p0.x - px, p0.y - py
+                    swept[i] += abs(math.atan2(r0x * (-dy) - r0y * (-dx), r0x * (-dx) + r0y * (-dy)))
                     inv_d = 1.0 / math.sqrt(d2)
                     f = pm * inv_d * inv_d * inv_d
                     pax, pay = dx * f, dy * f
+                    # Displacement is the one-frame velocity proxy, so dt cancels from this bend measure.
                     d_psi = abs(sdx * pay - sdy * pax) / v_sq
                     bent[i] += d_psi
-                    if (abs(swept[i]) >= SLINGSHOT_MIN_SWEEP and bent[i] >= SLINGSHOT_MIN_BEND and radial_dot > 0.0) or (
-                        abs(swept[i]) >= SLINGSHOT_DEEP_SWEEP and bent[i] >= SLINGSHOT_DEEP_BEND
+                    if (swept[i] >= SLINGSHOT_MIN_SWEEP and bent[i] >= SLINGSHOT_MIN_BEND and radial_dot > 0.0) or (
+                        swept[i] >= SLINGSHOT_DEEP_SWEEP and bent[i] >= SLINGSHOT_DEEP_BEND
                     ):
                         completed[i] = True
                         slingshots += 1
@@ -3285,9 +3343,10 @@ def _exploration_shot(
                 if clear and gravity is not None and (gravity.paths_seen > 0 or sim_obstacles or min_slingshots > 0):
                     # Verify trajectory does not crash into an obstacle or hit an enemy before min_slingshots
                     check_ctx = AimContext(context.origin, context.enemies, context.shot_number, 0)
-                    miss0, _, _, _ = _trajectory_score(
+                    score = _trajectory_score(
                         ShotTrajectory(check_ctx, speed), cand_angle, gravity, sim_obstacles, enemy_coords, max_steps=200
                     )
+                    miss0 = score[0]
                     if math.isinf(miss0):
                         clear = False
                         min_obstacle_clearance = min(min_obstacle_clearance, -10.0)
@@ -3390,7 +3449,7 @@ def _trajectory_score(
     enemy_coords: tuple[tuple[float, float], ...] = (),
     max_steps: int | None = None,
     exact: bool = False,
-) -> tuple[float, float, int, int]:
+) -> tuple[float, float, int, int, float]:
     """Score target proximity, observation confidence, obstacle avoidance, and slingshot count."""
     context = trajectory.context
     min_slingshots = context.min_slingshots
@@ -3448,7 +3507,7 @@ def _trajectory_score(
         )
         r0 = res_arr[0]
         miss = math.inf if r0.miss >= 1e29 else r0.miss
-        return miss, r0.confidence, max(1, round(r0.flight_frames / dt)), r0.target_index
+        return miss, r0.confidence, max(1, round(r0.flight_frames / dt)), r0.target_index, r0.min_planet_clearance
 
     # Pure-Python fallback
     rad = math.radians(angle)
@@ -3458,6 +3517,7 @@ def _trajectory_score(
     target_index = 0
     best_step = 1
     best_conf = 0.0
+    min_planet_clearance = 1e30
     confidence_total = 0.0
     left_source = False
     x, y = origin_x, origin_y
@@ -3524,6 +3584,8 @@ def _trajectory_score(
         confidence_total += c
         nx = x + vx * dt + ax * dt_sq_half
         ny = y + vy * dt + ay * dt_sq_half
+        for cx, cy, radius_sq, _ in planets:
+            min_planet_clearance = min(min_planet_clearance, math.hypot(nx - cx, ny - cy) - _sqrt(radius_sq))
         dx = nx - x
         dy = ny - y
         abs_dx = -dx if dx < 0.0 else dx
@@ -3550,10 +3612,10 @@ def _trajectory_score(
                 ex, ey = enemy_coords[target_index]
                 passed_dot = (nx - ex) * vx + (ny - ey) * vy
                 if best_sq <= PLAYER_RADIUS_SQ and slingshots >= min_slingshots:
-                    return _sqrt(best_sq), best_conf, best_step, target_index
+                    return _sqrt(best_sq), best_conf, best_step, target_index, min_planet_clearance
                 if best_sq <= 225.0 and passed_dot > 0.0 and slingshots >= min_slingshots:
-                    return _sqrt(best_sq), best_conf, best_step, target_index
-                return math.inf, 0.0, step + 1, target_index
+                    return _sqrt(best_sq), best_conf, best_step, target_index, min_planet_clearance
+                return math.inf, 0.0, step + 1, target_index, min_planet_clearance
             if d_obs_sq <= (oradius + 3.0) ** 2:
                 c *= 0.70
 
@@ -3563,18 +3625,26 @@ def _trajectory_score(
             pdx = cx - nx
             pdy = cy - ny
             d_sq = pdx * pdx + pdy * pdy
-            if r_sq < d_sq <= flyby_r_sq[i]:
-                rx, ry = -pdx, -pdy
-                radial_dot = rx * dx + ry * dy
+            if seg_len_sq == 0.0:
+                frac = 1.0
+            else:
+                projection = ((cx - x) * dx + (cy - y) * dy) / seg_len_sq
+                frac = 0.0 if projection <= 0.0 else (1.0 if projection >= 1.0 else projection)
+            rx = x + frac * dx - cx
+            ry = y + frac * dy - cy
+            closest_sq = rx * rx + ry * ry
+            if r_sq < closest_sq <= flyby_r_sq[i]:
+                r0x, r0y = x - cx, y - cy
+                radial_dot = -pdx * dx - pdy * dy
                 if radial_dot < 0.0:
                     approached[i] = True
                 if approached[i]:
-                    swept[i] += (rx * dy - ry * dx) / d_sq
+                    swept[i] += abs(math.atan2(r0x * (-pdy) - r0y * (-pdx), r0x * (-pdx) + r0y * (-pdy)))
                     f = m / (d_sq * _sqrt(d_sq))
                     pax, pay = pdx * f, pdy * f
                     bent[i] += abs(vx * pay - vy * pax) * dt / v_sq
-                    if (abs(swept[i]) >= SLINGSHOT_MIN_SWEEP and bent[i] >= SLINGSHOT_MIN_BEND and radial_dot > 0.0) or (
-                        abs(swept[i]) >= SLINGSHOT_DEEP_SWEEP and bent[i] >= SLINGSHOT_DEEP_BEND
+                    if (swept[i] >= SLINGSHOT_MIN_SWEEP and bent[i] >= SLINGSHOT_MIN_BEND and radial_dot > 0.0) or (
+                        swept[i] >= SLINGSHOT_DEEP_SWEEP and bent[i] >= SLINGSHOT_DEEP_BEND
                     ):
                         completed[i] = True
                         slingshots += 1
@@ -3590,7 +3660,7 @@ def _trajectory_score(
                     frac = 0.0 if u <= 0.0 else (1.0 if u >= 1.0 else u)
                     d_sq = (x + frac * dx - ex) ** 2 + (y + frac * dy - ey) ** 2
                 if d_sq <= EARLY_HIT_RADIUS_SQ:
-                    return math.inf, 0.0, step + 1, target_index
+                    return math.inf, 0.0, step + 1, target_index, min_planet_clearance
         else:
             for idx, (ex, ey) in enumerate(enemy_coords):
                 if step > max_enemy_steps[idx]:
@@ -3611,7 +3681,7 @@ def _trajectory_score(
                     best_conf = confidence_total / best_step
 
             if best_sq <= PLAYER_RADIUS_SQ and best_step <= step:
-                return _sqrt(best_sq), best_conf, best_step, target_index
+                return _sqrt(best_sq), best_conf, best_step, target_index, min_planet_clearance
 
         k_nx = int(nx * 0.05) if nx >= 0.0 else _floor(nx * 0.05)
         k_ny = int(ny * 0.05) if ny >= 0.0 else _floor(ny * 0.05)
@@ -3644,15 +3714,15 @@ def _trajectory_score(
         x, y = nx, ny
         src_dist_sq = (x - origin_x) ** 2 + (y - origin_y) ** 2
         if left_source and src_dist_sq <= PLAYER_RADIUS_SQ:
-            return math.inf, 0.0, step + 1, target_index
+            return math.inf, 0.0, step + 1, target_index, min_planet_clearance
         left_source |= src_dist_sq > 25.0
         if x < arena_xmin or x > arena_xmax or y < arena_ymin or y > arena_ymax:
             break
 
-    return _sqrt(best_sq), best_conf if best_sq < math.inf else 0.0, best_step, target_index
+    return _sqrt(best_sq), best_conf if best_sq < math.inf else 0.0, best_step, target_index, min_planet_clearance
 
 
-def _single_target_eval(
+def _single_target_eval_clearance(
     origin_x: float,
     origin_y: float,
     ex: float,
@@ -3665,8 +3735,8 @@ def _single_target_eval(
     obstacle_data: tuple[tuple[float, float, float, float], ...],
     min_slingshots: int = 0,
     all_enemies: tuple[tuple[float, float], ...] = (),
-) -> tuple[float, float, float, float]:
-    """Exact continuous-gravity trajectory evaluation returning (signed_miss, abs_miss, confidence, flight_time)."""
+) -> tuple[float, float, float, float, int, float]:
+    """Evaluate exact trajectory with its sampled minimum planet clearance."""
     if _FASTSIM is not None:
         np, px, py, pr_sq, pm = _sync_hidden_grid_c(gravity)
         no = len(obstacle_data)
@@ -3710,21 +3780,43 @@ def _single_target_eval(
             res_arr,
         )
         r0 = res_arr[0]
-        if r0.miss >= 1e29 or enemy_coords[r0.target_index] != (ex, ey):
-            return math.inf, math.inf, 0.0, r0.flight_frames
-        return r0.signed_miss, r0.miss, r0.confidence, r0.flight_frames
+        if r0.miss >= 1e29:
+            return math.inf, math.inf, 0.0, r0.flight_frames, r0.target_index, r0.min_planet_clearance
+        return r0.signed_miss, r0.miss, r0.confidence, r0.flight_frames, r0.target_index, r0.min_planet_clearance
 
     # Pure-Python fallback
     fallback_enemies = all_enemies or ((ex, ey),)
     ctx = AimContext(Point(origin_x, origin_y), tuple(Point(enemy[0], enemy[1]) for enemy in fallback_enemies), 0, min_slingshots)
-    miss, conf, steps, target_index = _trajectory_score(
+    score = _trajectory_score(
         ShotTrajectory(ctx, speed, dt), angle, gravity, obstacle_data, fallback_enemies, max_steps=max_steps, exact=True
     )
-    if math.isinf(miss) or fallback_enemies[target_index] != (ex, ey):
-        return math.inf, math.inf, 0.0, steps * dt
+    miss, conf, steps, target_index = score[:4]
+    clearance = score[4] if len(score) > 4 else 1e30
+    if math.isinf(miss):
+        return math.inf, math.inf, 0.0, steps * dt, target_index, clearance
     bearing = math.degrees(math.atan2(origin_y - ey, ex - origin_x))
     sign = 1.0 if ((angle - bearing + 180.0) % 360.0 - 180.0) >= 0.0 else -1.0
-    return sign * miss, miss, conf, steps * dt
+    return sign * miss, miss, conf, steps * dt, target_index, clearance
+
+
+def _single_target_eval(
+    origin_x: float,
+    origin_y: float,
+    ex: float,
+    ey: float,
+    speed: float,
+    angle: float,
+    dt: float,
+    max_steps: int,
+    gravity: GravityField,
+    obstacle_data: tuple[tuple[float, float, float, float], ...],
+    min_slingshots: int = 0,
+    all_enemies: tuple[tuple[float, float], ...] = (),
+) -> tuple[float, float, float, float, int]:
+    """Evaluate a target while preserving the five-value compatibility result."""
+    return _single_target_eval_clearance(
+        origin_x, origin_y, ex, ey, speed, angle, dt, max_steps, gravity, obstacle_data, min_slingshots, all_enemies
+    )[:5]
 
 
 def _is_recent_route(
@@ -3758,6 +3850,7 @@ def choose_hidden_shot(
     collect_alternates = alternate_plans is not None
     if alternate_plans is not None:
         alternate_plans.clear()
+    hit_robustness_enabled = os.environ.get("NW_HIDDEN_HIT_ROBUST") == "1"
     min_slingshots = context.min_slingshots
     speeds = (
         affordable_speed_tiers(energy, min_slingshots=min_slingshots)
@@ -3860,13 +3953,21 @@ def choose_hidden_shot(
                     selected_plan.flight_frames,
                 )
     planets_tuple = gravity.planet_tuple()
-    if min_slingshots > 0 or (gravity.paths_seen == 0 and not obstacles):
+    if gravity.paths_seen == 0 and not obstacles:
         return _exploration_shot(
             context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories,
             rank_warm_probes=collect_alternates,
         )
 
-    obstacle_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
+    try:
+        clearance_extra = max(0.0, float(os.environ.get("NW_HIDDEN_CLEARANCE", "8")))
+    except ValueError:
+        clearance_extra = 0.0
+    obstacle_data = tuple(
+        (ox, oy, radius, radius * radius)
+        for ox, oy, oradius in obstacles
+        for radius in (oradius + clearance_extra,)
+    )
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
     origin_x, origin_y = context.origin.x, context.origin.y
     distances = [math.hypot(e.x - origin_x, e.y - origin_y) for e in context.enemies]
@@ -3980,9 +4081,10 @@ def choose_hidden_shot(
             for angle in candidates:
                 if any(abs((angle - bang + 180.0) % 360.0 - 180.0) <= 1.5 for bang in blocked_for_speed):
                     continue
-                miss, confidence, steps, target_index = _trajectory_score(
+                score = _trajectory_score(
                     trajectory, angle, gravity, obstacle_data, enemy_coords, max_steps=max_steps, exact=False
                 )
+                miss, confidence, steps, target_index = score[:4]
                 if math.isinf(miss):
                     continue
                 if speed < 10.0 and obstacles and miss > 16.0:
@@ -4093,9 +4195,11 @@ def choose_hidden_shot(
                 candidate = cand_unwrapped % 360.0
                 if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.2 for bang in blocked_for_speed):
                     continue
-                s_miss, a_miss, certainty, flight = _single_target_eval(
+                s_miss, a_miss, certainty, flight, actual_index = _single_target_eval(
                     origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, s2_dt, refine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
                 )
+                if 0 <= actual_index < len(context.enemies) and actual_index != index and a_miss <= PLAYER_RADIUS and alternate_plans is not None:
+                    alternate_plans.append(ShotPlan(candidate, speed, True, context.enemies[actual_index], coarse_slingshots, flight))
                 if math.isinf(a_miss):
                     continue
                 samples_s2.append((cand_unwrapped, s_miss))
@@ -4128,6 +4232,7 @@ def choose_hidden_shot(
     best_overall: tuple[bool, float, float, float, int, int] | None = None
     hidden_wire_finalists: list[tuple[float, EvaluationInput]] = []
     refined_alternates: list[tuple[tuple[bool, float, float, float, int, int, float], ShotPlan]] = []
+    refined_robustness: dict[tuple[bool, float, float, float, int, int, float], tuple[bool, float]] = {}
     for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:6]:
         if best_overall is not None and not best_overall[0] and not collect_alternates:
             break
@@ -4145,7 +4250,7 @@ def choose_hidden_shot(
 
         samples_s2.sort(key=lambda pair: abs(pair[1]))
         center_ang = samples_s2[0][0]
-        fine_samples: list[tuple[float, float, float, float]] = []
+        fine_samples: list[tuple[float, float, float, float, float]] = []
         fine_bracket_samples: list[tuple[float, float | None]] = []
 
         if _FASTSIM is not None:
@@ -4207,7 +4312,7 @@ def choose_hidden_shot(
                     )
                     fine_bracket_samples.append((cand_u, rk.signed_miss if eligible else None))
                     if eligible:
-                        fine_samples.append((cand_u, rk.signed_miss, rk.confidence, rk.flight_frames))
+                        fine_samples.append((cand_u, rk.signed_miss, rk.confidence, rk.flight_frames, rk.min_planet_clearance))
         else:
             for fine_off in (0.0, -0.12, 0.12, -0.25, 0.25):
                 cand_unwrapped = center_ang + fine_off
@@ -4215,12 +4320,20 @@ def choose_hidden_shot(
                 if any(abs((candidate - bang + 180.0) % 360.0 - 180.0) <= 1.0 for bang in blocked_for_speed):
                     fine_bracket_samples.append((cand_unwrapped, None))
                     continue
-                s_m, a_m, cert, flight = _single_target_eval(
-                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
-                )
+                if os.environ.get("NW_HIDDEN_CLEARANCE_RANK") == "1":
+                    s_m, a_m, cert, flight, actual_index, clearance = _single_target_eval_clearance(
+                        origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
+                    )
+                else:
+                    s_m, a_m, cert, flight, actual_index = _single_target_eval(
+                        origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
+                    )
+                    clearance = 0.0
+                if 0 <= actual_index < len(context.enemies) and actual_index != index and a_m <= PLAYER_RADIUS and alternate_plans is not None:
+                    alternate_plans.append(ShotPlan(candidate, speed, True, context.enemies[actual_index], s2_slingshots, flight))
                 if math.isfinite(s_m) and math.isfinite(a_m):
                     fine_bracket_samples.append((cand_unwrapped, s_m))
-                    fine_samples.append((cand_unwrapped, s_m, cert, flight))
+                    fine_samples.append((cand_unwrapped, s_m, cert, flight, clearance))
                 else:
                     fine_bracket_samples.append((cand_unwrapped, None))
 
@@ -4246,14 +4359,22 @@ def choose_hidden_shot(
                 if blocked:
                     fine_bracket_samples.append((next_ang, None))
                     continue
-                s_m, a_m, cert, flight = _single_target_eval(
-                    origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
-                )
+                if os.environ.get("NW_HIDDEN_CLEARANCE_RANK") == "1":
+                    s_m, a_m, cert, flight, actual_index, clearance = _single_target_eval_clearance(
+                        origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
+                    )
+                else:
+                    s_m, a_m, cert, flight, actual_index = _single_target_eval(
+                        origin_x, origin_y, target_pt.x, target_pt.y, speed, candidate, fine_dt, fine_steps, gravity, obstacle_data, min_slingshots, enemy_coords
+                    )
+                    clearance = 0.0
+                if 0 <= actual_index < len(context.enemies) and actual_index != index and a_m <= PLAYER_RADIUS and alternate_plans is not None:
+                    alternate_plans.append(ShotPlan(candidate, speed, True, context.enemies[actual_index], s2_slingshots, flight))
                 evaluations += 1
                 eligible = math.isfinite(s_m) and math.isfinite(a_m)
                 fine_bracket_samples.append((next_ang, s_m if eligible else None))
                 if eligible:
-                    fine_samples.append((next_ang, s_m, cert, flight))
+                    fine_samples.append((next_ang, s_m, cert, flight, clearance))
                     if abs(s_m) < best_miss_before:
                         made_progress = True
                         break
@@ -4262,12 +4383,13 @@ def choose_hidden_shot(
 
         if fine_samples:
             fine_samples.sort(key=lambda item: abs(item[1]))
-            best_ang_u, best_sm, best_cert, best_flight = fine_samples[0]
+            best_ang_u, best_sm, best_cert, best_flight, best_clearance = fine_samples[0]
             best_miss = abs(best_sm)
             best_ang = best_ang_u % 360.0
         else:
             best_miss = a_miss
             best_ang = center_ang % 360.0
+            best_clearance = 0.0
 
         spd_scale = 18.0 / max(10.0, speed)
         unc = 18.0 * (1.0 - best_cert) * spd_scale
@@ -4280,11 +4402,39 @@ def choose_hidden_shot(
             + best_flight * (0.015 if min_slingshots > 0 else 0.07)
             - engagement_bonus
         )
+        cost = _clearance_adjusted_cost(cost, best_miss, best_cert, best_clearance)
         cand_tuple = (best_miss > PLAYER_RADIUS or best_cert < 0.30, cost, speed, best_ang, index, s2_slingshots, best_flight)
+        neighbor_robust = False
+        worst_neighbor_miss = math.inf
+        if hit_robustness_enabled and math.isfinite(best_miss) and best_miss <= PLAYER_RADIUS:
+            neighbor_results = tuple(
+                _single_target_eval(
+                    origin_x,
+                    origin_y,
+                    target_pt.x,
+                    target_pt.y,
+                    speed,
+                    (best_ang + offset) % 360.0,
+                    fine_dt,
+                    fine_steps,
+                    gravity,
+                    obstacle_data,
+                    min_slingshots,
+                    enemy_coords,
+                )
+                for offset in (-0.05, 0.05)
+            )
+            neighbor_misses = tuple(result[1] for result in neighbor_results)
+            neighbor_robust = all(
+                math.isfinite(result[1]) and result[1] <= PLAYER_RADIUS and result[4] == index
+                for result in neighbor_results
+            )
+            worst_neighbor_miss = max(neighbor_misses)
+        refined_robustness[cand_tuple] = (neighbor_robust, worst_neighbor_miss)
         refined_alternates.append((cand_tuple, ShotPlan(
             best_ang, speed, True, target_pt, s2_slingshots, best_flight,
         )))
-        if not cand_tuple[0]:
+        if best_miss <= 12.0 and best_cert >= 0.20:
             hidden_wire_finalists.append((cost, EvaluationInput(
                 best_ang,
                 speed,
@@ -4292,8 +4442,15 @@ def choose_hidden_shot(
                 min_slingshots,
                 max(120, _planning_frames(ShotTrajectory(context, speed)), math.ceil(best_flight + 30.0)),
             )))
-        if best_overall is None or cand_tuple < best_overall:
+        if best_overall is None:
             best_overall = cand_tuple
+        else:
+            current = refined_robustness[best_overall]
+            selected, _, _ = _rank_hidden_hit_robustness((
+                (best_overall, best_overall, current[1] if current[0] else None),
+                (cand_tuple, cand_tuple, worst_neighbor_miss if neighbor_robust else None),
+            ))[0]
+            best_overall = selected
 
     if alternate_plans is not None:
         alternate_plans.extend(
@@ -4306,12 +4463,12 @@ def choose_hidden_shot(
     _, _, speed, angle, index, final_slingshots, final_flight = best_overall
     if hidden_wire_finalists:
         finalists_wire = tuple(
-            candidate for _, candidate in sorted(hidden_wire_finalists, key=lambda item: item[0])[:2]
+            candidate for _, candidate in sorted(hidden_wire_finalists, key=lambda item: item[0])[:6]
         )
 
         def evaluate_hidden_wire(candidate: EvaluationInput) -> EvaluationResult:
             target = Point(*candidate.target)
-            signed_miss, miss, confidence, flight = _single_target_eval(
+            signed_miss, miss, confidence, flight, _ = _single_target_eval(
                 origin_x,
                 origin_y,
                 target.x,
@@ -4557,14 +4714,14 @@ def simulate_live_shot(
             ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
             ctypes.c_int(ne), ex, ey, ctypes.c_int(-1), ctypes.c_int(1),
             (ctypes.c_double * 1)(angle % 360.0), ctypes.c_double(speed), ctypes.c_double(0.04),
-            ctypes.c_double(1500.0), ctypes.c_int(0), ctypes.c_int(0), result,
+            ctypes.c_double(1999.0), ctypes.c_int(0), ctypes.c_int(0), result,
         )
         r = result[0]
         if r.miss >= 1e20 or r.target_index < 0 or r.target_index >= ne or r.miss > PLAYER_RADIUS:
             return -1, math.inf, 0.0
         return r.target_index, r.miss, r.flight_frames
     context = AimContext(Point(ox, oy), enemies, 0, 0)
-    miss, flight, target = _known_trajectory_score(ShotTrajectory(context, speed, 0.04, 1500.0), angle, planets)
+    miss, flight, target = _known_trajectory_score(ShotTrajectory(context, speed, 0.04, 1999.0), angle, planets)
     if miss >= 1e20 or miss > PLAYER_RADIUS or target < 0 or target >= len(enemies):
         return -1, math.inf, 0.0
     return target, miss, flight

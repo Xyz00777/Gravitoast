@@ -9,7 +9,7 @@ from gravity import Point
 
 class TestLiveHorizon(unittest.TestCase):
     def test_horizon_converts_frames_to_substeps(self) -> None:
-        self.assertEqual(1500.0 / 0.04, 37500.0)
+        self.assertEqual(1999.0 / 0.04, 49975.0)
 
     def test_distant_target_is_reached_on_each_backend(self) -> None:
         for backend in ("native", "python"):
@@ -54,5 +54,5 @@ class TestLiveHorizon(unittest.TestCase):
             strategy.simulate_live_shot(0.0, 0.0, 0.0, 10.0, (), (Point(1000.0, 0.0),))
             trajectory = score.call_args.args[0]
 
-        self.assertEqual(native_args[16].value, 1500.0)
-        self.assertEqual(trajectory.max_frames, 1500.0)
+        self.assertEqual(native_args[16].value, 1999.0)
+        self.assertEqual(trajectory.max_frames, 1999.0)
