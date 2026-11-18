@@ -171,6 +171,10 @@ class AimFeedback:
         self.best_outcome.clear()
         self.engage_stall.clear()
 
+    def clear_recent_shots(self) -> None:
+        """Discard launch trajectories when the current round ends."""
+        self.recent_shots.clear()
+
     def discard_position(self, position: Point) -> None:
         def keep(key: ShotKey) -> bool:
             return key.origin != position and key.target != position
@@ -348,7 +352,7 @@ class AimFeedback:
 
         obs_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
         max_steps = min(30000 if min_slingshots > 0 else 16000, max(2250 + min_slingshots * 6250, int((1.55 * lever / key.speed + 20.0) * 25.0)))
-        s0, a0, _, _ = _single_target_eval(
+        s0, a0, _, _, _ = _single_target_eval(
             key.origin.x, key.origin.y, key.target.x, key.target.y,
             key.speed, base_angle % 360.0, 0.04, max_steps, gravity, obs_data, min_slingshots,
         )
@@ -356,7 +360,7 @@ class AimFeedback:
             return 0.35 * step0 if min_slingshots > 0 else step0
 
         probe = (0.04 if real_signed_miss > 0.0 else -0.04) if min_slingshots > 0 else step0
-        s1, a1, _, _ = _single_target_eval(
+        s1, a1, _, _, _ = _single_target_eval(
             key.origin.x, key.origin.y, key.target.x, key.target.y,
             key.speed, (base_angle + probe) % 360.0, 0.04, max_steps, gravity, obs_data, min_slingshots,
         )
@@ -365,7 +369,7 @@ class AimFeedback:
             if abs(ds) >= 0.05:
                 step1 = -0.90 * real_signed_miss * (probe / ds)
                 step1 = max(-step_cap, min(step_cap, step1))
-                s2, a2, _, _ = _single_target_eval(
+                s2, a2, _, _, _ = _single_target_eval(
                     key.origin.x, key.origin.y, key.target.x, key.target.y,
                     key.speed, (base_angle + step1) % 360.0, 0.04, max_steps, gravity, obs_data, min_slingshots,
                 )
@@ -374,7 +378,7 @@ class AimFeedback:
                         return step1
                 else:
                     half_step = 0.5 * step1
-                    s3, a3, _, _ = _single_target_eval(
+                    s3, a3, _, _, _ = _single_target_eval(
                         key.origin.x, key.origin.y, key.target.x, key.target.y,
                         key.speed, (base_angle + half_step) % 360.0, 0.04, max_steps, gravity, obs_data, min_slingshots,
                     )
@@ -659,7 +663,7 @@ class AimFeedback:
                 cand = (plan.angle + delta) % 360.0
                 if self._already_failed(key, cand, min_slingshots):
                     continue
-                _, miss, _, _ = _single_target_eval(
+                _, miss, _, _, _ = _single_target_eval(
                     key.origin.x, key.origin.y, key.target.x, key.target.y,
                     plan.speed, cand, 0.04, max_s, gravity, obs_data, min_slingshots,
                 )
