@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest.mock import patch
 
 from gravity import (
     MAX_ACCELERATION,
@@ -103,6 +104,38 @@ class GravityFieldTests(unittest.TestCase):
         self.assertGreaterEqual(first[2], 0.0)
         self.assertLessEqual(first[2], 1.0)
         self.assertEqual(field.analytic_at_xy(560.0, 500.0), (-0.75, 0.0))
+
+    def test_planet_tuple_scales_weak_inferred_gravity_but_preserves_supported_geometry(self):
+        field = GravityField()
+        with patch.object(
+            GravityField,
+            "planet_regions",
+            return_value=(
+                PlanetRegion(100.0, 100.0, 2, 3, False, mass=1000.0, radius=20.0),
+                PlanetRegion(200.0, 100.0, 4, 8, False, mass=1000.0, radius=20.0, hits=2),
+            ),
+        ):
+            with patch.dict("os.environ", {"NW_HIDDEN_ACCURACY": "1"}):
+                experimental_planets = field.planet_tuple()
+            field._planet_tuple = None
+            with patch.dict("os.environ", {}, clear=True):
+                default_planets = field.planet_tuple()
+
+        self.assertEqual(experimental_planets, ((100.0, 100.0, 400.0, 500.0), (200.0, 100.0, 400.0, 1000.0)))
+        self.assertEqual(default_planets, ((100.0, 100.0, 400.0, 1000.0), (200.0, 100.0, 400.0, 1000.0)))
+
+    def test_acceleration_includes_residual_and_confidence_tracks_coverage(self):
+        field = GravityField()
+        field.impact_clusters.append(ImpactCluster(500.0, 500.0, 30.0, 2700.0, hits=2))
+        analytic = field.analytic_at_xy(560.0, 500.0)
+        with patch.object(GravityField, "residual_at_xy", return_value=(25.0, -17.0, 0.0)):
+            ax, ay, confidence_without_observations = field._estimate_at_xy(560.0, 500.0)
+        self.assertEqual((ax, ay), (analytic[0] + 25.0, analytic[1] - 17.0))
+        with patch.object(GravityField, "residual_at_xy", return_value=(-90.0, 60.0, 0.75)):
+            ax_with_coverage, ay_with_coverage, confidence_with_observations = field._estimate_at_xy(560.0, 500.0)
+        self.assertEqual((ax_with_coverage, ay_with_coverage), (analytic[0] - 90.0, analytic[1] + 60.0))
+        self.assertGreater(confidence_with_observations, confidence_without_observations)
+        self.assertLessEqual(confidence_with_observations, 1.0)
 
     def test_acceleration_sample_clamping_drops_excessive_curvature(self):
         field = GravityField()

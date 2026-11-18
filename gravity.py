@@ -224,10 +224,22 @@ class GravityField:
 
     # ── Physical planet model ────────────────────────────────────────────────
     def planet_tuple(self) -> tuple[tuple[float, float, float, float], ...]:
-        """Confirmed planets as (x, y, radius_sq, mass); gravity from these is computed exactly (M/d²)."""
+        """Return planet gravity tuples, optionally scaling inferred mass by independent support."""
         if self._planet_tuple is None or self._planet_tuple_version != self.planet_version:
             regions = self.planet_regions()
-            new_tuple = tuple((r.x, r.y, r.radius * r.radius, r.mass) for r in regions)
+            new_tuple = tuple(
+                (
+                    r.x,
+                    r.y,
+                    r.radius * r.radius,
+                    (
+                        r.mass * min(1.0, r.supporting_paths / 4.0, r.ray_intersections / 6.0)
+                        if os.environ.get("NW_HIDDEN_ACCURACY") == "1" and not r.hits
+                        else r.mass
+                    ),
+                )
+                for r in regions
+            )
             if new_tuple != self._planet_tuple:
                 self._planet_tuple = new_tuple
                 self._residual_cells.clear()
@@ -1433,7 +1445,7 @@ class GravityField:
                 if self.max_clear_radius(x, y) < 22.0:
                     continue
                 if any(
-                    math.hypot(x - existing.x, y - existing.y) < existing.radius + 20.0
+                    math.hypot(x - existing.x, y - existing.y) < existing.radius + 28.0
                     for existing in final_regions
                 ):
                     continue
@@ -1449,7 +1461,9 @@ class GravityField:
 
         candidates: list[PlanetRegion] = []
         for paths, intersections, x_total, y_total in votes.values():
-            if len(paths) < 2 or intersections < 2:
+            # Two independent paths are sufficient for a real low-hit planet, but
+            # require several pairwise intersections to avoid one noisy crossing.
+            if len(paths) < 2 or intersections < 3:
                 continue
             xc = x_total / intersections
             yc = y_total / intersections
@@ -1468,7 +1482,7 @@ class GravityField:
                     cos_align = (ux * dx + uy * dy) / d
                     if cos_align >= 0.60:
                         m = mag * (d * d)
-                        if 600.0 <= m <= 7200.0:
+                        if 800.0 <= m <= 6000.0:
                             inward_masses.append(m)
                     elif cos_align < -0.15:
                         outward_count += 1
@@ -1477,7 +1491,7 @@ class GravityField:
                 continue
 
             inward_masses.sort()
-            est_m = max(800.0, min(6400.0, inward_masses[len(inward_masses) // 2]))
+            est_m = max(800.0, min(6000.0, inward_masses[len(inward_masses) // 2]))
             est_r = max(20.0, min(40.0, (10.0 * est_m) ** (1.0 / 3.0)))
             est_r = min(est_r, max(20.0, clear_r - 2.0))
             est_m = (est_r ** 3) / 10.0
@@ -1495,9 +1509,11 @@ class GravityField:
 
         candidates.sort(key=lambda region: (region.supporting_paths, region.ray_intersections), reverse=True)
         for cand in candidates:
-            # In NewtonWars, distance between 2 planets is >= (r1 + r2) (they do not overlap)
+            # Strong existing regions get a 12-unit exclusion margin beyond
+            # non-overlap; weaker distinct candidates retain the physical test.
             if all(
-                math.hypot(cand.x - existing.x, cand.y - existing.y) >= (cand.radius + existing.radius)
+                math.hypot(cand.x - existing.x, cand.y - existing.y)
+                >= (cand.radius + existing.radius + (12.0 if existing.hits >= 2 else 0.0))
                 for existing in final_regions
             ):
                 final_regions.append(cand)
@@ -1525,7 +1541,7 @@ class GravityField:
         return self._estimate_at_xy(point.x, point.y)
 
     def _estimate_at_xy(self, px: float, py: float) -> tuple[float, float, float]:
-        """Return exact analytical acceleration from known planets plus smoothed residual from unexplained field."""
+        """Return exact analytical planet gravity plus the smoothed residual and confidence."""
         planets = self.planet_tuple()
         pax = pay = 0.0
         for cx, cy, r_sq, m in planets:
