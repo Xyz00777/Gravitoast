@@ -15,6 +15,28 @@ from test_bot_protocol import ProtocolHarness, packet, position
 
 
 class HiddenWireRegressionTests(unittest.TestCase):
+    def test_live_bot_requests_alternate_shortlist_only_when_accuracy_flag_is_enabled(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                harness = ProtocolHarness(self)
+                target = Point(100.0, 0.0)
+                original = ShotPlan(0.0, 20.0, False, target, 0, 5.0)
+                choice = hidden_wire.WirePlanChoice(
+                    original, hidden_wire.WireChoiceReason.CORRECTED_ELIGIBLE, (),
+                )
+                with (
+                    patch.dict("os.environ", {"NW_HIDDEN_ACCURACY": "1" if enabled else "0"}),
+                    patch.object(bot, "choose_hidden_shot", return_value=original) as choose_hidden,
+                    patch.object(AimFeedback, "correct", return_value=original),
+                    patch.object(hidden_wire, "validate_hidden_wire_plan", return_value=choice),
+                ):
+                    harness.send(packet(1, 1) + position(1, 0.0, 0.0) + position(2, target.x, target.y))
+                    harness.send(packet(8, 1, struct.pack("<d", 100.0)))
+                    harness.wait_shot()
+
+                self.assertEqual(choose_hidden.call_count, 1)
+                self.assertEqual(choose_hidden.call_args.kwargs["alternate_plans"] is not None, enabled)
+
     def _fire_hidden_plan(self, corrected: ShotPlan, evaluations: Mapping[float, float]) -> tuple[float, float]:
         harness = ProtocolHarness(self)
         origin = Point(0.0, 0.0)
@@ -189,6 +211,87 @@ class HiddenWireRegressionTests(unittest.TestCase):
         angle, speed = self._fire_hidden_plan(corrected, {})
 
         self.assertEqual((angle, speed), (10.2346, 20.0))
+
+    def test_warm_opted_in_retry_replaces_only_with_exact_alternate_wire_hit(self) -> None:
+        gravity = GravityField()
+        gravity.paths_seen = 4
+        original = ShotPlan(25.0, 20.0, False, Point(100.0, 0.0), 0, 5.0)
+        context = hidden_wire.WireValidationContext(
+            Point(0.0, 0.0), ((100.0, 0.0), (200.0, 0.0)), gravity, (), 0,
+        )
+        calls: list[tuple[float, float, float]] = []
+
+        def evaluate(
+            _ox: float, _oy: float, target_x: float, _target_y: float, speed: float, angle: float,
+            _dt: float, _steps: int, _gravity: GravityField,
+            _obstacles: tuple[tuple[float, float, float, float], ...], _minimum: int,
+            _enemies: tuple[tuple[float, float], ...],
+        ) -> tuple[float, float, float, float]:
+            calls.append((target_x, speed, angle))
+            miss = 2.0 if target_x == 200.0 and speed == 20.0 and angle == 0.0 else 5.0
+            return miss, miss, 1.0, 12.0
+
+        with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "1"}), patch.object(
+            hidden_wire, "_single_target_eval", side_effect=evaluate,
+        ):
+            choice = hidden_wire.retry_hidden_route(original, context)
+
+        self.assertIsNotNone(choice)
+        assert choice is not None
+        self.assertEqual(choice.reason, hidden_wire.WireChoiceReason.ALTERNATE_WIRE_HIT)
+        self.assertEqual((choice.plan.angle, choice.plan.speed, choice.plan.target), (0.0, 20.0, Point(200.0, 0.0)))
+        self.assertLessEqual(len(calls), 6)
+
+    def test_retry_keeps_fallback_when_disabled_cold_or_no_wire_hit(self) -> None:
+        gravity = GravityField()
+        original = ShotPlan(25.0, 20.0, False, Point(100.0, 0.0), 0, 5.0)
+        context = hidden_wire.WireValidationContext(
+            Point(0.0, 0.0), ((100.0, 0.0), (200.0, 0.0)), gravity, (), 0,
+        )
+        with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "1"}):
+            self.assertIsNone(hidden_wire.retry_hidden_route(original, context))
+            gravity.paths_seen = 4
+            with patch.object(hidden_wire, "_single_target_eval", return_value=(5.0, 5.0, 1.0, 12.0)):
+                self.assertIsNone(hidden_wire.retry_hidden_route(original, context))
+        with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "0"}):
+            self.assertIsNone(hidden_wire.retry_hidden_route(original, context))
+
+    def test_shortlist_alternate_replaces_wire_miss_using_nominal_obstacle_radius(self) -> None:
+        origin = Point(0.0, 0.0)
+        target = Point(100.0, 0.0)
+        original = ShotPlan(25.0, 20.0, False, target, 0, 5.0)
+        alternate = ShotPlan(0.0, 20.0, False, Point(200.0, 0.0), 0, 12.0)
+        context = hidden_wire.WireValidationContext(origin, ((100.0, 0.0), (200.0, 0.0)), GravityField(), ((150.0, 50.0, 30.0),), 0)
+        seen_obstacles: list[tuple[tuple[float, float, float, float], ...]] = []
+
+        def evaluate(
+            _ox: float, _oy: float, target_x: float, _target_y: float, _speed: float, angle: float,
+            _dt: float, _steps: int, _gravity: GravityField,
+            obstacles: tuple[tuple[float, float, float, float], ...], _minimum: int,
+            _enemies: tuple[tuple[float, float], ...],
+        ) -> tuple[float, float, float, float]:
+            seen_obstacles.append(obstacles)
+            miss = 2.0 if target_x == 200.0 else 20.0
+            return miss, miss, 1.0, 12.0
+
+        with patch.object(hidden_wire, "_single_target_eval", side_effect=evaluate):
+            choice = hidden_wire.validate_hidden_wire_plan(original, original, context, (alternate,))
+
+        self.assertEqual(choice.plan, alternate)
+        self.assertEqual(choice.reason, hidden_wire.WireChoiceReason.ALTERNATE_WIRE_HIT)
+        self.assertEqual(len(seen_obstacles), 2)
+        self.assertEqual(seen_obstacles[-1][0][:3], (150.0, 50.0, 30.0))
+
+    def test_shortlist_alternate_does_not_replace_a_nominal_wire_hit(self) -> None:
+        original = ShotPlan(0.0, 20.0, False, Point(100.0, 0.0), 0, 5.0)
+        alternate = ShotPlan(0.0, 20.0, False, Point(200.0, 0.0), 0, 12.0)
+        context = hidden_wire.WireValidationContext(Point(0.0, 0.0), ((100.0, 0.0),), GravityField(), (), 0)
+
+        with patch.object(hidden_wire, "_single_target_eval", return_value=(2.0, 2.0, 1.0, 5.0)):
+            choice = hidden_wire.validate_hidden_wire_plan(original, original, context, (alternate,))
+
+        self.assertEqual(choice.plan, original)
+        self.assertEqual(choice.reason, hidden_wire.WireChoiceReason.CORRECTED_ELIGIBLE)
 
 
 if __name__ == "__main__":

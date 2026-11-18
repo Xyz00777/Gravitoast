@@ -17,6 +17,7 @@ import argparse
 from collections import deque
 import ipaddress
 import itertools
+import json
 import math
 import os
 import random
@@ -30,7 +31,7 @@ from typing import Callable, Final
 
 from aim_feedback import AimFeedback, ShotKey, evaluate_miss
 from gravity import GravityField, Point
-from hidden_wire import WireChoiceReason, WireValidationContext, validate_hidden_wire_plan
+from hidden_wire import WireChoiceReason, WireValidationContext, retry_hidden_route, validate_hidden_wire_plan
 from strategy import (
     ENERGY_RESERVE,
     PLAYER_RADIUS,
@@ -63,6 +64,7 @@ NAME_GLITCH_ALPHABET: Final = (
 DUMMY_KEEPALIVE_INTERVAL: Final = 30.0
 
 _debug_log: str | None = None
+_replay_capture: Final = os.environ.get("NW_REPLAY_CAPTURE") == "1"
 
 
 def dbg(message: str) -> None:
@@ -546,6 +548,17 @@ def run(options: Options) -> None:
                     angle, speed, count = DOUBLE_HEADER.unpack(read_exact(connection, DOUBLE_HEADER.size))
                     raw_path = read_exact(connection, count * FLOATS.size)
                     path = tuple(Point(x, y) for x, y in FLOATS.iter_unpack(raw_path))
+                    if _replay_capture and player_id == own_id:
+                        print(
+                            "NW_PATH " + json.dumps({
+                                "timestamp": time.monotonic(),
+                                "angle": angle,
+                                "speed": speed,
+                                "trace_count": count,
+                                "path": [[point.x, point.y] for point in path],
+                            }, separators=(",", ":")),
+                            flush=True,
+                        )
                     if effective_byte_rate > 0.0 and speed >= 5.0 and len(path) >= 35:
                         cadence_key = (player_id, round(angle, 2), round(speed, 4))
                         launches = cadence_launches.get(cadence_key)
@@ -601,13 +614,13 @@ def run(options: Options) -> None:
                     matched_attempt = None
                     matched_record: ShotRecord | None = None
                     if player_id == own_id and shot_history:
-                        history_index = next(
-                            (idx for idx, record in enumerate(shot_history)
-                             if math.isclose(speed, record.speed, abs_tol=1e-4)
-                             and math.isclose(angle, record.angle, abs_tol=1e-2)),
-                            None,
-                        )
-                        if history_index is not None:
+                        matching_indices = [
+                            idx for idx, record in enumerate(shot_history)
+                            if math.isclose(speed, record.speed, abs_tol=1e-4)
+                            and math.isclose(angle, record.angle, abs_tol=1e-2)
+                        ]
+                        if len(matching_indices) == 1:
+                            history_index = matching_indices[0]
                             matched_record = shot_history[history_index]
                             matched_attempt = matched_record.attempt
                             del shot_history[history_index]
@@ -627,12 +640,12 @@ def run(options: Options) -> None:
                             shots.popleft()
                         if not shots:
                             external_shots.pop(player_id, None)
-                    if player_id == own_id and (_att := matched_attempt or active_attempt) is not None and math.isclose(speed, _att[1].speed, abs_tol=1e-4) and math.isclose(angle, _att[1].angle, abs_tol=1e-2):
+                    if player_id == own_id and matched_attempt is not None and math.isclose(speed, matched_attempt[1].speed, abs_tol=1e-4) and math.isclose(angle, matched_attempt[1].angle, abs_tol=1e-2):
                         is_hit = False
                         is_crashed = False
                         observed_dist = None
-                        if _att is not None and own_id is not None:
-                            context, plan, target_pid, target_generation = _att
+                        if own_id is not None:
+                            context, plan, target_pid, target_generation = matched_attempt
                             current_target = players.get(target_pid) if target_pid is not None else None
                             current_origin = players.get(own_id)
                             target_moved = matched_record.target_moved if matched_record is not None else False
@@ -763,7 +776,7 @@ def run(options: Options) -> None:
                         if not awaiting_launch_ack:
                             started = False
                         active_shot = None
-                        if active_attempt == _att:
+                        if active_attempt == matched_attempt:
                             active_attempt = None
                         shot_number += 1
                     elif player_id != own_id and visualizer is not None:
@@ -795,6 +808,10 @@ def run(options: Options) -> None:
                             planning_started = time.monotonic()
                             use_planets = informed and options.mode != "search" and not options.hidden_planner
                             engaged = False
+                            obstacles: tuple[tuple[float, float, float], ...] = ()
+                            choice_reason: str | None = None
+                            selected_wire_miss: float | None = None
+                            alternate_plans: list[ShotPlan] | None = None
                             if use_planets:
                                 plan = choose_informed_shot(pending_context, planets, energy)
                                 aiming_mode = "informed"
@@ -834,6 +851,7 @@ def run(options: Options) -> None:
                                         for k, b in feedback.best_outcome.items()
                                         if b.distance > (55.0 if pending_context.min_slingshots > 0 else 28.0) and k.origin == pending_context.origin
                                     }
+                                    alternate_plans = [] if os.environ.get("NW_HIDDEN_ACCURACY") == "1" else None
                                     plan = choose_hidden_shot(
                                         pending_context,
                                         gravity,
@@ -843,6 +861,7 @@ def run(options: Options) -> None:
                                         exhausted_targets=exhausted,
                                         crashed_angles=feedback.crashed_for_origin(pending_context.origin),
                                         recent_trajectories=feedback.recent_trajectories(),
+                                        alternate_plans=alternate_plans,
                                     )
                                     aiming_mode = "learned-field" if plan is not None and plan.learned_field else "exploration"
                             planning_ms = (time.monotonic() - planning_started) * 1000.0
@@ -862,20 +881,40 @@ def run(options: Options) -> None:
                                         plan = corrected
                                     else:
                                         original_plan = plan
+                                    wire_context = WireValidationContext(
+                                        pending_context.origin,
+                                        tuple((enemy.x, enemy.y) for enemy in pending_context.enemies),
+                                        gravity,
+                                        obstacles,
+                                        pending_context.min_slingshots,
+                                        observations=feedback.observations.get(
+                                            ShotKey.for_plan(pending_context, original_plan), (),
+                                        ),
+                                    )
                                     choice = validate_hidden_wire_plan(
                                         original_plan,
                                         plan,
-                                        WireValidationContext(
-                                            pending_context.origin,
-                                            tuple((enemy.x, enemy.y) for enemy in pending_context.enemies),
-                                            gravity,
-                                            obstacles,
-                                            pending_context.min_slingshots,
-                                        ),
+                                        wire_context,
+                                        alternate_plans=tuple(alternate_plans or ()),
                                     )
+                                    if choice.reason is WireChoiceReason.BOTH_UNMEASURABLE:
+                                        retry = retry_hidden_route(original_plan, wire_context)
+                                        if retry is not None:
+                                            choice = retry
                                     plan = choice.plan
+                                    choice_reason = choice.reason.value
+                                    selected_wire_miss = next(
+                                        (evaluation.miss for evaluation in choice.evaluations
+                                         if math.isclose(evaluation.angle, plan.angle, abs_tol=1e-9)),
+                                        None,
+                                    )
                                     if choice.reason is not WireChoiceReason.CORRECTED_ELIGIBLE:
                                         dbg(f"hidden wire validation: {choice.reason}")
+                                    if alternate_plans is not None:
+                                        dbg(
+                                            f"hidden accuracy shortlist: collected={len(alternate_plans)} "
+                                            f"validated={min(len(alternate_plans), 4)} result={choice.reason.value}"
+                                        )
                                     target_pid: int | None = next(
                                         (
                                             pid
@@ -905,7 +944,6 @@ def run(options: Options) -> None:
                                     plan.slingshots,
                                     plan.flight_frames,
                                 )
-                                feedback.record_shot(pending_context.origin, wire_angle, wire_speed)
                                 total_aim_ms = (time.monotonic() - planning_started) * 1000.0
                                 payload_text = (f"v {speed_text}\n" if last_sent_speed is None or abs(wire_speed - last_sent_speed) > 1e-6 else "") + f"{angle_text}\n"
                                 payload = payload_text.encode()
@@ -934,6 +972,26 @@ def run(options: Options) -> None:
                                 target_point = players[target_pid] if target_pid is not None else plan.target
                                 shot_history.append(ShotRecord(wire_angle, wire_speed, active_attempt, target_pid, generation, target_point, history_expiry))
                                 send(payload)
+                                feedback.record_shot(pending_context.origin, wire_angle, wire_speed)
+                                if _replay_capture:
+                                    print(
+                                        "NW_LAUNCH " + json.dumps({
+                                            "timestamp": time.monotonic(),
+                                            "origin": [pending_context.origin.x, pending_context.origin.y],
+                                            "target": [plan.target.x, plan.target.y],
+                                            "speed": wire_speed,
+                                            "angle": wire_angle,
+                                            "gravity_planets": [
+                                                [x, y, math.sqrt(radius_sq), mass]
+                                                for x, y, radius_sq, mass in gravity.planet_tuple()
+                                            ],
+                                            "obstacles": [list(obstacle) for obstacle in obstacles],
+                                            "trace_count": traces_seen,
+                                            "choice_reason": choice_reason,
+                                            "selected_wire_miss": selected_wire_miss,
+                                        }, separators=(",", ":")),
+                                        flush=True,
+                                    )
                                 last_sent_speed = wire_speed
                                 last_shot_sent_at = time.monotonic()
                                 started = True

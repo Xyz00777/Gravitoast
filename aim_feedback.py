@@ -195,15 +195,19 @@ class AimFeedback:
         context, plan = attempt
         key = ShotKey.for_plan(context, plan)
         measured = measure_miss(key, path)
+        if (measured is None or measured[1] > ENGAGE_RADIUS) and 3 <= len(path) < 1999:
+            end = path[-1]
+            if (
+                math.hypot(path[0].x - key.origin.x, path[0].y - key.origin.y) <= 1.0
+                and 0.0 <= end.x <= BATTLEFIELD_W
+                and 0.0 <= end.y <= BATTLEFIELD_H
+                and all(math.hypot(end.x - p.x, end.y - p.y) > 12.0 for p in (key.origin, key.target, *context.enemies))
+                and (measured is not None or all(math.hypot(p.x - key.target.x, p.y - key.target.y) > ENGAGE_RADIUS for p in path))
+            ):
+                bucket = self.crashed_angles.setdefault(key.origin, [])
+                bucket.append((plan.speed, plan.angle))
+                del bucket[:-48]
         if measured is None:
-            if 3 <= len(path) < 1999:
-                end = path[-1]
-                if 0.0 <= end.x <= BATTLEFIELD_W and 0.0 <= end.y <= BATTLEFIELD_H:
-                    min_target_dist = min(math.hypot(p.x - key.target.x, p.y - key.target.y) for p in path)
-                    if min_target_dist > ENGAGE_RADIUS:
-                        bucket = self.crashed_angles.setdefault(key.origin, [])
-                        bucket.append((plan.speed, plan.angle))
-                        del bucket[:-48]
             if key in self.best_outcome:
                 self.engage_stall[key] = self.engage_stall.get(key, 0) + 1
             return None
@@ -219,9 +223,12 @@ class AimFeedback:
         self.observations[key] = (*self.observations.get(key, ()), outcome)[-2:]
         if len(self.observations) > 64:
             del self.observations[next(iter(self.observations))]
-        for record in self.attempts.get(key, []):
-            if record.miss is None and abs(_angle_delta(record.angle, plan.angle)) <= ANGLE_MATCH_RADIUS:
-                record.miss = distance
+        matching_attempts = [
+            record for record in self.attempts.get(key, [])
+            if record.miss is None and abs(_angle_delta(record.angle, plan.angle)) <= ANGLE_MATCH_RADIUS
+        ]
+        if len(matching_attempts) == 1:
+            matching_attempts[0].miss = distance
 
         hist = self.history.setdefault(key, [])
         hist.append(outcome)
