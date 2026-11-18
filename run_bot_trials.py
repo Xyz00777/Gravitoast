@@ -158,7 +158,8 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    environment = os.environ | {"BOTTEST_SEED": str(config.seed), "BOTTEST_PORT": str(port), "BOTTEST_CWD": str(test_server), "BOTTEST_TRACE": "1" if config.min_slingshots > 0 else "0"}
+    capture = config.min_slingshots > 0 or os.environ.get("NW_REPLAY_CAPTURE") == "1"
+    environment = os.environ | {"BOTTEST_SEED": str(config.seed), "BOTTEST_PORT": str(port), "BOTTEST_CWD": str(test_server), "BOTTEST_TRACE": "1" if capture else "0"}
     with ExitStack() as cleanup:
         display_path = log_directory / "display.txt"
         with display_path.open("w", encoding="utf-8") as display_file:
@@ -208,10 +209,10 @@ def run_trial(config: TrialConfig, test_server: Path) -> TrialOutcome:
         early_exits = monitor((server, *(child for _, child in bots)), config.duration)
     outputs = tuple((name, child.text()) for name, child in bots)
     server_output = server.text()
-    shots, shot_summary = parse_shot_events(server_output, config.min_slingshots > 0)
+    shots, shot_summary = parse_shot_events(server_output, capture)
     validate_shot_artifacts(shots, shot_summary)
-    planets = parse_planet_events(server_output, config.min_slingshots > 0)
-    if config.min_slingshots > 0:
+    planets = parse_planet_events(server_output, capture)
+    if capture:
         with (log_directory / "planets.jsonl").open("w", encoding="utf-8") as planet_file:
             for planet in planets:
                 planet_file.write(json.dumps(asdict(planet), separators=(",", ":")) + "\n")
