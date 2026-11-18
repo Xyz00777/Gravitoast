@@ -11,6 +11,53 @@ from strategy import AimContext
 
 
 class HiddenRefinementRegressionTests(unittest.TestCase):
+    def test_alternate_plans_collects_bounded_refinements_after_coarse_hits(self) -> None:
+        class FakeFastSim:
+            def __init__(self) -> None:
+                self.coarse_speeds: list[float] = []
+                self.fine_angles: list[float] = []
+
+            def eval_hidden_batch(self, *args: object) -> None:
+                speed = args[18].value
+                timestep = args[19].value
+                count = args[16].value
+                results = args[-1]
+                if timestep > 1.0:
+                    self.coarse_speeds.append(speed)
+                if timestep <= 0.04:
+                    self.fine_angles.extend(args[17][index] for index in range(count))
+                for index in range(count):
+                    results[index].miss = 1.0
+                    results[index].signed_miss = 0.5
+                    results[index].confidence = 0.9
+                    results[index].flight_frames = 12.0
+                    results[index].target_index = 0
+                    results[index].slingshots = 0
+
+        fastsim = FakeFastSim()
+        context = AimContext(Point(100.0, 100.0), (Point(300.0, 100.0),), 0)
+        gravity = GravityField()
+        gravity.paths_seen = 1
+        alternates = []
+
+        with (
+            patch.object(strategy, "_FASTSIM", fastsim),
+            patch.object(strategy, "_sync_hidden_grid_c", return_value=(0, None, None, None, None)),
+            patch.object(strategy, "_candidate_angles", return_value=(0.0, 5.0, 10.0)),
+            patch.object(
+                strategy,
+                "refine_wire_speed",
+                return_value=SimpleNamespace(plan=None, evaluation=None, evaluation_count=0),
+            ),
+        ):
+            plan = strategy.choose_hidden_shot(context, gravity, 50.0, alternate_plans=alternates)
+
+        self.assertIsNotNone(plan)
+        self.assertGreater(len(fastsim.coarse_speeds), 1)
+        self.assertGreater(len(fastsim.fine_angles), 15)
+        self.assertGreater(len(alternates), 1)
+        self.assertLessEqual(len(alternates), 6)
+
     def test_hidden_refinement_keeps_a_400_frame_coarse_corridor(self) -> None:
         context = AimContext(Point(100.0, 100.0), (Point(500.0, 100.0),), 0, 0)
         gravity = GravityField()

@@ -2730,7 +2730,7 @@ void eval_hidden_batch(
                     double diff_y = ny - ey[e];
                     double abs_ey = diff_y < 0.0 ? -diff_y : diff_y;
                     double px_e, py_e, d2;
-                    if (abs_ex > 60.0 + abs_dx || abs_ey > 60.0 + abs_dy || seg_sq == 0.0) {
+                    if ((exact && dt == 0.04) || abs_ex > 60.0 + abs_dx || abs_ey > 60.0 + abs_dy || seg_sq == 0.0) {
                         px_e = diff_x;
                         py_e = diff_y;
                         d2 = diff_x*diff_x + diff_y*diff_y;
@@ -3203,6 +3203,7 @@ def _exploration_shot(
     gravity: GravityField | None = None,
     crashed_angles: tuple[tuple[float, float], ...] = (),
     recent_trajectories: tuple[tuple[float, float, float, float], ...] = (),
+    rank_warm_probes: bool = False,
 ) -> ShotPlan:
     min_slingshots = context.min_slingshots
     ordered = sorted(context.enemies, key=lambda enemy: math.hypot(enemy.x - context.origin.x, enemy.y - context.origin.y))
@@ -3295,7 +3296,7 @@ def _exploration_shot(
                         clear = False
                         min_obstacle_clearance = min(min_obstacle_clearance, -25.0)
                 recent = _is_recent_route(origin_x, origin_y, cand_angle, speed, recent_trajectories)
-                if clear and not crashed and not recent:
+                if clear and not crashed and not recent and not (rank_warm_probes and early_hidden_probe):
                     return ShotPlan(cand_angle, speed, False, enemy, 0)
                 if not crashed and (best_candidate is None or min_obstacle_clearance > best_candidate[0]):
                     best_candidate = (min_obstacle_clearance, ShotPlan(cand_angle, speed, False, enemy, 0))
@@ -3360,6 +3361,25 @@ def _select_hidden_finalists(
         if distinct(choice):
             finalists.append(choice)
     return finalists
+
+
+def _select_mass_robust_plan(
+    nominal: ShotPlan,
+    alternatives: tuple[ShotPlan, ...],
+    miss_scenarios: tuple[tuple[float, ...], ...],
+) -> ShotPlan:
+    plans = (nominal, *alternatives)
+    nominal_hits = miss_scenarios[0][0] <= PLAYER_RADIUS
+    eligible = tuple(
+        (plan, misses)
+        for plan, misses in zip(plans, miss_scenarios, strict=True)
+        if not (nominal_hits and misses[0] > PLAYER_RADIUS)
+    )
+    selected, _ = min(
+        eligible,
+        key=lambda item: (max(item[1]), item[1][0]),
+    )
+    return selected
 
 
 def _trajectory_score(
@@ -3446,6 +3466,10 @@ def _trajectory_score(
 
     planets = gravity.planet_tuple()
     n_p = len(planets)
+    scene_x = (0.0, BATTLEFIELD_W, *(p[0] for p in planets), *(e[0] for e in enemy_coords))
+    scene_y = (0.0, BATTLEFIELD_H, *(p[1] for p in planets), *(e[1] for e in enemy_coords))
+    arena_xmin, arena_xmax = min(scene_x) - ARENA_MARGIN, max(scene_x) + ARENA_MARGIN
+    arena_ymin, arena_ymax = min(scene_y) - ARENA_MARGIN, max(scene_y) + ARENA_MARGIN
     flyby_r_sq = tuple((_sqrt(r_sq) + SLINGSHOT_FLYBY_MARGIN) ** 2 for _, _, r_sq, _ in planets)
     swept = [0.0] * n_p
     bent = [0.0] * n_p
@@ -3494,6 +3518,7 @@ def _trajectory_score(
 
     dt_sq_half = 0.5 * dt * dt
     dt_half = 0.5 * dt
+    sampled_hits = exact and dt == 0.04
 
     for step in range(max_steps):
         confidence_total += c
@@ -3574,7 +3599,7 @@ def _trajectory_score(
                 abs_diff_x = -diff_x if diff_x < 0.0 else diff_x
                 diff_y = ny - ey
                 abs_diff_y = -diff_y if diff_y < 0.0 else diff_y
-                if abs_diff_x > 60.0 + abs_dx or abs_diff_y > 60.0 + abs_dy or seg_len_sq == 0.0:
+                if sampled_hits or abs_diff_x > 60.0 + abs_dx or abs_diff_y > 60.0 + abs_dy or seg_len_sq == 0.0:
                     d_sq = diff_x * diff_x + diff_y * diff_y
                 else:
                     u = ((ex - x) * dx + (ey - y) * dy) / seg_len_sq
@@ -3726,8 +3751,13 @@ def choose_hidden_shot(
     exhausted_targets: set[tuple[Point, float]] | frozenset[tuple[Point, float]] = frozenset(),
     crashed_angles: tuple[tuple[float, float], ...] = (),
     recent_trajectories: tuple[tuple[float, float, float, float], ...] = (),
+    *,
+    alternate_plans: list[ShotPlan] | None = None,
 ) -> ShotPlan | None:
     """Choose a physics-simulated, obstacle-avoiding angle and speed (with min_slingshots constraint), or wait for energy."""
+    collect_alternates = alternate_plans is not None
+    if alternate_plans is not None:
+        alternate_plans.clear()
     min_slingshots = context.min_slingshots
     speeds = (
         affordable_speed_tiers(energy, min_slingshots=min_slingshots)
@@ -3759,10 +3789,82 @@ def choose_hidden_shot(
         if inf_plan is not None:
             blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - inf_plan.speed) < 0.1)
             if not any(abs((inf_plan.angle - bang + 180.0) % 360.0 - 180.0) <= 1.4 for bang in blocked_for_speed):
-                return ShotPlan(inf_plan.angle, inf_plan.speed, True, inf_plan.target, inf_plan.slingshots, inf_plan.flight_frames)
+                if os.environ.get("NW_HIDDEN_MASS_ROBUST") == "1":
+                    model_variants = tuple(
+                        tuple(
+                            Planet(
+                                planet.x,
+                                planet.y,
+                                planet.radius,
+                                planet.mass * scale,
+                            )
+                            for planet in detected_planets
+                        )
+                        for scale in (0.9, 1.1)
+                    )
+                    mass_alternatives = tuple(
+                        candidate
+                        for model in model_variants
+                        if (
+                            candidate := choose_informed_shot(
+                                context,
+                                model,
+                                energy,
+                                min_slingshots=min_slingshots,
+                                crashed_angles=crashed_angles,
+                                collision_radii=col_radii,
+                            )
+                        ) is not None
+                    )
+                    model_scenarios = tuple(
+                        tuple(
+                            Planet(
+                                planet.x,
+                                planet.y,
+                                col_radii[index] if col_radii is not None else planet.radius,
+                                planet.mass * scale,
+                            )
+                            for index, planet in enumerate(detected_planets)
+                        )
+                        for scale in (1.0, 0.9, 1.1)
+                    )
+                    candidates = (inf_plan, *mass_alternatives)
+                    miss_scenarios = tuple(
+                        tuple(
+                            _known_trajectory_score(
+                                ShotTrajectory(
+                                    AimContext(context.origin, (candidate.target,), context.shot_number, min_slingshots),
+                                    candidate.speed,
+                                    timestep=0.04,
+                                ),
+                                _wire_angle_4dp(candidate.angle),
+                                model,
+                            )[0]
+                            for model in model_scenarios
+                        )
+                        for candidate in candidates
+                    )
+                    selected_plan = _select_mass_robust_plan(
+                        inf_plan,
+                        mass_alternatives,
+                        miss_scenarios,
+                    )
+                else:
+                    selected_plan = inf_plan
+                return ShotPlan(
+                    selected_plan.angle,
+                    selected_plan.speed,
+                    True,
+                    selected_plan.target,
+                    selected_plan.slingshots,
+                    selected_plan.flight_frames,
+                )
     planets_tuple = gravity.planet_tuple()
     if min_slingshots > 0 or (gravity.paths_seen == 0 and not obstacles):
-        return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories)
+        return _exploration_shot(
+            context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories,
+            rank_warm_probes=collect_alternates,
+        )
 
     obstacle_data = tuple((ox, oy, oradius, oradius * oradius) for ox, oy, oradius in obstacles)
     enemy_coords = tuple((e.x, e.y) for e in context.enemies)
@@ -3867,7 +3969,7 @@ def choose_hidden_shot(
                 if is_hit_cand:
                     direct_hit_count += 1
                 choices.append((not is_hit_cand, cost, speed, valid_angs[i], r.target_index, r.confidence, r.flight_frames, r.slingshots))
-            if min_slingshots == 0 and direct_hit_count >= 2:
+            if min_slingshots == 0 and direct_hit_count >= 2 and not collect_alternates:
                 break
     else:
         for speed in eval_speeds:
@@ -3907,7 +4009,10 @@ def choose_hidden_shot(
     if not choices:
         if min_slingshots == 0:
             return None
-        return _exploration_shot(context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories)
+        return _exploration_shot(
+            context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories,
+            rank_warm_probes=collect_alternates,
+        )
 
     ranked = sorted(choices)
     finalists = _select_hidden_finalists(ranked, min_slingshots, context.enemies)
@@ -4022,8 +4127,9 @@ def choose_hidden_shot(
     fine_dt = 0.04 if _FASTSIM is not None else 0.5
     best_overall: tuple[bool, float, float, float, int, int] | None = None
     hidden_wire_finalists: list[tuple[float, EvaluationInput]] = []
+    refined_alternates: list[tuple[tuple[bool, float, float, float, int, int, float], ShotPlan]] = []
     for a_miss, best_cert, best_flight, speed, index, s2_slingshots, samples_s2 in stage2_winners[:6]:
-        if best_overall is not None and not best_overall[0]:
+        if best_overall is not None and not best_overall[0] and not collect_alternates:
             break
         blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
         target_pt = context.enemies[index]
@@ -4175,6 +4281,9 @@ def choose_hidden_shot(
             - engagement_bonus
         )
         cand_tuple = (best_miss > PLAYER_RADIUS or best_cert < 0.30, cost, speed, best_ang, index, s2_slingshots, best_flight)
+        refined_alternates.append((cand_tuple, ShotPlan(
+            best_ang, speed, True, target_pt, s2_slingshots, best_flight,
+        )))
         if not cand_tuple[0]:
             hidden_wire_finalists.append((cost, EvaluationInput(
                 best_ang,
@@ -4185,6 +4294,11 @@ def choose_hidden_shot(
             )))
         if best_overall is None or cand_tuple < best_overall:
             best_overall = cand_tuple
+
+    if alternate_plans is not None:
+        alternate_plans.extend(
+            plan for _, plan in sorted(refined_alternates, key=lambda item: item[0])[:6]
+        )
 
     if best_overall is None:
         best_choice = ranked[0]
