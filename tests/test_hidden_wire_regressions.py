@@ -56,9 +56,9 @@ class HiddenWireRegressionTests(unittest.TestCase):
             _obstacle_data: tuple[tuple[float, float, float, float], ...],
             _min_slingshots: int = 0,
             _all_enemies: tuple[tuple[float, float], ...] = (),
-        ) -> tuple[float, float, float, float]:
+        ) -> tuple[float, float, float, float, int]:
             miss = evaluations.get(round(angle % 360.0, 4), float("inf"))
-            return miss, miss, 1.0, 5.0
+            return miss, miss, 1.0, 5.0, 0
 
         with (
             patch.object(bot, "choose_hidden_shot", return_value=original),
@@ -186,9 +186,9 @@ class HiddenWireRegressionTests(unittest.TestCase):
             _obstacles: tuple[tuple[float, float, float, float], ...],
             min_slingshots: int,
             enemies: tuple[tuple[float, float], ...],
-        ) -> tuple[float, float, float, float]:
+        ) -> tuple[float, float, float, float, int]:
             calls.append((origin_x, origin_y, target_x, target_y, speed, angle, dt, float(max_steps), float(min_slingshots), float(len(enemies))))
-            return 20.0, 2.0, 1.0, 5.0
+            return 20.0, 2.0, 1.0, 5.0, 0
 
         with patch.object(hidden_wire, "_single_target_eval", side_effect=evaluate):
             choice = hidden_wire.validate_hidden_wire_plan(
@@ -226,10 +226,10 @@ class HiddenWireRegressionTests(unittest.TestCase):
             _dt: float, _steps: int, _gravity: GravityField,
             _obstacles: tuple[tuple[float, float, float, float], ...], _minimum: int,
             _enemies: tuple[tuple[float, float], ...],
-        ) -> tuple[float, float, float, float]:
+        ) -> tuple[float, float, float, float, int]:
             calls.append((target_x, speed, angle))
             miss = 2.0 if target_x == 200.0 and speed == 20.0 and angle == 0.0 else 5.0
-            return miss, miss, 1.0, 12.0
+            return miss, miss, 1.0, 12.0, 0
 
         with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "1"}), patch.object(
             hidden_wire, "_single_target_eval", side_effect=evaluate,
@@ -251,12 +251,12 @@ class HiddenWireRegressionTests(unittest.TestCase):
         with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "1"}):
             self.assertIsNone(hidden_wire.retry_hidden_route(original, context))
             gravity.paths_seen = 4
-            with patch.object(hidden_wire, "_single_target_eval", return_value=(5.0, 5.0, 1.0, 12.0)):
+            with patch.object(hidden_wire, "_single_target_eval", return_value=(5.0, 5.0, 1.0, 12.0, 0)):
                 self.assertIsNone(hidden_wire.retry_hidden_route(original, context))
         with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "0"}):
             self.assertIsNone(hidden_wire.retry_hidden_route(original, context))
 
-    def test_shortlist_alternate_replaces_wire_miss_using_nominal_obstacle_radius(self) -> None:
+    def test_shortlist_alternate_replaces_wire_miss_with_same_obstacle_margin(self) -> None:
         origin = Point(0.0, 0.0)
         target = Point(100.0, 0.0)
         original = ShotPlan(25.0, 20.0, False, target, 0, 5.0)
@@ -269,10 +269,10 @@ class HiddenWireRegressionTests(unittest.TestCase):
             _dt: float, _steps: int, _gravity: GravityField,
             obstacles: tuple[tuple[float, float, float, float], ...], _minimum: int,
             _enemies: tuple[tuple[float, float], ...],
-        ) -> tuple[float, float, float, float]:
+        ) -> tuple[float, float, float, float, int]:
             seen_obstacles.append(obstacles)
             miss = 2.0 if target_x == 200.0 else 20.0
-            return miss, miss, 1.0, 12.0
+            return miss, miss, 1.0, 12.0, 0
 
         with patch.object(hidden_wire, "_single_target_eval", side_effect=evaluate):
             choice = hidden_wire.validate_hidden_wire_plan(original, original, context, (alternate,))
@@ -280,14 +280,15 @@ class HiddenWireRegressionTests(unittest.TestCase):
         self.assertEqual(choice.plan, alternate)
         self.assertEqual(choice.reason, hidden_wire.WireChoiceReason.ALTERNATE_WIRE_HIT)
         self.assertEqual(len(seen_obstacles), 2)
-        self.assertEqual(seen_obstacles[-1][0][:3], (150.0, 50.0, 30.0))
+        self.assertEqual(seen_obstacles[-1][0][:2], (150.0, 50.0))
+        self.assertGreater(seen_obstacles[-1][0][2], 30.0)
 
     def test_shortlist_alternate_does_not_replace_a_nominal_wire_hit(self) -> None:
         original = ShotPlan(0.0, 20.0, False, Point(100.0, 0.0), 0, 5.0)
         alternate = ShotPlan(0.0, 20.0, False, Point(200.0, 0.0), 0, 12.0)
         context = hidden_wire.WireValidationContext(Point(0.0, 0.0), ((100.0, 0.0),), GravityField(), (), 0)
 
-        with patch.object(hidden_wire, "_single_target_eval", return_value=(2.0, 2.0, 1.0, 5.0)):
+        with patch.object(hidden_wire, "_single_target_eval", return_value=(2.0, 2.0, 1.0, 5.0, 0)):
             choice = hidden_wire.validate_hidden_wire_plan(original, original, context, (alternate,))
 
         self.assertEqual(choice.plan, original)

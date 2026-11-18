@@ -108,7 +108,7 @@ def validate_hidden_wire_plan(
             for x, y, raw_radius in context.obstacles
             for radius in (_capture_radius(raw_radius, speed),)
         )
-        signed_miss, miss, confidence, _flight_time = _single_target_eval(
+        signed_miss, miss, confidence, _flight_time, _actual_index = _single_target_eval(
             origin_x,
             origin_y,
             target.x,
@@ -179,8 +179,12 @@ def validate_hidden_wire_plan(
                 cap_frames,
                 max(120, math.ceil(2.5 * distance / speed + 60), math.ceil(alternate.flight_frames + 25)),
             )
-            obstacle_data = tuple((x, y, radius, radius * radius) for x, y, radius in context.obstacles)
-            signed_miss, miss, confidence, flight_time = _single_target_eval(
+            obstacle_data = tuple(
+                (x, y, radius, radius * radius)
+                for x, y, raw_radius in context.obstacles
+                for radius in (_capture_radius(raw_radius, speed),)
+            )
+            signed_miss, miss, confidence, flight_time, _actual_index = _single_target_eval(
                 origin_x, origin_y, target_x, target_y, speed, angle, WIRE_DT,
                 round(horizon_frames / WIRE_DT), context.gravity, obstacle_data,
                 context.min_slingshots, context.enemies,
@@ -223,7 +227,7 @@ def retry_hidden_route(original: ShotPlan, context: WireValidationContext) -> Wi
                 for x, y, raw_radius in context.obstacles
                 for radius in (_capture_radius(raw_radius, speed),)
             )
-            signed_miss, miss, confidence, flight_frames = _single_target_eval(
+            signed_miss, miss, confidence, flight_frames, _actual_index = _single_target_eval(
                 origin_x, origin_y, target_x, target_y, speed, angle, WIRE_DT,
                 round(horizon_frames / WIRE_DT), context.gravity, obstacle_data, 0, context.enemies,
             )
