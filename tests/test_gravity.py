@@ -118,7 +118,7 @@ class GravityFieldTests(unittest.TestCase):
             with patch.dict("os.environ", {"NW_HIDDEN_ACCURACY": "1"}):
                 experimental_planets = field.planet_tuple()
             field._planet_tuple = None
-            with patch.dict("os.environ", {}, clear=True):
+            with patch.dict("os.environ", {"NW_HIDDEN_ACCURACY": "0"}):
                 default_planets = field.planet_tuple()
 
         self.assertEqual(experimental_planets, ((100.0, 100.0, 400.0, 500.0), (200.0, 100.0, 400.0, 1000.0)))
