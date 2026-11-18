@@ -166,6 +166,29 @@ class ProtocolHarness:
 
 
 class BotProtocolTests(unittest.TestCase):
+    def test_completion_matches_wire_values_and_origin(self) -> None:
+        context = AimContext(Point(12.25, -3.5), (Point(100, 0),), 4, 0)
+        plan = ShotPlan(12.3456, 20.0, False, Point(100, 0), 0, 10.0)
+        record = bot.ShotRecord(
+            12.3456, 20.0, context.origin, (context, plan, 2, 0), 2, 0,
+            Point(100, 0), 99.0,
+        )
+
+        self.assertEqual(bot._matching_shot_index((record,), 12.3456, 20.0, Point(12.25, -3.5)), 0)
+        self.assertIsNone(bot._matching_shot_index((record,), 12.3457, 20.0, Point(12.25, -3.5)))
+        self.assertIsNone(bot._matching_shot_index((record,), 12.3456, 20.0, Point(12.5, -3.5)))
+
+    def test_completion_leaves_wire_indistinguishable_records_unassigned(self) -> None:
+        context = AimContext(Point(12.25, -3.5), (Point(100, 0),), 4, 0)
+        plan = ShotPlan(12.3456, 20.0, False, Point(100, 0), 0, 10.0)
+        first = bot.ShotRecord(12.3456, 20.0, context.origin, (context, plan, 2, 0), 2, 0,
+                               Point(100, 0), 99.0)
+        second = bot.ShotRecord(12.3456, 20.0, context.origin, (context, plan, 3, 0), 3, 0,
+                                Point(100, 0), 99.0)
+
+        self.assertIsNone(bot._matching_shot_index((first, second), 12.3456, 20.0,
+                                                   Point(12.25, -3.5)))
+
     def _complete_shot_after_target_drift(self, drift: float) -> ProtocolHarness:
         harness = ProtocolHarness(self, min_shot_interval=0.0)
         plan = ShotPlan(0.0, 20.0, False, Point(100, 0), 0, 10.0)
@@ -233,7 +256,8 @@ class BotProtocolTests(unittest.TestCase):
     def test_shot_record_fields_and_default(self) -> None:
         context = AimContext(Point(0, 0), (Point(10, 0),), 4, 0)
         plan = ShotPlan(0.0, 10.0, True, Point(10, 0), 0, 2.0)
-        record = bot.ShotRecord(0.0, 10.0, (context, plan, 2, 0), 2, 0, Point(10, 0), 99.0)
+        record = bot.ShotRecord(0.0, 10.0, context.origin, (context, plan, 2, 0), 2, 0,
+                                Point(10, 0), 99.0)
         self.assertEqual((record.angle, record.speed, record.target_pid, record.target_generation), (0.0, 10.0, 2, 0))
         self.assertEqual(record.target_point, Point(10, 0))
         self.assertEqual(record.safety_expires_at, 99.0)
@@ -284,6 +308,19 @@ class BotProtocolTests(unittest.TestCase):
             self.assertNotAlmostEqual(shot1[0], shot2[0])
             with self.assertRaises(StopIteration):
                 next(plans)
+
+    def test_run_retries_after_target_lock_expires_on_quiet_socket(self) -> None:
+        harness = ProtocolHarness(self, min_shot_interval=0.0)
+        plan = ShotPlan(10.0, 20.0, False, Point(100, 0), 0, 10.0)
+        with patch.object(bot, "choose_informed_shot", return_value=plan):
+            harness.send(packet(1, 1) + position(1, 0, 0) + position(2, 100, 0))
+            harness.send(packet(9, 0, struct.pack("<I", 32)))
+            first_shot = harness.wait_shot()
+            harness.send(packet(5, 1, struct.pack("<dd", *first_shot)))
+            harness.peer.settimeout(8.0)
+            second_shot = harness.wait_shot()
+
+        self.assertEqual(first_shot, second_shot)
 
     def test_run_position_update_invalidates_generation_and_reaims(self) -> None:
         harness = ProtocolHarness(self)

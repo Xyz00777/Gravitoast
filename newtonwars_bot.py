@@ -103,12 +103,37 @@ class Options:
 class ShotRecord:
     angle: float
     speed: float
+    origin: Point
     attempt: tuple[AimContext, ShotPlan, int | None, int]
     target_pid: int | None
     target_generation: int
     target_point: Point
     safety_expires_at: float
     target_moved: bool = False
+
+
+def _matching_shot_index(
+    history: tuple[ShotRecord, ...] | list[ShotRecord],
+    angle: float,
+    speed: float,
+    origin: Point,
+) -> int | None:
+    matches = tuple(
+        idx for idx, record in enumerate(history)
+        if angle == record.angle and speed == record.speed and origin == record.origin
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        first = history[matches[0]]
+        if all(
+            history[idx].origin == first.origin
+            and history[idx].target_pid == first.target_pid
+            and history[idx].target_point == first.target_point
+            for idx in matches[1:]
+        ):
+            return matches[0]
+    return None
 
 
 def read_exact(connection: socket.socket, size: int) -> bytes:
@@ -366,6 +391,7 @@ def run(options: Options) -> None:
             print(f"animating player name with {animation} every {interval:.2f}s", flush=True)
 
         own_id: int | None = None
+        hidden_pipeline = os.environ.get("NW_HIDDEN_PIPELINE") == "1"
         players: dict[int, Point] = {}
         planets: tuple[Planet, ...] = ()
         gravity = GravityField()
@@ -394,6 +420,8 @@ def run(options: Options) -> None:
         move_generations: dict[int, int] = {}
         awaiting_respawn: dict[int, float] = {}
         awaiting_launch_ack = False
+        pending_launch_acks: deque[tuple[float, float]] = deque()
+        launch_times: dict[tuple[float, float, Point], float] = {}
         reported_regions: set[tuple[int, int]] = set()
         spawn_points: set[Point] = set()
         traces_seen = 0
@@ -410,7 +438,20 @@ def run(options: Options) -> None:
 
         while True:
             now = time.monotonic()
-            if started and shot_started_at > 0.0 and now - shot_started_at > 12.0:
+            if hidden_pipeline:
+                expired_launches = tuple(
+                    key for key, sent_at in launch_times.items() if now - sent_at > 12.0
+                )
+                for angle, speed, origin in expired_launches:
+                    dbg(f"shot in flight timed out after {now - launch_times[(angle, speed, origin)]:.1f}s without server completion; unlocking")
+                    launch_times.pop((angle, speed, origin), None)
+                    pending_launch_acks.remove((angle, speed)) if (angle, speed) in pending_launch_acks else None
+                    timed_out = next((record for record in shot_history if (record.angle, record.speed, record.origin) == (angle, speed, origin)), None)
+                    if timed_out is not None:
+                        shot_history.remove(timed_out)
+                        if timed_out.target_pid is not None and not any(record.target_pid == timed_out.target_pid for record in shot_history):
+                            in_flight_targets.pop(timed_out.target_pid, None)
+            elif started and shot_started_at > 0.0 and now - shot_started_at > 12.0:
                 dbg(f"shot in flight timed out after {now - shot_started_at:.1f}s without server completion; unlocking")
                 started = False
                 active_shot = None
@@ -489,6 +530,7 @@ def run(options: Options) -> None:
                         gravity.clear()
                         last_sent_speed = None
                         feedback.clear()
+                        feedback.clear_recent_shots()
                         reported_regions.clear()
                         spawn_points.clear()
                         move_generations.clear()
@@ -496,6 +538,7 @@ def run(options: Options) -> None:
                             visualizer.clear()
                         spawn_points.update(position_changes.values())
                         started = False; awaiting_launch_ack = False; in_flight_targets.clear(); shot_history.clear(); awaiting_respawn.clear()
+                        pending_launch_acks.clear(); launch_times.clear()
                         external_shots.clear()
                         active_shot = None
                         active_attempt = None
@@ -524,7 +567,11 @@ def run(options: Options) -> None:
                     dbg(f"player {player_id} shot begin: speed={speed:.1f}, angle={angle:.2f}°")
                     if player_id == own_id and speed >= 5.0:
                         print(f"shot accepted: speed={speed:.1f}, angle={angle:.2f}°", flush=True)
-                        if awaiting_launch_ack:
+                        if hidden_pipeline:
+                            ack_index = next((index for index, pending in enumerate(pending_launch_acks) if pending == (angle, speed)), None)
+                            if ack_index is not None:
+                                del pending_launch_acks[ack_index]
+                        elif awaiting_launch_ack:
                             started = False
                             awaiting_launch_ack = False
                     elif (
@@ -583,6 +630,7 @@ def run(options: Options) -> None:
                                 awaiting_respawn[hit_pid] = time.monotonic() + 0.5
                     hidden_layout = not informed or options.mode == "search"
                     if not (informed and options.mode != "search"):
+                        # Keep trajectory learning even when target movement gates target-specific correction below.
                         learned = gravity.observe_path(path, tuple(players.values()), angle, speed)
                     else:
                         learned = 0
@@ -613,17 +661,13 @@ def run(options: Options) -> None:
                         )
                     matched_attempt = None
                     matched_record: ShotRecord | None = None
-                    if player_id == own_id and shot_history:
-                        matching_indices = [
-                            idx for idx, record in enumerate(shot_history)
-                            if math.isclose(speed, record.speed, abs_tol=1e-4)
-                            and math.isclose(angle, record.angle, abs_tol=1e-2)
-                        ]
-                        if len(matching_indices) == 1:
-                            history_index = matching_indices[0]
+                    if player_id == own_id and shot_history and path:
+                        history_index = _matching_shot_index(shot_history, angle, speed, path[0])
+                        if history_index is not None:
                             matched_record = shot_history[history_index]
                             matched_attempt = matched_record.attempt
                             del shot_history[history_index]
+                            launch_times.pop((matched_record.angle, matched_record.speed, matched_record.origin), None)
                             target_pid = matched_record.target_pid
                             target_generation = matched_record.target_generation
                     elif player_id != own_id and speed >= 5.0 and player_id in external_shots and external_shots[player_id]:
@@ -640,7 +684,7 @@ def run(options: Options) -> None:
                             shots.popleft()
                         if not shots:
                             external_shots.pop(player_id, None)
-                    if player_id == own_id and matched_attempt is not None and math.isclose(speed, matched_attempt[1].speed, abs_tol=1e-4) and math.isclose(angle, matched_attempt[1].angle, abs_tol=1e-2):
+                    if player_id == own_id and matched_attempt is not None:
                         is_hit = False
                         is_crashed = False
                         observed_dist = None
@@ -773,7 +817,7 @@ def run(options: Options) -> None:
                                     hit=is_hit,
                                     crashed=is_crashed,
                                 )
-                        if not awaiting_launch_ack:
+                        if not hidden_pipeline and not awaiting_launch_ack:
                             started = False
                         active_shot = None
                         if active_attempt == matched_attempt:
@@ -851,7 +895,7 @@ def run(options: Options) -> None:
                                         for k, b in feedback.best_outcome.items()
                                         if b.distance > (55.0 if pending_context.min_slingshots > 0 else 28.0) and k.origin == pending_context.origin
                                     }
-                                    alternate_plans = [] if os.environ.get("NW_HIDDEN_ACCURACY") == "1" else None
+                                    alternate_plans = [] if os.environ.get("NW_HIDDEN_ACCURACY", "1") != "0" else None
                                     plan = choose_hidden_shot(
                                         pending_context,
                                         gravity,
@@ -944,6 +988,27 @@ def run(options: Options) -> None:
                                     plan.slingshots,
                                     plan.flight_frames,
                                 )
+                                if hidden_pipeline and target_pid is not None and (
+                                    target_pid in in_flight_targets
+                                    and in_flight_targets[target_pid][0] == move_generations.get(target_pid, 0)
+                                ):
+                                    dbg(f"deferring launch at locked target {target_pid}")
+                                    pending_context = None
+                                    waiting_for_energy = True
+                                    energy_retry_at = time.monotonic() + (0.2 if loopback else 0.75)
+                                    continue
+                                if hidden_pipeline and any(
+                                    record.angle == wire_angle
+                                    and record.speed == wire_speed
+                                    and record.origin == pending_context.origin
+                                    and record.target_pid != target_pid
+                                    for record in shot_history
+                                ):
+                                    dbg("deferring duplicate outstanding shot tuple aimed at a different target")
+                                    pending_context = None
+                                    waiting_for_energy = True
+                                    energy_retry_at = time.monotonic() + (0.2 if loopback else 0.75)
+                                    continue
                                 total_aim_ms = (time.monotonic() - planning_started) * 1000.0
                                 payload_text = (f"v {speed_text}\n" if last_sent_speed is None or abs(wire_speed - last_sent_speed) > 1e-6 else "") + f"{angle_text}\n"
                                 payload = payload_text.encode()
@@ -970,7 +1035,11 @@ def run(options: Options) -> None:
                                 if target_pid is not None:
                                     in_flight_targets[target_pid] = (generation, lock_expiry)
                                 target_point = players[target_pid] if target_pid is not None else plan.target
-                                shot_history.append(ShotRecord(wire_angle, wire_speed, active_attempt, target_pid, generation, target_point, history_expiry))
+                                shot_history.append(ShotRecord(
+                                    wire_angle, wire_speed, pending_context.origin, active_attempt,
+                                    target_pid, generation, target_point, history_expiry,
+                                ))
+                                launch_times[(wire_angle, wire_speed, pending_context.origin)] = time.monotonic()
                                 send(payload)
                                 feedback.record_shot(pending_context.origin, wire_angle, wire_speed)
                                 if _replay_capture:
@@ -996,6 +1065,8 @@ def run(options: Options) -> None:
                                 last_shot_sent_at = time.monotonic()
                                 started = True
                                 awaiting_launch_ack = True
+                                if hidden_pipeline:
+                                    pending_launch_acks.append((wire_angle, wire_speed))
                                 shot_started_at = time.monotonic()
                                 active_shot = (plan.angle, plan.speed)
                                 pending_context = None
@@ -1017,12 +1088,14 @@ def run(options: Options) -> None:
                         gravity.clear()
                         last_sent_speed = None
                         feedback.clear()
+                        feedback.clear_recent_shots()
                         reported_regions.clear()
                         spawn_points.clear()
                         move_generations.clear()
                         if visualizer is not None:
                             visualizer.clear()
                         started = False; awaiting_launch_ack = False; in_flight_targets.clear(); shot_history.clear(); awaiting_respawn.clear()
+                        pending_launch_acks.clear(); launch_times.clear()
                         external_shots.clear()
                         active_shot = None
                         active_attempt = None
@@ -1042,7 +1115,7 @@ def run(options: Options) -> None:
                 case other:
                     if other not in (168632382, 1701736294, 0x0A0D223E, 73790, 1634300500): raise ConnectionError(f"unknown server message type {other}")
 
-            if own_id is None or own_id not in players or started:
+            if own_id is None or own_id not in players or (started if not hidden_pipeline else len(shot_history) >= 2):
                 continue
             now_m = time.monotonic()
             in_flight_targets = {pid: lock for pid, lock in in_flight_targets.items() if lock[1] > now_m and pid in players}
@@ -1060,6 +1133,23 @@ def run(options: Options) -> None:
                 pending_context = None
                 energy_request_pending = False
                 waiting_for_energy = False
+                lock_expiries = tuple(
+                    expiry for pid, (_, expiry) in in_flight_targets.items()
+                    if pid in players and pid != own_id
+                )
+                if lock_expiries:
+                    timeout = max(0.0, min(lock_expiries) - time.monotonic())
+                    readable, _, _ = select.select((connection,), (), (), timeout)
+                    if not readable:
+                        now_m = time.monotonic()
+                        in_flight_targets = {
+                            pid: lock for pid, lock in in_flight_targets.items()
+                            if lock[1] > now_m and pid in players
+                        }
+                        if own_id in players and any(pid != own_id for pid in players):
+                            send(b"u\n")
+                            energy_request_pending = True
+                            energy_retry_at = now_m + (0.2 if loopback else 0.75)
                 continue
             enemies = unengaged
             if not enemies:
