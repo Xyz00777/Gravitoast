@@ -70,6 +70,412 @@ void batch_cell_residuals(const double *samples, const size_t *offsets,
         }
     }
 }
+
+static int solve_3x3(const double A[9], const double b[3], double x[3]) {
+    double M[3][4];
+    for (int r = 0; r < 3; ++r) {
+        M[r][0] = A[3*r]; M[r][1] = A[3*r+1]; M[r][2] = A[3*r+2]; M[r][3] = b[r];
+    }
+    for (int col = 0; col < 3; ++col) {
+        int piv = col;
+        double best = fabs(M[col][col]);
+        for (int r = col + 1; r < 3; ++r) {
+            double v = fabs(M[r][col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best < 1e-12) return 0;
+        if (piv != col) {
+            for (int c = col; c < 4; ++c) {
+                double t = M[col][c]; M[col][c] = M[piv][c]; M[piv][c] = t;
+            }
+        }
+        double inv = 1.0 / M[col][col];
+        for (int r = col + 1; r < 3; ++r) {
+            double f = M[r][col] * inv;
+            for (int c = col + 1; c < 4; ++c) M[r][c] -= f * M[col][c];
+        }
+    }
+    for (int r = 2; r >= 0; --r) {
+        double sum = M[r][3];
+        for (int c = r + 1; c < 3; ++c) sum -= M[r][c] * x[c];
+        x[r] = sum / M[r][r];
+    }
+    return isfinite(x[0]) && isfinite(x[1]) && isfinite(x[2]);
+}
+
+static double eval_planet_obj(
+    size_t idx, double cx, double cy, double r,
+    size_t n_planets, const double *px, const double *py, const double *pr,
+    const double *samples, const double *other_ax, const double *other_ay, size_t n_samples,
+    const double *contacts, const double *pre_pts, size_t c_start, size_t c_end,
+    const double *free_pts, size_t n_free,
+    const double *excl_pts, size_t n_excl,
+    double bw, double bh
+) {
+    if (r < 20.0 || r > 40.0) return 1e30;
+    if (cx < r - 1.0 || cx > bw - r + 1.0 || cy < r - 1.0 || cy > bh - r + 1.0) return 1e30;
+    for (size_t j = 0; j < n_planets; ++j) {
+        if (j == idx) continue;
+        double dx = cx - px[j], dy = cy - py[j];
+        double min_d = r + pr[j] - 0.5;
+        if (dx*dx + dy*dy < min_d * min_d) return 1e30;
+    }
+    for (size_t e = 0; e < n_excl; ++e) {
+        double dx = cx - excl_pts[2*e], dy = cy - excl_pts[2*e+1];
+        double min_d = r + 4.0;
+        if (dx*dx + dy*dy < min_d * min_d) return 1e30;
+    }
+    double loss = 0.0;
+    double m = (r * r * r) * 0.1;
+    double r_in_sq = (r - 1.0) * (r - 1.0);
+    size_t n_c = c_end - c_start;
+    if (n_c > 0) {
+        double cw = 3.5 / (double)n_c;
+        for (size_t k = c_start; k < c_end; ++k) {
+            double dx = contacts[2*k] - cx, dy = contacts[2*k+1] - cy;
+            double d = sqrt(dx*dx + dy*dy);
+            double err = d - r;
+            loss += cw * err * err;
+            double pdx = pre_pts[2*k] - cx, pdy = pre_pts[2*k+1] - cy;
+            double dq = sqrt(pdx*pdx + pdy*pdy);
+            if (dq <= r + 0.3) {
+                double pen = (r + 0.8 - dq);
+                loss += (50.0 / (double)n_c) * pen * pen;
+            }
+        }
+    }
+    double min_free_sq = (r + 1.0) * (r + 1.0);
+    for (size_t f = 0; f < n_free; ++f) {
+        double dx = free_pts[2*f] - cx;
+        if (dx < -42.0 || dx > 42.0) continue;
+        double dy = free_pts[2*f+1] - cy;
+        if (dy < -42.0 || dy > 42.0) continue;
+        double d2 = dx*dx + dy*dy;
+        if (d2 < min_free_sq) min_free_sq = d2;
+    }
+    double clear_r = sqrt(min_free_sq);
+    double clear_margin = n_c >= 3 ? (r - 1.2) : (r - 0.6);
+    if (clear_r < clear_margin) {
+        double pen = clear_margin - clear_r;
+        loss += 70.0 * pen * pen;
+    }
+    double g_sum = 0.0;
+    size_t g_cnt = 0;
+    for (size_t s = 0; s < n_samples; ++s) {
+        double sx = samples[4*s], sy = samples[4*s+1];
+        double dx = cx - sx, dy = cy - sy;
+        double d2 = dx*dx + dy*dy;
+        if (d2 > 210.0 * 210.0) continue;
+        if (d2 < r_in_sq) {
+            g_sum += 0.45;
+            g_cnt++;
+            continue;
+        }
+        double d = sqrt(d2);
+        double f = m / (d2 * d);
+        double rx = (samples[4*s+2] - other_ax[s]) - dx * f;
+        double ry = (samples[4*s+3] - other_ay[s]) - dy * f;
+        double rax = samples[4*s+2] - other_ax[s];
+        double ray = samples[4*s+3] - other_ay[s];
+        double norm = 0.06 + rax*rax + ray*ray;
+        double ratio = (rx*rx + ry*ry) / norm;
+        /* Cauchy robust loss: log(1 + ratio / 0.25) * 0.25 */
+        g_sum += 0.25 * log1p(ratio * 4.0);
+        g_cnt++;
+    }
+    if (g_cnt > 0) {
+        double gw = g_cnt >= 6 ? 16.0 : 10.0;
+        loss += gw * (g_sum / (double)g_cnt);
+    }
+    return loss;
+}
+
+void joint_fit_planets(
+    size_t n_planets, double *px, double *py, double *pr,
+    const double *samples, size_t n_samples,
+    const double *contacts, const double *pre_pts, const size_t *c_offsets,
+    const double *free_pts, size_t n_free,
+    const double *excl_pts, size_t n_excl,
+    double bw, double bh, int n_sweeps
+) {
+    if (n_planets == 0 || n_samples == 0) return;
+    if (n_samples > 2048) n_samples = 2048;
+    double tot_ax[2048], tot_ay[2048];
+    double other_ax[2048], other_ay[2048];
+
+    for (size_t s = 0; s < n_samples; ++s) {
+        double sx = samples[4*s], sy = samples[4*s+1];
+        double ax = 0.0, ay = 0.0;
+        for (size_t p = 0; p < n_planets; ++p) {
+            double dx = px[p] - sx, dy = py[p] - sy;
+            double d2 = dx*dx + dy*dy;
+            double r2 = pr[p] * pr[p];
+            if (d2 < r2) d2 = r2;
+            double f = (pr[p]*pr[p]*pr[p]*0.1) / (d2 * sqrt(d2));
+            ax += dx * f; ay += dy * f;
+        }
+        tot_ax[s] = ax; tot_ay[s] = ay;
+    }
+
+    for (int sweep = 0; sweep < n_sweeps; ++sweep) {
+        for (size_t p = 0; p < n_planets; ++p) {
+            double cx = px[p], cy = py[p], r = pr[p];
+            double m = r * r * r * 0.1;
+            double r2 = r * r;
+            for (size_t s = 0; s < n_samples; ++s) {
+                double sx = samples[4*s], sy = samples[4*s+1];
+                double dx = cx - sx, dy = cy - sy;
+                double d2 = dx*dx + dy*dy;
+                if (d2 < r2) d2 = r2;
+                double f = m / (d2 * sqrt(d2));
+                other_ax[s] = tot_ax[s] - dx * f;
+                other_ay[s] = tot_ay[s] - dy * f;
+            }
+
+            size_t c_start = c_offsets[p], c_end = c_offsets[p + 1];
+            double cur_obj = eval_planet_obj(
+                p, cx, cy, r, n_planets, px, py, pr,
+                samples, other_ax, other_ay, n_samples,
+                contacts, pre_pts, c_start, c_end,
+                free_pts, n_free, excl_pts, n_excl, bw, bh
+            );
+            if (cur_obj >= 1e29) continue;
+
+            for (int iter = 0; iter < 3; ++iter) {
+                double H[9] = {0.0}, g[3] = {0.0};
+                double m_cur = r * r * r * 0.1;
+                size_t g_cnt = 0;
+                for (size_t s = 0; s < n_samples; ++s) {
+                    double sx = samples[4*s], sy = samples[4*s+1];
+                    double dx = cx - sx, dy = cy - sy;
+                    double d2 = dx*dx + dy*dy;
+                    if (d2 > 210.0 * 210.0 || d2 < (r - 0.5) * (r - 0.5)) continue;
+                    g_cnt++;
+                }
+                double gw = g_cnt > 0 ? ((g_cnt >= 6 ? 16.0 : 10.0) / (double)g_cnt) : 0.0;
+                for (size_t s = 0; s < n_samples; ++s) {
+                    double sx = samples[4*s], sy = samples[4*s+1];
+                    double dx = cx - sx, dy = cy - sy;
+                    double d2 = dx*dx + dy*dy;
+                    if (d2 > 210.0 * 210.0 || d2 < (r - 0.5) * (r - 0.5)) continue;
+                    double d = sqrt(d2);
+                    double inv_d3 = 1.0 / (d2 * d);
+                    double inv_d5 = inv_d3 / d2;
+                    double ax_p = m_cur * dx * inv_d3;
+                    double ay_p = m_cur * dy * inv_d3;
+                    double rax = samples[4*s+2] - other_ax[s];
+                    double ray = samples[4*s+3] - other_ay[s];
+                    double ex = ax_p - rax;
+                    double ey = ay_p - ray;
+                    double norm = 0.06 + rax*rax + ray*ray;
+                    double ratio = (ex*ex + ey*ey) / norm;
+                    double w = gw / (norm * (1.0 + 4.0 * ratio));
+
+                    double jx0 = m_cur * (inv_d3 - 3.0 * dx * dx * inv_d5);
+                    double jx1 = -3.0 * m_cur * dx * dy * inv_d5;
+                    double jx2 = (3.0 / r) * ax_p;
+                    double jy0 = jx1;
+                    double jy1 = m_cur * (inv_d3 - 3.0 * dy * dy * inv_d5);
+                    double jy2 = (3.0 / r) * ay_p;
+
+                    double Jx[3] = {jx0, jx1, jx2};
+                    double Jy[3] = {jy0, jy1, jy2};
+                    for (int a = 0; a < 3; ++a) {
+                        g[a] -= w * (Jx[a] * ex + Jy[a] * ey);
+                        for (int b = 0; b < 3; ++b) {
+                            H[3*a + b] += w * (Jx[a] * Jx[b] + Jy[a] * Jy[b]);
+                        }
+                    }
+                }
+                size_t n_c = c_end - c_start;
+                if (n_c > 0) {
+                    double cw = 3.5 / (double)n_c;
+                    for (size_t k = c_start; k < c_end; ++k) {
+                        double dx = cx - contacts[2*k], dy = cy - contacts[2*k+1];
+                        double d = sqrt(dx*dx + dy*dy);
+                        if (d < 1e-6) continue;
+                        double err = d - r;
+                        double J[3] = {dx / d, dy / d, -1.0};
+                        for (int a = 0; a < 3; ++a) {
+                            g[a] -= cw * J[a] * err;
+                            for (int b = 0; b < 3; ++b) H[3*a + b] += cw * J[a] * J[b];
+                        }
+                    }
+                }
+                /* Levenberg-Marquardt damping */
+                H[0] += 0.25; H[4] += 0.25; H[8] += 0.50;
+                double delta[3];
+                if (!solve_3x3(H, g, delta)) break;
+                double step_pos = sqrt(delta[0]*delta[0] + delta[1]*delta[1]);
+                if (step_pos > 4.0) {
+                    double sc = 4.0 / step_pos;
+                    delta[0] *= sc; delta[1] *= sc;
+                }
+                if (delta[2] > 2.5) delta[2] = 2.5;
+                if (delta[2] < -2.5) delta[2] = -2.5;
+
+                int accepted = 0;
+                for (double alpha = 1.0; alpha >= 0.125; alpha *= 0.5) {
+                    double ncx = cx + alpha * delta[0];
+                    double ncy = cy + alpha * delta[1];
+                    double nr = fmax(20.0, fmin(40.0, r + alpha * delta[2]));
+                    double nobj = eval_planet_obj(
+                        p, ncx, ncy, nr, n_planets, px, py, pr,
+                        samples, other_ax, other_ay, n_samples,
+                        contacts, pre_pts, c_start, c_end,
+                        free_pts, n_free, excl_pts, n_excl, bw, bh
+                    );
+                    if (nobj + 1e-5 < cur_obj) {
+                        cx = ncx; cy = ncy; r = nr; cur_obj = nobj;
+                        accepted = 1;
+                        break;
+                    }
+                }
+                if (!accepted) break;
+            }
+
+            px[p] = cx; py[p] = cy; pr[p] = r;
+            double nm = r * r * r * 0.1;
+            double nr2 = r * r;
+            for (size_t s = 0; s < n_samples; ++s) {
+                double sx = samples[4*s], sy = samples[4*s+1];
+                double dx = cx - sx, dy = cy - sy;
+                double d2 = dx*dx + dy*dy;
+                if (d2 < nr2) d2 = nr2;
+                double f = nm / (d2 * sqrt(d2));
+                tot_ax[s] = other_ax[s] + dx * f;
+                tot_ay[s] = other_ay[s] + dy * f;
+            }
+        }
+    }
+}
+
+size_t scan_residual_planets(
+    const double *res_samples, size_t n_res,
+    const double *known_px, const double *known_py, const double *known_pr, size_t n_known,
+    const double *free_pts, size_t n_free,
+    const double *excl_pts, size_t n_excl,
+    double bw, double bh,
+    double *out_candidates, size_t max_out
+) {
+    if (n_res < 4 || max_out == 0) return 0;
+    size_t found = 0;
+    double best_scores[8];
+    double best_cx[8], best_cy[8], best_r[8];
+    for (size_t i = 0; i < 8; ++i) best_scores[i] = 0.0;
+    size_t cap = max_out < 8 ? max_out : 8;
+
+    for (double cy = 30.0; cy <= bh - 30.0; cy += 28.0) {
+        for (double cx = 30.0; cx <= bw - 30.0; cx += 28.0) {
+            int blocked = 0;
+            for (size_t k = 0; k < n_known; ++k) {
+                double dx = cx - known_px[k], dy = cy - known_py[k];
+                double md = known_pr[k] + 24.0;
+                if (dx*dx + dy*dy < md * md) { blocked = 1; break; }
+            }
+            if (blocked) continue;
+            for (size_t e = 0; e < n_excl; ++e) {
+                double dx = cx - excl_pts[2*e], dy = cy - excl_pts[2*e+1];
+                if (dx*dx + dy*dy < 25.0 * 25.0) { blocked = 1; break; }
+            }
+            if (blocked) continue;
+
+            double num = 0.0, den = 0.0, null_e = 0.0;
+            int inward = 0, outward = 0;
+            for (size_t s = 0; s < n_res; ++s) {
+                double dx = cx - res_samples[4*s];
+                if (dx < -145.0 || dx > 145.0) continue;
+                double dy = cy - res_samples[4*s+1];
+                if (dy < -145.0 || dy > 145.0) continue;
+                double d2 = dx*dx + dy*dy;
+                if (d2 > 145.0 * 145.0 || d2 < 21.0 * 21.0) continue;
+                double d = sqrt(d2);
+                double ax = res_samples[4*s+2], ay = res_samples[4*s+3];
+                double a2 = ax*ax + ay*ay;
+                double amag = sqrt(a2);
+                double dot = ax * dx + ay * dy;
+                double cos_a = amag > 1e-6 ? dot / (amag * d) : 0.0;
+                if (amag >= 0.10) {
+                    if (cos_a >= 0.68) inward++;
+                    else if (cos_a <= -0.20) outward++;
+                }
+                double inv_d3 = 1.0 / (d2 * d);
+                num += dot * inv_d3;
+                den += 1.0 / (d2 * d2);
+                null_e += a2;
+            }
+            if (inward < 4 || inward <= outward * 2 || den <= 1e-12 || null_e < 0.08) continue;
+            double m_est = num / den;
+            if (m_est < 720.0 || m_est > 6700.0) continue;
+            double r_est = cbrt(10.0 * m_est);
+            if (r_est < 20.0) r_est = 20.0;
+            if (r_est > 40.0) r_est = 40.0;
+            double clear_sq = 42.0 * 42.0;
+            for (size_t f = 0; f < n_free; ++f) {
+                double dx = cx - free_pts[2*f];
+                if (dx < -42.0 || dx > 42.0) continue;
+                double dy = cy - free_pts[2*f+1];
+                if (dy < -42.0 || dy > 42.0) continue;
+                double d2 = dx*dx + dy*dy;
+                if (d2 < clear_sq) clear_sq = d2;
+            }
+            if (clear_sq < (r_est - 0.5) * (r_est - 0.5)) continue;
+            for (size_t e = 0; e < n_excl; ++e) {
+                double dx = cx - excl_pts[2*e], dy = cy - excl_pts[2*e+1];
+                double md = r_est + 4.0;
+                if (dx*dx + dy*dy < md * md) { blocked = 1; break; }
+            }
+            if (blocked) continue;
+            double m_fit = (r_est * r_est * r_est) * 0.1;
+            double fit_e = 0.0;
+            for (size_t s = 0; s < n_res; ++s) {
+                double dx = cx - res_samples[4*s];
+                if (dx < -145.0 || dx > 145.0) continue;
+                double dy = cy - res_samples[4*s+1];
+                if (dy < -145.0 || dy > 145.0) continue;
+                double d2 = dx*dx + dy*dy;
+                if (d2 > 145.0 * 145.0 || d2 < 21.0 * 21.0) continue;
+                double f = m_fit / (d2 * sqrt(d2));
+                double ex = res_samples[4*s+2] - dx * f;
+                double ey = res_samples[4*s+3] - dy * f;
+                fit_e += ex*ex + ey*ey;
+            }
+            double reduction = (null_e - fit_e) / null_e;
+            if (reduction < 0.58 || (null_e - fit_e) < 0.08) continue;
+            double score = (null_e - fit_e) * reduction;
+
+            int replaced = 0;
+            for (size_t i = 0; i < found; ++i) {
+                double dx = cx - best_cx[i], dy = cy - best_cy[i];
+                if (dx*dx + dy*dy < 75.0 * 75.0) {
+                    if (score > best_scores[i]) {
+                        best_scores[i] = score; best_cx[i] = cx; best_cy[i] = cy; best_r[i] = r_est;
+                    }
+                    replaced = 1;
+                    break;
+                }
+            }
+            if (!replaced) {
+                if (found < cap) {
+                    best_scores[found] = score; best_cx[found] = cx; best_cy[found] = cy; best_r[found] = r_est;
+                    found++;
+                } else {
+                    size_t worst = 0;
+                    for (size_t i = 1; i < cap; ++i) if (best_scores[i] < best_scores[worst]) worst = i;
+                    if (score > best_scores[worst]) {
+                        best_scores[worst] = score; best_cx[worst] = cx; best_cy[worst] = cy; best_r[worst] = r_est;
+                    }
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < found; ++i) {
+        out_candidates[3*i] = best_cx[i];
+        out_candidates[3*i + 1] = best_cy[i];
+        out_candidates[3*i + 2] = best_r[i];
+    }
+    return found;
+}
 """
 
 
@@ -287,7 +693,7 @@ class GravityField:
         return self._planet_tuple
 
     def cell_residuals_list(self) -> list[tuple[float, float, float, float, float, int]]:
-        """Return (center_x, center_y, rx, ry, reliability, count) for all observed cells."""
+        """Return (center_x, center_y, rx, ry, reliability, count) on 50x50 sub-cells for sharp residual interpolation."""
         if (
             self._cached_residuals_list is not None
             and self._cached_residuals_samples == self.samples
@@ -295,44 +701,52 @@ class GravityField:
         ):
             return self._cached_residuals_list
         planets = self.planet_tuple()
-        dirty: list[tuple[tuple[int, int], AccelerationCell]] = []
-        for key, sample in self.cells.items():
-            cached = self._residual_cells.get(key)
-            if sample.count > 0 and (cached is None or cached[3] != sample.count):
-                dirty.append((key, sample))
+        sub_buckets: list[tuple[float, float, list[tuple[float, float, float, float]], float]] = []
+        for sample in self.cells.values():
+            if not sample.raw:
+                continue
+            quads: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+            for raw in sample.raw:
+                qkey = (math.floor(raw[0] / 50.0), math.floor(raw[1] / 50.0))
+                quads.setdefault(qkey, []).append(raw)
+            for q_raw in quads.values():
+                cx = sum(r[0] for r in q_raw) / len(q_raw)
+                cy = sum(r[1] for r in q_raw) / len(q_raw)
+                sub_buckets.append((cx, cy, q_raw, sample.cached_consistency))
+
+        out: list[tuple[float, float, float, float, float, int]] = []
         accelerator = _RESIDUAL_ACCELERATOR
-        if dirty and accelerator is not None:
+        if sub_buckets and accelerator is not None:
             flat_samples = array("d")
-            offsets = array("Q")
-            offsets.append(0)
-            for _, sample in dirty:
-                for raw in sample.raw:
+            offsets = array("Q", [0])
+            for _, _, q_raw, _ in sub_buckets:
+                for raw in q_raw:
                     flat_samples.extend(raw)
-                offsets.append(offsets[-1] + len(sample.raw))
+                offsets.append(offsets[-1] + len(q_raw))
             flat_planets = array("d", (value for planet in planets for value in planet))
-            consistency = array("d", (sample.cached_consistency for _, sample in dirty))
+            consistency = array("d", (c for _, _, _, c in sub_buckets))
             sample_array = (ctypes.c_double * len(flat_samples)).from_buffer(flat_samples)
             offset_array = (ctypes.c_size_t * len(offsets)).from_buffer(offsets)
-            planet_array = (ctypes.c_double * len(flat_planets)).from_buffer(flat_planets)
+            planet_array = (ctypes.c_double * len(flat_planets)).from_buffer(flat_planets) if flat_planets else (ctypes.c_double * 4)()
             consistency_array = (ctypes.c_double * len(consistency)).from_buffer(consistency)
-            results = (ctypes.c_double * (3 * len(dirty)))()
+            results = (ctypes.c_double * (3 * len(sub_buckets)))()
             kernel = accelerator.batch_cell_residuals
             double_ptr = ctypes.POINTER(ctypes.c_double)
             size_ptr = ctypes.POINTER(ctypes.c_size_t)
             kernel.argtypes = [double_ptr, size_ptr, double_ptr, ctypes.c_size_t,
                                ctypes.c_size_t, double_ptr, double_ptr]
             kernel.restype = None
-            kernel(sample_array, offset_array, planet_array, len(planets), len(dirty), consistency_array, results)
-            for index, (key, sample) in enumerate(dirty):
-                self._residual_cells[key] = (
-                    results[3 * index], results[3 * index + 1], results[3 * index + 2], sample.count,
-                )
-        out: list[tuple[float, float, float, float, float, int]] = []
-        for key, sample in self.cells.items():
-            if sample.count > 0:
-                rx, ry, rel = self._cell_residual(key, sample)
+            kernel(sample_array, offset_array, planet_array, len(planets), len(sub_buckets), consistency_array, results)
+            for index, (cx, cy, q_raw, _) in enumerate(sub_buckets):
+                rel = results[3 * index + 2]
                 if rel > 0.0:
-                    out.append((sample.center_x, sample.center_y, rx, ry, rel, sample.count))
+                    out.append((cx, cy, results[3 * index], results[3 * index + 1], rel, len(q_raw)))
+        else:
+            for key, sample in self.cells.items():
+                if sample.count > 0:
+                    rx, ry, rel = self._cell_residual(key, sample)
+                    if rel > 0.0:
+                        out.append((sample.center_x, sample.center_y, rx, ry, rel, sample.count))
         self._cached_residuals_list = out
         self._cached_residuals_samples = self.samples
         self._cached_residuals_version = self.planet_version
@@ -415,8 +829,8 @@ class GravityField:
         cell_y = math.floor(qy / CELL_SIZE)
         inv_cell_sq = 1.0 / (CELL_SIZE * CELL_SIZE)
         wx = wy = wt = cov = 0.0
-        for xi in range(cell_x - 1, cell_x + 2):
-            for yi in range(cell_y - 1, cell_y + 2):
+        for xi in range(cell_x - 2, cell_x + 3):
+            for yi in range(cell_y - 2, cell_y + 3):
                 sample = self.cells.get((xi, yi))
                 if sample is None:
                     continue
@@ -480,10 +894,11 @@ class GravityField:
             return
         cx = math.floor(x / CELL_SIZE)
         cy = math.floor(y / CELL_SIZE)
-        min_kx = (cx - 2) * 5
-        max_kx = (cx + 3) * 5
-        min_ky = (cy - 2) * 5
-        max_ky = (cy + 3) * 5
+        ratio = CELL_SIZE / RESIDUAL_GRID
+        min_kx = math.floor((cx - 2) * ratio)
+        max_kx = math.ceil((cx + 3) * ratio)
+        min_ky = math.floor((cy - 2) * ratio)
+        max_ky = math.ceil((cy + 3) * ratio)
         for kx in range(min_kx, max_kx + 1):
             for ky in range(min_ky, max_ky + 1):
                 self.acceleration_cache.pop((kx, ky), None)
@@ -517,8 +932,9 @@ class GravityField:
             if id(o) not in excluded and 144.0 < (o.center_x - cx) ** 2 + (o.center_y - cy) ** 2 <= limit_other_sq
         ]
         candidates: list[tuple[float, float, float, float, float]] = []
-        for xi in range(cell_x - 1, cell_x + 2):
-            for yi in range(cell_y - 1, cell_y + 2):
+        cell_span = max(1, math.ceil(max_dist / CELL_SIZE))
+        for xi in range(cell_x - cell_span, cell_x + cell_span + 1):
+            for yi in range(cell_y - cell_span, cell_y + cell_span + 1):
                 cell = self.cells.get((xi, yi))
                 if cell is None:
                     continue
@@ -967,6 +1383,199 @@ class GravityField:
             if not merged:
                 i += 1
 
+    def _joint_optimize_clusters(self, exclusions: tuple[Point, ...] = ()) -> bool:
+        """Jointly refine all discovered planets against all acceleration samples, contacts, and barriers in C."""
+        accelerator = _RESIDUAL_ACCELERATOR
+        if accelerator is None or not self.impact_clusters or self.samples < 8:
+            return False
+        clusters = self.impact_clusters
+        n_planets = len(clusters)
+        raw_samples: list[tuple[float, float, float, float]] = []
+        for cell in self.cells.values():
+            raw = cell.raw
+            if not raw:
+                continue
+            step = max(1, len(raw) // 6)
+            for item in raw[::step]:
+                raw_samples.append(item)
+                if len(raw_samples) >= 2048:
+                    break
+            if len(raw_samples) >= 2048:
+                break
+        if len(raw_samples) < 6:
+            return False
+
+        px = array("d", (cl.center_x for cl in clusters))
+        py = array("d", (cl.center_y for cl in clusters))
+        pr = array("d", (cl.radius for cl in clusters))
+        old_sig = tuple((round(cl.center_x, 2), round(cl.center_y, 2), round(cl.radius, 2)) for cl in clusters)
+
+        flat_samples = array("d", (v for item in raw_samples for v in item))
+        contacts = array("d")
+        pre_pts = array("d")
+        c_offsets = array("Q", [0])
+        for cl in clusters:
+            tail_c = cl.contacts[-24:]
+            tail_p = cl.pre_points[-24:]
+            for pt, pre in zip(tail_c, tail_p):
+                contacts.append(pt.x)
+                contacts.append(pt.y)
+                pre_pts.append(pre.x)
+                pre_pts.append(pre.y)
+            c_offsets.append(len(contacts) // 2)
+
+        free_pts = array("d")
+        for bucket in self.free_space.values():
+            for fx, fy in bucket[:4]:
+                free_pts.append(fx)
+                free_pts.append(fy)
+        excl_pts = array("d", (v for pt in exclusions for v in (pt.x, pt.y)))
+
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        size_ptr = ctypes.POINTER(ctypes.c_size_t)
+        kernel = accelerator.joint_fit_planets
+        kernel.argtypes = [
+            ctypes.c_size_t, double_ptr, double_ptr, double_ptr,
+            double_ptr, ctypes.c_size_t,
+            double_ptr, double_ptr, size_ptr,
+            double_ptr, ctypes.c_size_t,
+            double_ptr, ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double, ctypes.c_int,
+        ]
+        kernel.restype = None
+
+        px_a = (ctypes.c_double * n_planets).from_buffer(px)
+        py_a = (ctypes.c_double * n_planets).from_buffer(py)
+        pr_a = (ctypes.c_double * n_planets).from_buffer(pr)
+        samp_a = (ctypes.c_double * len(flat_samples)).from_buffer(flat_samples)
+        c_a = (ctypes.c_double * len(contacts)).from_buffer(contacts) if contacts else (ctypes.c_double * 2)()
+        p_a = (ctypes.c_double * len(pre_pts)).from_buffer(pre_pts) if pre_pts else (ctypes.c_double * 2)()
+        off_a = (ctypes.c_size_t * len(c_offsets)).from_buffer(c_offsets)
+        free_a = (ctypes.c_double * len(free_pts)).from_buffer(free_pts) if free_pts else (ctypes.c_double * 2)()
+        excl_a = (ctypes.c_double * len(excl_pts)).from_buffer(excl_pts) if excl_pts else (ctypes.c_double * 2)()
+
+        kernel(
+            n_planets, px_a, py_a, pr_a,
+            samp_a, len(raw_samples),
+            c_a, p_a, off_a,
+            free_a, len(free_pts) // 2,
+            excl_a, len(excl_pts) // 2,
+            BATTLEFIELD_W, BATTLEFIELD_H, 2,
+        )
+        changed = False
+        for i, cl in enumerate(clusters):
+            nx, ny, nr = px[i], py[i], max(20.0, min(40.0, pr[i]))
+            if math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nr):
+                cl.center_x = nx
+                cl.center_y = ny
+                cl.radius = nr
+                cl.mass = (nr ** 3) / 10.0
+                if (round(nx, 2), round(ny, 2), round(nr, 2)) != old_sig[i]:
+                    changed = True
+        return changed
+
+    def _discover_matched_filter_planets(self, exclusions: tuple[Point, ...] = ()) -> bool:
+        """Detect unimpacted planets directly from unexplained residual acceleration via a C 2D matched filter."""
+        accelerator = _RESIDUAL_ACCELERATOR
+        if accelerator is None or len(self.impact_clusters) >= 24 or self.samples < 12:
+            return False
+        clusters = self.impact_clusters
+        res_samples = array("d")
+        n_res = 0
+        for cell in self.cells.values():
+            if cell.count < 2 or cell.cached_consistency < 0.55:
+                continue
+            sx, sy = cell.center_x, cell.center_y
+            rax, ray = cell.mean_ax, cell.mean_ay
+            inside = False
+            for cl in clusters:
+                dx = cl.center_x - sx
+                dy = cl.center_y - sy
+                d2 = dx * dx + dy * dy
+                if d2 <= cl.radius * cl.radius * 0.90:
+                    inside = True
+                    break
+                d = math.sqrt(max(d2, cl.radius * cl.radius))
+                f = cl.mass / (d * d * d)
+                rax -= dx * f
+                ray -= dy * f
+            if inside:
+                continue
+            if rax * rax + ray * ray >= 0.0064:
+                res_samples.extend((sx, sy, rax, ray))
+                n_res += 1
+        if n_res < 4:
+            return False
+
+        n_known = len(clusters)
+        kpx = array("d", (cl.center_x for cl in clusters))
+        kpy = array("d", (cl.center_y for cl in clusters))
+        kpr = array("d", (cl.radius for cl in clusters))
+        free_pts = array("d")
+        for bucket in self.free_space.values():
+            for fx, fy in bucket[:4]:
+                free_pts.append(fx)
+                free_pts.append(fy)
+        excl_pts = array("d", (v for pt in exclusions for v in (pt.x, pt.y)))
+
+        double_ptr = ctypes.POINTER(ctypes.c_double)
+        kernel = accelerator.scan_residual_planets
+        kernel.argtypes = [
+            double_ptr, ctypes.c_size_t,
+            double_ptr, double_ptr, double_ptr, ctypes.c_size_t,
+            double_ptr, ctypes.c_size_t,
+            double_ptr, ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double,
+            double_ptr, ctypes.c_size_t,
+        ]
+        kernel.restype = ctypes.c_size_t
+
+        res_a = (ctypes.c_double * len(res_samples)).from_buffer(res_samples)
+        kpx_a = (ctypes.c_double * n_known).from_buffer(kpx) if n_known else (ctypes.c_double * 1)()
+        kpy_a = (ctypes.c_double * n_known).from_buffer(kpy) if n_known else (ctypes.c_double * 1)()
+        kpr_a = (ctypes.c_double * n_known).from_buffer(kpr) if n_known else (ctypes.c_double * 1)()
+        free_a = (ctypes.c_double * len(free_pts)).from_buffer(free_pts) if free_pts else (ctypes.c_double * 2)()
+        excl_a = (ctypes.c_double * len(excl_pts)).from_buffer(excl_pts) if excl_pts else (ctypes.c_double * 2)()
+        out_a = (ctypes.c_double * 12)()
+
+        found = kernel(
+            res_a, n_res,
+            kpx_a, kpy_a, kpr_a, n_known,
+            free_a, len(free_pts) // 2,
+            excl_a, len(excl_pts) // 2,
+            BATTLEFIELD_W, BATTLEFIELD_H,
+            out_a, 4,
+        )
+        if not found:
+            return False
+
+        added = False
+        for idx in range(found):
+            if len(self.impact_clusters) >= 24:
+                break
+            cx, cy, est_r = out_a[3 * idx], out_a[3 * idx + 1], max(20.0, min(40.0, out_a[3 * idx + 2]))
+            if any(math.hypot(cx - cl.center_x, cy - cl.center_y) < cl.radius + est_r - 1.0 for cl in self.impact_clusters):
+                continue
+            cand = ImpactCluster(center_x=cx, center_y=cy, radius=est_r, mass=(est_r ** 3) / 10.0, hits=1)
+            self._refit_cluster(cand)
+            if self.max_clear_radius(cand.center_x, cand.center_y) < cand.radius - 1.0:
+                continue
+            if any(math.hypot(cand.center_x - p.x, cand.center_y - p.y) < cand.radius + PLANET_PLAYER_CLEARANCE for p in exclusions):
+                continue
+            local = self._local_residual_samples(cand.center_x, cand.center_y, exclude=cand)
+            if len(local) < 3:
+                continue
+            null_loss = sum(
+                min(0.35, (rax * rax + ray * ray) / (0.08 + rax * rax + ray * ray))
+                for _, _, rax, ray in local
+            ) / len(local)
+            fit_loss = self._gravity_fit_loss(cand.center_x, cand.center_y, cand.radius, local)
+            if fit_loss < null_loss * 0.65:
+                self.impact_clusters.append(cand)
+                self._invalidate_cache_around(cand.center_x, cand.center_y)
+                added = True
+        return added
+
     def observe_path(
         self,
         path: tuple[Point, ...],
@@ -986,7 +1595,10 @@ class GravityField:
 
         # 2. Record full-step acceleration samples (exclude path[-1], which is a fractional collision substep)
         touched_cells: set[tuple[int, int]] = set()
-        if angle is not None and speed is not None and len(path) >= 2:
+        if angle is not None and speed is not None and len(path) == 2:
+            # path[1] is the terminal fractional collision substep, never a full 1-frame step.
+            self.dropped += 1
+        elif angle is not None and speed is not None and len(path) >= 3:
             vx0 = speed * math.cos(math.radians(angle))
             vy0 = -speed * math.sin(math.radians(angle))
             ax0 = 2.0 * (path[1].x - path[0].x - vx0)
@@ -1284,16 +1896,30 @@ class GravityField:
                 if cluster_changed:
                     self._merge_overlapping_clusters()
 
+        if self.paths_seen >= 6 and self.paths_seen % 6 == 0 and len(self.impact_clusters) < 24:
+            if self._discover_matched_filter_planets(player_positions):
+                self._merge_overlapping_clusters()
+                cluster_changed = True
+
+        if self.impact_clusters and (
+            (cluster_changed and (self.paths_seen <= 20 or self.paths_seen % 3 == 0))
+            or self.paths_seen % 8 == 0
+        ):
+            if self._joint_optimize_clusters(player_positions):
+                self._merge_overlapping_clusters()
+                cluster_changed = True
+
         if cluster_changed or self.paths_seen <= 16 or self.paths_seen % 4 == 0:
             self._cached_planets = None
             self.planet_version += 1
         if touched_cells and (self.acceleration_cache or self.residual_cache or self._residual_cells):
+            ratio = CELL_SIZE / RESIDUAL_GRID
             for cx, cy in touched_cells:
                 self._residual_cells.pop((cx, cy), None)
-                min_kx = (cx - 2) * 5
-                max_kx = (cx + 3) * 5
-                min_ky = (cy - 2) * 5
-                max_ky = (cy + 3) * 5
+                min_kx = math.floor((cx - 2) * ratio)
+                max_kx = math.ceil((cx + 3) * ratio)
+                min_ky = math.floor((cy - 2) * ratio)
+                max_ky = math.ceil((cy + 3) * ratio)
                 for kx in range(min_kx, max_kx + 1):
                     for ky in range(min_ky, max_ky + 1):
                         self.acceleration_cache.pop((kx, ky), None)
@@ -1354,7 +1980,7 @@ class GravityField:
                 confidence = min(1.0, region.supporting_paths / 4.0, region.ray_intersections / 6.0)
                 if confidence < 0.25:
                     continue
-            margin = 6.0 if region.hits <= 1 else (4.5 if region.hits == 2 else 3.5)
+            margin = 5.5 if region.hits <= 1 else (3.5 if region.hits == 2 else 2.2)
             r_obs = (region.radius + margin) * confidence
             min_p_dist = min((math.hypot(region.x - p.x, region.y - p.y) for p in exclusions), default=math.inf)
             if min_p_dist < region.radius + PLANET_PLAYER_CLEARANCE:

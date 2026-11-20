@@ -433,6 +433,7 @@ def run(options: Options) -> None:
         joined = False
         position_reset_done = False
         shot_number = 0
+        launch_number = 0
         shot_started_at = 0.0
         pending_context: AimContext | None = None
         energy_request_pending = False
@@ -442,6 +443,15 @@ def run(options: Options) -> None:
         external_shots: dict[int, deque[tuple[float, float, int | None, float]]] = {}
         move_generations: dict[int, int] = {}
         awaiting_respawn: dict[int, float] = {}
+        player_alive_since: dict[int, float] = {}
+        player_energy_est: dict[int, float] = {}
+        live_own_shots = 0
+        sim_hz_samples: deque[float] = deque(maxlen=9)
+        sim_launches: dict[tuple[int, float, float], deque[float]] = {}
+        last_shotfin_at = time.monotonic()
+        intermission_suspected = False
+        round_epoch = 0
+        deferred_send: dict[str, object] | None = None
         awaiting_launch_ack = False
         pending_launch_acks: deque[tuple[float, float]] = deque()
         launch_times: dict[tuple[float, float, Point], float] = {}
@@ -489,7 +499,110 @@ def run(options: Options) -> None:
                 pending_context = None
                 awaiting_launch_ack = False
 
-            if energy_request_pending or waiting_for_energy:
+            if deferred_send is not None and not select.select((connection,), (), (), 0.0)[0]:
+                ds = deferred_send
+                deferred_send = None
+                ds_epoch = ds["epoch"]
+                ds_origin = ds["origin"]
+                ds_target_pid = ds["target_pid"]
+                ds_gen = ds["generation"]
+                ds_use_planets = ds["use_planets"]
+                now_d = time.monotonic()
+                doomed_now = {
+                    v for q in external_shots.values() for (_, _, v, exp) in q if v is not None and exp > now_d
+                }
+                still_valid = (
+                    not intermission_suspected
+                    and ds_epoch == round_epoch
+                    and own_id in players
+                    and players[own_id] == ds_origin
+                    and (
+                        ds_target_pid is None
+                        or (
+                            ds_target_pid in players
+                            and move_generations.get(ds_target_pid, 0) == ds_gen
+                            and ds_target_pid not in awaiting_respawn
+                            and not (ds_use_planets and ds_target_pid in doomed_now)
+                        )
+                    )
+                )
+                if still_valid:
+                    ds_ctx: AimContext = ds["context"]  # type: ignore[assignment]
+                    ds_plan: ShotPlan = ds["plan"]  # type: ignore[assignment]
+                    ds_angle: float = ds["wire_angle"]  # type: ignore[assignment]
+                    ds_speed: float = ds["wire_speed"]  # type: ignore[assignment]
+                    ds_payload: bytes = ds["payload"]  # type: ignore[assignment]
+                    ds_aiming_mode: str = ds["aiming_mode"]  # type: ignore[assignment]
+                    ds_planning_ms: float = ds["planning_ms"]  # type: ignore[assignment]
+                    ds_total_aim_ms: float = ds["total_aim_ms"]  # type: ignore[assignment]
+                    ds_energy: float = ds["energy"]  # type: ignore[assignment]
+                    ds_obstacles: tuple[tuple[float, float, float], ...] = ds["obstacles"]  # type: ignore[assignment]
+                    ds_choice_reason: str | None = ds["choice_reason"]  # type: ignore[assignment]
+                    ds_wire_miss: float | None = ds["selected_wire_miss"]  # type: ignore[assignment]
+                    # Rebuild payload in case last_sent_speed changed while draining
+                    ds_speed_text, _ = format_speed_value(ds_speed)
+                    ds_angle_text = "0.0000" if ds_angle == 0.0 else f"{ds_angle:.4f}"
+                    ds_payload = (
+                        (f"v {ds_speed_text}\n" if last_sent_speed is None or abs(ds_speed - last_sent_speed) > 1e-6 else "")
+                        + f"{ds_angle_text}\n"
+                    ).encode()
+                    active_attempt = (ds_ctx, ds_plan, ds_target_pid, ds_gen)
+                    lock_expiry = now_d + min(25.0, max(6.0, (ds_plan.flight_frames or 80.0) / 5.0 + 3.0))
+                    history_expiry = now_d + min(120.0, max(30.0, (ds_plan.flight_frames or 80.0) / 2.5 + 15.0))
+                    if ds_target_pid is not None:
+                        in_flight_targets[ds_target_pid] = (ds_gen, lock_expiry)
+                    target_point = players[ds_target_pid] if ds_target_pid is not None else ds_plan.target
+                    shot_history.append(ShotRecord(
+                        ds_angle, ds_speed, ds_ctx.origin, active_attempt,
+                        ds_target_pid, ds_gen, target_point, history_expiry,
+                    ))
+                    launch_times[(ds_angle, ds_speed, ds_ctx.origin)] = now_d
+                    send(ds_payload)
+                    feedback.record_shot(ds_ctx.origin, ds_angle, ds_speed)
+                    if _replay_capture:
+                        print(
+                            "NW_LAUNCH " + json.dumps({
+                                "timestamp": time.monotonic(),
+                                "origin": [ds_ctx.origin.x, ds_ctx.origin.y],
+                                "target": [ds_plan.target.x, ds_plan.target.y],
+                                "speed": ds_speed,
+                                "angle": ds_angle,
+                                "gravity_planets": [
+                                    [x, y, math.sqrt(radius_sq), mass]
+                                    for x, y, radius_sq, mass in gravity.planet_tuple()
+                                ],
+                                "obstacles": [list(obstacle) for obstacle in ds_obstacles],
+                                "trace_count": traces_seen,
+                                "choice_reason": ds_choice_reason,
+                                "selected_wire_miss": ds_wire_miss,
+                            }, separators=(",", ":")),
+                            flush=True,
+                        )
+                    last_sent_speed = ds_speed
+                    last_shot_sent_at = time.monotonic()
+                    launch_number += 1
+                    started = True
+                    awaiting_launch_ack = True
+                    if hidden_pipeline:
+                        pending_launch_acks.append((ds_angle, ds_speed))
+                    shot_started_at = time.monotonic()
+                    active_shot = (ds_plan.angle, ds_plan.speed)
+                    pending_context = None
+                    waiting_for_energy = False
+                    print(
+                        f"aiming with {ds_aiming_mode} at speed={ds_plan.speed:.1f}, angle={ds_plan.angle:.2f}° "
+                        f"(energy={ds_energy:.1f}, target={ds_plan.target.x:.1f},{ds_plan.target.y:.1f}, "
+                        f"slingshots={ds_plan.slingshots}, planning_ms={ds_planning_ms:.2f}, "
+                        f"total_aim_ms={ds_total_aim_ms:.2f})",
+                        flush=True,
+                    )
+                else:
+                    pending_context = None
+                    energy_request_pending = False
+                    waiting_for_energy = True
+                    energy_retry_at = time.monotonic()
+
+            if (energy_request_pending or waiting_for_energy) and deferred_send is None and not intermission_suspected:
                 timeout = max(0.0, energy_retry_at - time.monotonic())
                 readable, _, _ = select.select([connection], [], [], timeout)
                 if not readable:
@@ -511,6 +624,8 @@ def run(options: Options) -> None:
                     own_id = player_id
                 case 2:
                     players.pop(player_id, None)
+                    player_alive_since.pop(player_id, None)
+                    player_energy_est.pop(player_id, None)
                     if handout_enabled:
                         external_arcs = {key: arc for key, arc in external_arcs.items() if arc.shooter_pid != player_id}
                         pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if key[0] != player_id}
@@ -520,7 +635,12 @@ def run(options: Options) -> None:
                     x, y = FLOATS.unpack(read_exact(connection, FLOATS.size))
                     position = Point(x, y)
                     previous = players.get(player_id)
+                    if previous is None:
+                        player_alive_since[player_id] = time.monotonic()
+                        player_energy_est[player_id] = 20.0
                     if previous is not None and math.hypot(previous.x - x, previous.y - y) > 1.0:
+                        player_alive_since[player_id] = time.monotonic()
+                        player_energy_est[player_id] = 20.0
                         if handout_enabled:
                             external_arcs = {key: arc for key, arc in external_arcs.items() if arc.shooter_pid != player_id}
                             pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if key[0] != player_id}
@@ -561,6 +681,9 @@ def run(options: Options) -> None:
                             waiting_for_energy = False
                             energy_retry_at = 0.0
                             awaiting_launch_ack = False
+                            intermission_suspected = False
+                            deferred_send = None
+                            live_own_shots = 0
                             dbg(f"own bot respawned at ({x:.1f}, {y:.1f}); cleared active shot state")
                         if handout_enabled:
                             external_arcs.clear()
@@ -590,6 +713,16 @@ def run(options: Options) -> None:
                         active_shot = None
                         active_attempt = None
                         shot_number = 0
+                        launch_number = 0
+                        live_own_shots = 0
+                        round_epoch += 1
+                        intermission_suspected = False
+                        deferred_send = None
+                        sim_launches.clear()
+                        last_shotfin_at = time.monotonic()
+                        now_rst = last_shotfin_at
+                        player_alive_since = {pid: now_rst for pid in players}
+                        player_energy_est = {pid: 20.0 for pid in players}
                         pending_context = None
                         energy_request_pending = False
                         waiting_for_energy = False
@@ -607,14 +740,24 @@ def run(options: Options) -> None:
                         visualizer.update_players(players, own_id)
                 case 5:
                     angle, speed = struct.unpack("<dd", read_exact(connection, 16))
+                    now_b = time.monotonic()
+                    if speed > 0.0:
+                        sim_key = (player_id, round(angle, 2), round(speed, 4))
+                        q_sim = sim_launches.setdefault(sim_key, deque(maxlen=4))
+                        q_sim.append(now_b)
+                        if len(sim_launches) > 128:
+                            sim_launches.pop(next(iter(sim_launches)))
                     if effective_byte_rate > 0.0 and speed >= 5.0:
                         cadence_key = (player_id, round(angle, 2), round(speed, 4))
-                        cadence_launches.setdefault(cadence_key, deque()).append(time.monotonic())
+                        cadence_launches.setdefault(cadence_key, deque()).append(now_b)
                     launches_seen += 1
                     dbg(f"player {player_id} shot begin: speed={speed:.1f}, angle={angle:.2f}°")
+                    if player_id != own_id and speed >= 5.0 and player_id in player_energy_est:
+                        player_energy_est[player_id] = max(0.0, player_energy_est[player_id] - speed)
                     if handout_enabled and player_id != own_id and player_id in players:
-                        pending_external_arcs[(player_id, angle, speed)] = (players[player_id], time.monotonic() + 25.0)
+                        pending_external_arcs[(player_id, angle, speed)] = (players[player_id], now_b + 25.0)
                     if player_id == own_id and speed >= 5.0:
+                        live_own_shots += 1
                         print(f"shot accepted: speed={speed:.1f}, angle={angle:.2f}°", flush=True)
                         if hidden_pipeline:
                             ack_index = next((index for index, pending in enumerate(pending_launch_acks) if pending == (angle, speed)), None)
@@ -624,7 +767,7 @@ def run(options: Options) -> None:
                             started = False
                             awaiting_launch_ack = False
                     elif (
-                        player_id != own_id and speed >= 5.0 and informed and options.mode != "search"
+                        player_id != own_id and speed > 0.0 and informed and options.mode != "search"
                         and player_id in players and planets and simulate_live_shot is not None
                     ):
                         pids = [pid for pid in players if pid != player_id]
@@ -637,13 +780,28 @@ def run(options: Options) -> None:
                             candidate_pid = pids[target_index]
                             if candidate_pid != own_id:
                                 victim_pid = candidate_pid
-                        external_shots.setdefault(player_id, deque()).append(
-                            (angle, speed, victim_pid, time.monotonic() + min(15.0, max(2.5, flight_frames / 8.0 + 1.5)))
-                        )
+                        if victim_pid is not None or speed >= 5.0:
+                            external_shots.setdefault(player_id, deque()).append(
+                                (angle, speed, victim_pid, now_b + min(15.0, max(2.5, flight_frames / 8.0 + 1.5)))
+                            )
                 case 6:
                     angle, speed, count = DOUBLE_HEADER.unpack(read_exact(connection, DOUBLE_HEADER.size))
                     raw_path = read_exact(connection, count * FLOATS.size)
                     path = tuple(Point(x, y) for x, y in FLOATS.iter_unpack(raw_path))
+                    now_f = time.monotonic()
+                    last_shotfin_at = now_f
+                    intermission_suspected = False
+                    if player_id == own_id and speed >= 5.0 and live_own_shots > 0:
+                        live_own_shots -= 1
+                    if speed > 0.0 and len(path) >= 10:
+                        sim_key = (player_id, round(angle, 2), round(speed, 4))
+                        q_sim = sim_launches.get(sim_key)
+                        if q_sim:
+                            elapsed_sim = now_f - q_sim.popleft()
+                            if not q_sim:
+                                sim_launches.pop(sim_key, None)
+                            if 0.05 <= elapsed_sim <= 40.0:
+                                sim_hz_samples.append((len(path) - 1) / elapsed_sim)
                     if handout_enabled:
                         arc_now = time.monotonic()
                         external_arcs = {key: arc for key, arc in external_arcs.items() if arc.expires_at > arc_now}
@@ -735,7 +893,7 @@ def run(options: Options) -> None:
                             launch_times.pop((matched_record.angle, matched_record.speed, matched_record.origin), None)
                             target_pid = matched_record.target_pid
                             target_generation = matched_record.target_generation
-                    elif player_id != own_id and speed >= 5.0 and player_id in external_shots and external_shots[player_id]:
+                    elif player_id != own_id and speed > 0.0 and player_id in external_shots and external_shots[player_id]:
                         shots = external_shots[player_id]
                         match_index = next(
                             (idx for idx, (shot_angle, shot_speed, _, _) in enumerate(shots)
@@ -894,7 +1052,7 @@ def run(options: Options) -> None:
                     read_exact(connection, 4)
                 case 8:
                     energy = struct.unpack("<d", read_exact(connection, 8))[0]
-                    if player_id == own_id and energy_request_pending:
+                    if player_id == own_id and energy_request_pending and deferred_send is None and not intermission_suspected:
                         energy_request_pending = False
                         now_m = time.monotonic()
                         in_flight_targets = {pid: lock for pid, lock in in_flight_targets.items() if lock[1] > now_m and pid in players}
@@ -908,11 +1066,28 @@ def run(options: Options) -> None:
                             and pid not in awaiting_respawn
                             and not (live_informed and pid in doomed_by_external)
                         )
+                        current_enemy_pids = {pid for pid, _ in current_enemies}
+                        blocked_enemy_pts = tuple(
+                            point for pid, point in players.items()
+                            if pid != own_id and pid not in current_enemy_pids
+                        )
                         if own_id not in players or not current_enemies:
                             waiting_for_energy = False
                             pending_context = None
                         else:
-                            pending_context = AimContext(players[own_id], tuple(point for _, point in current_enemies), shot_number, options.min_slingshots)
+                            enemy_weights = tuple(
+                                min(5.0, max(0.0, now_m - player_alive_since.get(pid, now_m)) * 0.25)
+                                + min(2.0, player_energy_est.get(pid, 20.0) * 0.02)
+                                for pid, _ in current_enemies
+                            )
+                            pending_context = AimContext(
+                                players[own_id],
+                                tuple(point for _, point in current_enemies),
+                                launch_number,
+                                options.min_slingshots,
+                                enemy_weights=enemy_weights,
+                                blocked_enemies=blocked_enemy_pts,
+                            )
                         if pending_context is not None:
                             planning_started = time.monotonic()
                             use_planets = informed and options.mode != "search" and not options.hidden_planner
@@ -1076,8 +1251,8 @@ def run(options: Options) -> None:
                                         gravity,
                                         obstacles,
                                         pending_context.min_slingshots,
-                                        observations=feedback.observations.get(
-                                            ShotKey.for_plan(pending_context, original_plan), (),
+                                        observations=feedback.matching_observations(
+                                            ShotKey.for_plan(pending_context, original_plan),
                                         ),
                                     )
                                     choice = validate_hidden_wire_plan(
@@ -1167,24 +1342,58 @@ def run(options: Options) -> None:
                                         waiting_for_energy = True
                                         energy_retry_at = time.monotonic()
                                         continue
+                                generation = move_generations.get(target_pid, 0)
                                 if select.select((connection,), (), (), 0.0)[0]:
+                                    deferred_send = {
+                                        "epoch": round_epoch,
+                                        "origin": pending_context.origin,
+                                        "target_pid": target_pid,
+                                        "generation": generation,
+                                        "use_planets": use_planets,
+                                        "context": pending_context,
+                                        "plan": plan,
+                                        "wire_angle": wire_angle,
+                                        "wire_speed": wire_speed,
+                                        "payload": payload,
+                                        "aiming_mode": aiming_mode,
+                                        "planning_ms": planning_ms,
+                                        "total_aim_ms": total_aim_ms,
+                                        "energy": energy,
+                                        "obstacles": obstacles,
+                                        "choice_reason": choice_reason,
+                                        "selected_wire_miss": selected_wire_miss,
+                                    }
                                     pending_context = None
                                     energy_request_pending = False
-                                    waiting_for_energy = True
-                                    energy_retry_at = time.monotonic()
+                                    waiting_for_energy = False
                                     continue
-                                generation = move_generations.get(target_pid, 0)
                                 active_attempt = (pending_context, plan, target_pid, generation)
-                                lock_expiry = time.monotonic() + min(25.0, max(6.0, (plan.flight_frames or 80.0) / 5.0 + 3.0))
-                                history_expiry = time.monotonic() + min(120.0, max(30.0, (plan.flight_frames or 80.0) / 2.5 + 15.0))
+                                now_send = time.monotonic()
+                                lock_expiry = now_send + min(25.0, max(6.0, (plan.flight_frames or 80.0) / 5.0 + 3.0))
+                                history_expiry = now_send + min(120.0, max(30.0, (plan.flight_frames or 80.0) / 2.5 + 15.0))
                                 if target_pid is not None:
                                     in_flight_targets[target_pid] = (generation, lock_expiry)
+                                if use_planets and planets and simulate_live_shot is not None:
+                                    other_pids = [pid for pid in players if pid != own_id]
+                                    other_pts = [players[pid] for pid in other_pids]
+                                    if other_pts:
+                                        hit_idx, hit_miss, hit_ff = simulate_live_shot(
+                                            pending_context.origin.x, pending_context.origin.y,
+                                            wire_angle, wire_speed, planets, other_pts,
+                                        )
+                                        if hit_idx >= 0 and hit_miss <= PLAYER_RADIUS + 0.25:
+                                            actual_vpid = other_pids[hit_idx]
+                                            if actual_vpid != target_pid:
+                                                in_flight_targets[actual_vpid] = (
+                                                    move_generations.get(actual_vpid, 0),
+                                                    now_send + min(25.0, max(4.0, hit_ff / 5.0 + 2.5)),
+                                                )
                                 target_point = players[target_pid] if target_pid is not None else plan.target
                                 shot_history.append(ShotRecord(
                                     wire_angle, wire_speed, pending_context.origin, active_attempt,
                                     target_pid, generation, target_point, history_expiry,
                                 ))
-                                launch_times[(wire_angle, wire_speed, pending_context.origin)] = time.monotonic()
+                                launch_times[(wire_angle, wire_speed, pending_context.origin)] = now_send
                                 send(payload)
                                 feedback.record_shot(pending_context.origin, wire_angle, wire_speed)
                                 if _replay_capture:
@@ -1208,6 +1417,7 @@ def run(options: Options) -> None:
                                     )
                                 last_sent_speed = wire_speed
                                 last_shot_sent_at = time.monotonic()
+                                launch_number += 1
                                 started = True
                                 awaiting_launch_ack = True
                                 if hidden_pipeline:
@@ -1245,6 +1455,16 @@ def run(options: Options) -> None:
                         active_shot = None
                         active_attempt = None
                         shot_number = 0
+                        launch_number = 0
+                        live_own_shots = 0
+                        round_epoch += 1
+                        intermission_suspected = False
+                        deferred_send = None
+                        sim_launches.clear()
+                        last_shotfin_at = time.monotonic()
+                        now_rst = last_shotfin_at
+                        player_alive_since = {pid: now_rst for pid in players}
+                        player_energy_est = {pid: 20.0 for pid in players}
                         pending_context = None
                         energy_request_pending = False
                         waiting_for_energy = False
@@ -1260,9 +1480,30 @@ def run(options: Options) -> None:
                 case other:
                     if other not in (168632382, 1701736294, 0x0A0D223E, 73790, 1634300500): raise ConnectionError(f"unknown server message type {other}")
 
-            if own_id is None or own_id not in players or (started if not hidden_pipeline else len(shot_history) >= 2):
+            if deferred_send is not None:
+                continue
+            if own_id is None or own_id not in players or live_own_shots >= 14 or (started if not hidden_pipeline else len(shot_history) >= 2):
                 continue
             now_m = time.monotonic()
+            if not intermission_suspected and len(sim_hz_samples) >= 2 and shot_history:
+                ordered_sim_hz = sorted(sim_hz_samples)
+                measured_sim_hz = max(10.0, ordered_sim_hz[len(ordered_sim_hz) // 2])
+                for rec in shot_history:
+                    rec_launched = launch_times.get((rec.angle, rec.speed, rec.origin), 0.0)
+                    if rec_launched <= 0.0:
+                        continue
+                    exp_s = max(15.0, rec.attempt[1].flight_frames or 80.0) / measured_sim_hz
+                    if (
+                        now_m - rec_launched > max(1.8, exp_s * 2.2 + 1.0)
+                        and now_m - last_shotfin_at > max(1.8, exp_s * 1.8 + 0.8)
+                    ):
+                        intermission_suspected = True
+                        energy_request_pending = False
+                        waiting_for_energy = False
+                        dbg(f"intermission detected (sim_hz={measured_sim_hz:.1f}, no shotfin for {now_m - last_shotfin_at:.1f}s); pausing fire")
+                        break
+            if intermission_suspected:
+                continue
             in_flight_targets = {pid: lock for pid, lock in in_flight_targets.items() if lock[1] > now_m and pid in players}
             shot_history = deque(record for record in shot_history if record.safety_expires_at > now_m)
             awaiting_respawn = {pid: expiry for pid, expiry in awaiting_respawn.items() if expiry > now_m}

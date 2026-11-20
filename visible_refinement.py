@@ -35,6 +35,10 @@ class Evaluator(Protocol):
     def __call__(self, candidate: EvaluationInput, /) -> EvaluationResult: ...
 
 
+class BatchEvaluator(Protocol):
+    def __call__(self, candidates: tuple[EvaluationInput, ...], /) -> tuple[EvaluationResult, ...]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RefinementResult:
     plan: EvaluationInput | None
@@ -103,7 +107,7 @@ def _cost(result: EvaluationResult, speed: float) -> float:
 def _is_blocked(candidate: EvaluationInput, crashed_angles: tuple[tuple[float, float], ...]) -> bool:
     return any(
         abs(crashed_speed - candidate.speed) < 0.1
-        and abs((candidate.angle - crashed_angle + 180.0) % 360.0 - 180.0) <= 1.4
+        and abs((candidate.angle - crashed_angle + 180.0) % 360.0 - 180.0) <= 1.4 + 1e-9
         for crashed_speed, crashed_angle in crashed_angles
     )
 
@@ -149,21 +153,37 @@ def refine_wire_speed(
     evaluator: Evaluator,
 ) -> RefinementResult:
     """Refine at most two exact finalists with a strict 110-call shared budget."""
+    batch_evaluator: BatchEvaluator | None = getattr(evaluator, "batch", None)
     if request.min_slingshots > 0:
         evaluations: dict[EvaluationInput, EvaluationResult | None] = {}
         actual_calls = 0
 
-        def constrained_evaluate(candidate: EvaluationInput) -> EvaluationResult | None:
+        def constrained_evaluate_many(candidates_to_eval: tuple[EvaluationInput, ...]) -> None:
             nonlocal actual_calls
-            if candidate in evaluations:
-                return evaluations[candidate]
-            if _is_blocked(candidate, request.crashed_angles):
-                evaluations[candidate] = None
-                return None
-            actual_calls += 1
-            result = evaluator(candidate)
-            evaluations[candidate] = result
-            return result
+            pending: list[EvaluationInput] = []
+            for candidate in candidates_to_eval:
+                if candidate in evaluations:
+                    continue
+                if _is_blocked(candidate, request.crashed_angles):
+                    evaluations[candidate] = None
+                    continue
+                if candidate not in pending:
+                    pending.append(candidate)
+            if not pending:
+                return
+            if batch_evaluator is not None and len(pending) > 1:
+                results = batch_evaluator(tuple(pending))
+                actual_calls += len(pending)
+                for candidate, result in zip(pending, results, strict=True):
+                    evaluations[candidate] = result
+            else:
+                for candidate in pending:
+                    actual_calls += 1
+                    evaluations[candidate] = evaluator(candidate)
+
+        def constrained_evaluate(candidate: EvaluationInput) -> EvaluationResult | None:
+            constrained_evaluate_many((candidate,))
+            return evaluations.get(candidate)
 
         chosen: EvaluationInput | None = None
         chosen_result: EvaluationResult | None = None
@@ -181,20 +201,41 @@ def refine_wire_speed(
             base_result = constrained_evaluate(base)
             if base_result is None or not _eligible(base, base_result, request.min_slingshots):
                 continue
-            candidates = [(base, base_result)]
-            for angle_offset, speed_offset in ((-0.002, 0.0), (0.002, 0.0), (0.0, -0.05), (0.0, 0.05)):
+            offsets = ((-0.002, 0.0), (0.002, 0.0), (0.0, -0.05), (0.0, 0.05))
+            probe_candidates: list[EvaluationInput] = []
+            for angle_offset, speed_offset in offsets:
                 speed = _wire_speed(base.speed + speed_offset, request.energy)
                 if speed is None:
                     continue
-                candidate = _route_horizon(
+                probe_candidates.append(_route_horizon(
                     EvaluationInput(_wire_angle(base.angle + angle_offset), speed,
                                     base.target, request.min_slingshots, base.horizon_frames),
                     request.max_enemy_distance,
-                )
-                result = constrained_evaluate(candidate)
+                ))
+            constrained_evaluate_many(tuple(probe_candidates))
+            candidates: list[tuple[EvaluationInput, EvaluationResult]] = [(base, base_result)]
+            for candidate in probe_candidates:
+                result = evaluations.get(candidate)
                 if result is not None and _eligible(candidate, result, request.min_slingshots):
                     candidates.append((candidate, result))
-            candidate, result = min(candidates, key=lambda item: _cost(item[1], item[0].speed))
+            left_cand = probe_candidates[0] if len(probe_candidates) >= 1 else None
+            right_cand = probe_candidates[1] if len(probe_candidates) >= 2 else None
+            left_ok = left_cand is not None and (res := evaluations.get(left_cand)) is not None and _eligible(left_cand, res, request.min_slingshots)
+            right_ok = right_cand is not None and (res := evaluations.get(right_cand)) is not None and _eligible(right_cand, res, request.min_slingshots)
+
+            def slingshot_rank(item: tuple[EvaluationInput, EvaluationResult]) -> float:
+                cand, res = item
+                score = _cost(res, cand.speed)
+                # Prefer moving away from a one-sided cliff edge when miss stays comparable.
+                if cand == base and (left_ok != right_ok):
+                    score += 0.35
+                elif left_cand is not None and cand == left_cand and left_ok and not right_ok and res.miss <= base_result.miss + 0.4:
+                    score -= 0.15
+                elif right_cand is not None and cand == right_cand and right_ok and not left_ok and res.miss <= base_result.miss + 0.4:
+                    score -= 0.15
+                return score
+
+            candidate, result = min(candidates, key=slingshot_rank)
             if chosen_result is None or _cost(result, candidate.speed) < _cost(chosen_result, chosen.speed):
                 chosen, chosen_result = candidate, result
         return RefinementResult(chosen, chosen_result, actual_calls)
@@ -203,20 +244,35 @@ def refine_wire_speed(
     evaluations: dict[EvaluationInput, EvaluationResult | None] = {}
     actual_calls = 0
 
-    def evaluate(candidate: EvaluationInput) -> EvaluationResult | None:
+    def evaluate_many(candidates_to_eval: tuple[EvaluationInput, ...]) -> None:
         nonlocal actual_calls, budget
-        if candidate in evaluations:
-            return evaluations[candidate]
-        if _is_blocked(candidate, request.crashed_angles):
-            evaluations[candidate] = None
-            return None
-        if budget <= 0:
-            return None
-        budget -= 1
-        actual_calls += 1
-        result = evaluator(candidate)
-        evaluations[candidate] = result
-        return result
+        pending: list[EvaluationInput] = []
+        for candidate in candidates_to_eval:
+            if candidate in evaluations:
+                continue
+            if _is_blocked(candidate, request.crashed_angles):
+                evaluations[candidate] = None
+                continue
+            if candidate not in pending:
+                if budget <= 0:
+                    continue
+                budget -= 1
+                pending.append(candidate)
+        if not pending:
+            return
+        if batch_evaluator is not None and len(pending) > 1:
+            results = batch_evaluator(tuple(pending))
+            actual_calls += len(pending)
+            for candidate, result in zip(pending, results, strict=True):
+                evaluations[candidate] = result
+        else:
+            for candidate in pending:
+                actual_calls += 1
+                evaluations[candidate] = evaluator(candidate)
+
+    def evaluate(candidate: EvaluationInput) -> EvaluationResult | None:
+        evaluate_many((candidate,))
+        return evaluations.get(candidate)
 
     chosen: EvaluationInput | None = None
     chosen_result: EvaluationResult | None = None
@@ -243,44 +299,49 @@ def refine_wire_speed(
             chosen, chosen_result = base, base_result if base_is_measurable else None
 
         if request.min_slingshots > 0 and _eligible(base, base_result, request.min_slingshots):
-            safe_original = True
-            for neighbor in _neighbors(base, request.energy, request.max_enemy_distance):
-                neighbor_result = evaluate(neighbor)
-                safe_original = safe_original and neighbor_result is not None and _eligible(
-                    neighbor, neighbor_result, request.min_slingshots
-                )
+            base_neighbors = _neighbors(base, request.energy, request.max_enemy_distance)
+            evaluate_many(base_neighbors)
+            safe_original = all(
+                (nr := evaluations.get(neighbor)) is not None and _eligible(neighbor, nr, request.min_slingshots)
+                for neighbor in base_neighbors
+            )
             if not safe_original:
                 continue
             if chosen is None:
                 chosen, chosen_result = base, base_result
 
-        candidates: dict[EvaluationInput, EvaluationResult] = {}
+        sweep_list: list[EvaluationInput] = []
         for offset in (0.0, *SPEED_OFFSETS):
             speed = _wire_speed(base_speed + offset, request.energy)
             if speed is None:
                 continue
             for angle_offset in ANGLE_OFFSETS:
-                candidate = _route_horizon(
+                sweep_list.append(_route_horizon(
                     EvaluationInput(_wire_angle(base.angle + angle_offset), speed,
                                     base.target, request.min_slingshots, base.horizon_frames),
                     request.max_enemy_distance,
-                )
-                result = evaluate(candidate)
-                if result is not None and _eligible(candidate, result, request.min_slingshots):
-                    candidates[candidate] = result
+                ))
+        evaluate_many(tuple(sweep_list))
+        candidates: dict[EvaluationInput, EvaluationResult] = {}
+        for candidate in sweep_list:
+            result = evaluations.get(candidate)
+            if result is not None and _eligible(candidate, result, request.min_slingshots):
+                candidates[candidate] = result
 
         ranked_candidates = sorted(
             candidates.items(), key=lambda item: _cost(item[1], item[0].speed)
         )
         for candidate, result in ranked_candidates[:3]:
-            robust = True
-            for neighbor in _neighbors(candidate, request.energy, request.max_enemy_distance):
-                neighbor_result = evaluate(neighbor)
-                robust = robust and neighbor_result is not None and _eligible(
-                    neighbor, neighbor_result, request.min_slingshots
-                )
             candidate_cost = _cost(result, candidate.speed)
-            if robust and candidate_cost + 1e-12 < base_cost:
+            if not (candidate_cost + 1e-12 < base_cost):
+                continue
+            cand_neighbors = _neighbors(candidate, request.energy, request.max_enemy_distance)
+            evaluate_many(cand_neighbors)
+            robust = all(
+                (nr := evaluations.get(neighbor)) is not None and _eligible(neighbor, nr, request.min_slingshots)
+                for neighbor in cand_neighbors
+            )
+            if robust:
                 if chosen_result is None or chosen is None or candidate_cost < _cost(chosen_result, chosen.speed):
                     chosen, chosen_result = candidate, result
 

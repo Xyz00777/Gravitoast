@@ -99,6 +99,8 @@ class AimContext:
     enemies: tuple[Point, ...]
     shot_number: int
     min_slingshots: int = 0
+    enemy_weights: tuple[float, ...] = ()
+    blocked_enemies: tuple[Point, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,9 +388,9 @@ static inline void grid_lane_finish_step(
     if (crashed) {
         const double passed_dot = (nx - ex[lane->best_target]) * lane->vx +
                                   (ny - ey[lane->best_target]) * lane->vy;
-        if (!(lane->best_sq <= 16.0 && lane->slingshots >= min_slingshots) &&
+        if (!(lane->best_sq <= 16.0 && lane->best_slingshots >= min_slingshots) &&
             !((lane->best_sq <= 225.0 && passed_dot > 0.0) &&
-              lane->slingshots >= min_slingshots)) lane->best_sq = 1e30;
+              lane->best_slingshots >= min_slingshots)) lane->best_sq = 1e30;
         lane->active = 0;
         lane->finished = 1;
         return;
@@ -397,7 +399,7 @@ static inline void grid_lane_finish_step(
     const double src_dx = nx - ox, src_dy = ny - oy;
     const double src_d2 = src_dx * src_dx + src_dy * src_dy;
     if (lane->left_source && src_d2 <= 16.0) {
-        if (lane->best_sq > 16.0 || lane->slingshots < min_slingshots)
+        if (lane->best_sq > 16.0 || lane->best_slingshots < min_slingshots)
             lane->best_sq = 1e30;
         lane->active = 0;
         lane->finished = 1;
@@ -638,7 +640,8 @@ __attribute__((target("avx512f,avx512dq,avx512vl,no-fma")))
 static void eval_informed_octet_core(double ox, double oy, int n_planets,
         const double* px, const double* py, const double* pr, const double* pr_sq,
     const double* pm, int n_enemies, const double* ex, const double* ey,
-    const double* angles, double speed, double dt, double horizon, int n_angles,
+    const double* angles, double speed, const double* speeds_arr, double dt,
+    double horizon, const double* horizons_arr, int n_angles,
     EvalResult* results) {
     ++g_octet_eval_calls;
     if (n_planets > 64) n_planets = 64;
@@ -654,7 +657,7 @@ static void eval_informed_octet_core(double ox, double oy, int n_planets,
         xmin = fmin(xmin, ex[i] - 500.0); xmax = fmax(xmax, ex[i] + 500.0);
         ymin = fmin(ymin, ey[i] - 500.0); ymax = fmax(ymax, ey[i] + 500.0);
     }
-    double x0[8], y0[8], vx0[8], vy0[8];
+    double x0[8], y0[8], vx0[8], vy0[8], hor0[8];
     int original_index[8];
     int next_angle = 0;
     const double rad_scale = 3.14159265358979323846 / 180.0;
@@ -663,16 +666,20 @@ static void eval_informed_octet_core(double ox, double oy, int n_planets,
         x0[lane] = ox; y0[lane] = oy;
         if (lane < real_lanes) {
             original_index[lane] = lane;
-            vx0[lane] = speed * cos(angles[lane] * rad_scale);
-            vy0[lane] = -speed * sin(angles[lane] * rad_scale);
+            const double sp = speeds_arr ? speeds_arr[lane] : speed;
+            vx0[lane] = sp * cos(angles[lane] * rad_scale);
+            vy0[lane] = -sp * sin(angles[lane] * rad_scale);
+            hor0[lane] = horizons_arr ? horizons_arr[lane] : horizon;
         } else {
             original_index[lane] = -1;
             vx0[lane] = 0.0; vy0[lane] = 0.0;
+            hor0[lane] = horizon;
         }
     }
     next_angle = real_lanes;
     __m512d x = _mm512_loadu_pd(x0), y = _mm512_loadu_pd(y0);
     __m512d vx = _mm512_loadu_pd(vx0), vy = _mm512_loadu_pd(vy0);
+    __m512d horizon_v = _mm512_loadu_pd(hor0);
     __m512d ax, ay;
     gravity_octet(_mm512_set1_pd(ox), _mm512_set1_pd(oy), n_planets,
                   px, py, pr_sq, pm, NULL, NULL, 1, &ax, &ay);
@@ -844,7 +851,6 @@ static void eval_informed_octet_core(double ox, double oy, int n_planets,
                 continue;
             }
         }
-        const __m512d horizon_v = _mm512_set1_pd(horizon);
         const __mmask8 hit_terminal = _mm512_cmp_pd_mask(best_v, _mm512_set1_pd(16.0), _CMP_LE_OQ) &
             _mm512_cmp_pd_mask(best_frame_v, now_v, _CMP_LT_OQ);
         const __mmask8 time_terminal = _mm512_cmp_pd_mask(now_v, horizon_v, _CMP_GE_OQ);
@@ -860,7 +866,7 @@ static void eval_informed_octet_core(double ox, double oy, int n_planets,
             double best_lanes[8], frame_lanes[8];
             _mm512_storeu_pd(best_lanes, best_v);
             _mm512_storeu_pd(frame_lanes, best_frame_v);
-            double refill_vx[8], refill_vy[8], refill_ax[8], refill_ay[8];
+            double refill_vx[8], refill_vy[8], refill_ax[8], refill_ay[8], refill_hor[8];
             __mmask8 refill_mask = 0;
             for (int lane = 0; lane < 8; ++lane) {
                 if (!(finished & (1U << lane))) continue;
@@ -874,8 +880,10 @@ static void eval_informed_octet_core(double ox, double oy, int n_planets,
                 if (next_angle >= n_angles) continue;
                 const int index = next_angle++;
                 const double rad = angles[index] * rad_scale;
-                refill_vx[lane] = speed * cos(rad); refill_vy[lane] = -speed * sin(rad);
+                const double sp = speeds_arr ? speeds_arr[index] : speed;
+                refill_vx[lane] = sp * cos(rad); refill_vy[lane] = -sp * sin(rad);
                 refill_ax[lane] = initial_ax[lane]; refill_ay[lane] = initial_ay[lane];
+                refill_hor[lane] = horizons_arr ? horizons_arr[index] : horizon;
                 original_index[lane] = index;
                 best[lane] = 1e30; signed_best[lane] = 0.0; best_frame[lane] = 1.0;
                 target[lane] = 0; sign[lane] = 1; valid[lane] = 0;
@@ -894,6 +902,7 @@ static void eval_informed_octet_core(double ox, double oy, int n_planets,
             vy = _mm512_mask_loadu_pd(vy, refill_mask, refill_vy);
             ax = _mm512_mask_loadu_pd(ax, refill_mask, refill_ax);
             ay = _mm512_mask_loadu_pd(ay, refill_mask, refill_ay);
+            horizon_v = _mm512_mask_loadu_pd(horizon_v, refill_mask, refill_hor);
         }
     }
 }
@@ -909,8 +918,8 @@ static void eval_informed_octet(double ox, double oy, int n_planets,
     const double* angles, double speed, double dt, double horizon, int n_angles,
     EvalResult* results) {
     eval_informed_octet_core(ox, oy, n_planets, px, py, pr, pr_sq, pm,
-                             n_enemies, ex, ey, angles, speed, dt, horizon,
-                              n_angles, results);
+                             n_enemies, ex, ey, angles, speed, NULL, dt, horizon,
+                             NULL, n_angles, results);
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -925,8 +934,8 @@ static void eval_informed_octet_dt004(double ox, double oy, int n_planets,
     EvalResult* results) {
     ++g_octet_dt004_calls;
     eval_informed_octet_core(ox, oy, n_planets, px, py, pr, pr_sq, pm,
-                             n_enemies, ex, ey, angles, speed, 0.04, horizon,
-                             n_angles, results);
+                             n_enemies, ex, ey, angles, speed, NULL, 0.04, horizon,
+                             NULL, n_angles, results);
 }
 
 __attribute__((target("avx2,no-fma")))
@@ -1273,8 +1282,11 @@ __attribute__((target("avx512f,avx512dq,avx512vl,no-fma"), optimize("fp-contract
 #else
 __attribute__((target("avx512f,avx512dq,avx512vl,no-fma")))
 #endif
-static void sample_informed_grid_avx512_impl(int n, const double* x, const double* y,
-                                             double* out_ax, double* out_ay, int* eligible) {
+static void sample_informed_grid_avx512_masked_impl(
+    int n, const double* x, const double* y,
+    const unsigned long long* cell_mask,
+    double* out_ax, double* out_ay, int* eligible
+) {
     int indices[8] = {0};
     double fx_lane[8] = {0.0}, fy_lane[8] = {0.0};
     unsigned int lane_mask = 0;
@@ -1286,7 +1298,7 @@ static void sample_informed_grid_avx512_impl(int n, const double* x, const doubl
         int gy = (int)((y[lane] - INF_YMIN) * INF_INV);
         if (gx < 0 || gx >= INF_GW - 1 || gy < 0 || gy >= INF_GH - 1) continue;
         int cell_idx = gy * INF_GW + gx;
-        if (g_inf_close_mask[cell_idx] != 0ULL) continue;
+        if (cell_mask[cell_idx] != 0ULL) continue;
         indices[lane] = cell_idx;
         fx_lane[lane] = (x[lane] - INF_XMIN) * INF_INV - gx;
         fy_lane[lane] = (y[lane] - INF_YMIN) * INF_INV - gy;
@@ -1322,6 +1334,11 @@ static void sample_informed_grid_avx512_impl(int n, const double* x, const doubl
         out_ay[lane] = (lane_mask & (1U << lane)) != 0 ? ay_result[lane] : 0.0;
     }
 }
+
+static void sample_informed_grid_avx512_impl(int n, const double* x, const double* y,
+                                             double* out_ax, double* out_ay, int* eligible) {
+    sample_informed_grid_avx512_masked_impl(n, x, y, g_inf_close_mask, out_ax, out_ay, eligible);
+}
 #endif
 
 #if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
@@ -1333,18 +1350,24 @@ static void eval_informed_grid_octet(
     double speed, double base_dt, double max_frames, int min_slingshots,
     EvalResult* results
 ) {
-    ++g_grid_trajectory_eval_calls;
+    if (min_slingshots == 0) {
+        g_grid_trajectory_eval_calls += (unsigned long long)(n_angles / 8);
+    }
     if (n_planets > 64) n_planets = 64;
     double arena_xmin = -500.0, arena_ymin = -500.0;
     double arena_xmax = sqrt(2000000.0 * 16.0 / 9.0) + 500.0;
     double arena_ymax = sqrt(2000000.0 * 9.0 / 16.0) + 500.0;
-    double close_sq[64], fly_sq[64];
+    __attribute__((aligned(32))) double l_px[64] = {0.0}, l_py[64] = {0.0};
+    __attribute__((aligned(32))) double l_pr_sq[64] = {0.0}, l_pm[64] = {0.0};
+    double close_sq[64] = {0.0}, fly_sq[64] = {0.0};
+    const int n_pad = (n_planets + 3) & ~3;
     for (int i = 0; i < n_planets; ++i) {
+        l_px[i] = px[i]; l_py[i] = py[i]; l_pr_sq[i] = pr_sq[i]; l_pm[i] = pm[i];
         arena_xmin = fmin(arena_xmin, px[i] - 500.0);
         arena_xmax = fmax(arena_xmax, px[i] + 500.0);
         arena_ymin = fmin(arena_ymin, py[i] - 500.0);
         arena_ymax = fmax(arena_ymax, py[i] + 500.0);
-        const double close_radius = pr[i] + 28.0;
+        const double close_radius = pr[i] + (min_slingshots > 0 ? 65.0 : 28.0);
         close_sq[i] = close_radius * close_radius;
         const double fly_radius = pr[i] + 65.0;
         fly_sq[i] = fly_radius * fly_radius;
@@ -1356,20 +1379,29 @@ static void eval_informed_grid_octet(
         arena_ymax = fmax(arena_ymax, ey[i] + 500.0);
     }
 
+    const unsigned long long* cell_mask = min_slingshots > 0 ? g_inf_flyby_mask : g_inf_close_mask;
     GridTrajectoryLane lanes[8];
     double swept[8][64] = {{0.0}}, bent[8][64] = {{0.0}};
     int approached[8][64] = {{0}};
     unsigned long long completed_mask[8] = {0};
     int original_index[8];
-    const int real_lanes = n_angles < 8 ? n_angles : 8;
+    int next_angle = 0;
     __mmask8 active_mask = 0;
     for (int lane = 0; lane < 8; ++lane) {
         original_index[lane] = -1;
-        if (lane < real_lanes) {
-            original_index[lane] = lane;
-            grid_lane_init(&lanes[lane], ox, oy, angles[lane], speed,
-                           n_planets, n_planets, px, py, pm, close_sq, max_frames);
+        if (next_angle < n_angles) {
+            original_index[lane] = next_angle;
+            grid_lane_init(&lanes[lane], ox, oy, angles[next_angle], speed,
+                           n_planets, n_pad, l_px, l_py, l_pm, close_sq, max_frames);
+            ++next_angle;
             if (lanes[lane].active) active_mask |= (__mmask8)(1U << lane);
+            else {
+                EvalResult* result = &results[original_index[lane]];
+                result->miss = 1e30; result->signed_miss = 1e30; result->confidence = 1.0;
+                result->flight_frames = 1.0; result->target_index = 0;
+                result->slingshots = 0; result->max_slingshots = 0;
+                original_index[lane] = -1;
+            }
         } else {
             memset(&lanes[lane], 0, sizeof(lanes[lane]));
         }
@@ -1383,7 +1415,7 @@ static void eval_informed_grid_octet(
         double sampled_ax[8] = {0.0}, sampled_ay[8] = {0.0};
         int sampled_eligible[8] = {0};
         double lane_dt[8] = {0.0};
-        for (int lane = 0; lane < real_lanes; ++lane) {
+        for (int lane = 0; lane < 8; ++lane) {
             if (!(active_mask & (__mmask8)(1U << lane))) continue;
             const double dt = (base_dt > 0.25 && lanes[lane].near_planet) ? 0.25 : base_dt;
             lane_dt[lane] = dt;
@@ -1393,35 +1425,48 @@ static void eval_informed_grid_octet(
             query_x[lane] = next_x[lane];
             query_y[lane] = next_y[lane];
         }
-        sample_informed_grid_avx512_impl(8, query_x, query_y,
-                                         sampled_ax, sampled_ay, sampled_eligible);
-        for (int lane = 0; lane < real_lanes; ++lane) {
+        sample_informed_grid_avx512_masked_impl(8, query_x, query_y, cell_mask,
+                                                sampled_ax, sampled_ay, sampled_eligible);
+        for (int lane = 0; lane < 8; ++lane) {
             if (!(active_mask & (__mmask8)(1U << lane))) continue;
             grid_lane_finish_step(&lanes[lane], ox, oy, next_x[lane], next_y[lane],
                                  sampled_ax[lane], sampled_ay[lane], sampled_eligible[lane],
                                  lane_dt[lane], arena_xmin, arena_xmax, arena_ymin, arena_ymax,
-                                 n_planets, n_planets, px, py, pr_sq, pm, close_sq, fly_sq,
+                                 n_planets, n_pad, l_px, l_py, l_pr_sq, l_pm, close_sq, fly_sq,
                                  n_enemies, ex, ey, min_slingshots, swept[lane], bent[lane],
                                  approached[lane], &completed_mask[lane], max_frames);
-            if (!lanes[lane].active) active_mask &= (__mmask8)~(1U << lane);
-        }
-    }
+            if (!lanes[lane].active) {
+                EvalResult* result = &results[original_index[lane]];
+                result->miss = lanes[lane].best_sq < 1e29 ? sqrt(lanes[lane].best_sq) : 1e30;
+                if (!lanes[lane].best_signed_valid) result->signed_miss = 1e30;
+                else {
+                    const double signed_distance = lanes[lane].best_sq == lanes[lane].best_signed_sq &&
+                                                   lanes[lane].best_sq < 1e29
+                        ? result->miss : sqrt(lanes[lane].best_signed_sq);
+                    result->signed_miss = lanes[lane].best_signed_positive ? signed_distance : -signed_distance;
+                }
+                result->confidence = 1.0;
+                result->flight_frames = lanes[lane].best_frame;
+                result->target_index = lanes[lane].best_target;
+                result->slingshots = lanes[lane].best_slingshots;
+                result->max_slingshots = lanes[lane].slingshots;
 
-    for (int lane = 0; lane < real_lanes; ++lane) {
-        EvalResult* result = &results[original_index[lane]];
-        result->miss = lanes[lane].best_sq < 1e29 ? sqrt(lanes[lane].best_sq) : 1e30;
-        if (!lanes[lane].best_signed_valid) result->signed_miss = 1e30;
-        else {
-            const double signed_distance = lanes[lane].best_sq == lanes[lane].best_signed_sq &&
-                                           lanes[lane].best_sq < 1e29
-                ? result->miss : sqrt(lanes[lane].best_signed_sq);
-            result->signed_miss = lanes[lane].best_signed_positive ? signed_distance : -signed_distance;
+                if (next_angle < n_angles) {
+                    original_index[lane] = next_angle;
+                    memset(swept[lane], 0, (size_t)n_planets * sizeof(double));
+                    memset(bent[lane], 0, (size_t)n_planets * sizeof(double));
+                    memset(approached[lane], 0, (size_t)n_planets * sizeof(int));
+                    completed_mask[lane] = 0ULL;
+                    grid_lane_init(&lanes[lane], ox, oy, angles[next_angle], speed,
+                                   n_planets, n_pad, l_px, l_py, l_pm, close_sq, max_frames);
+                    ++next_angle;
+                    if (!lanes[lane].active) active_mask &= (__mmask8)~(1U << lane);
+                } else {
+                    original_index[lane] = -1;
+                    active_mask &= (__mmask8)~(1U << lane);
+                }
+            }
         }
-        result->confidence = 1.0;
-        result->flight_frames = lanes[lane].best_frame;
-        result->target_index = lanes[lane].best_target;
-        result->slingshots = lanes[lane].best_slingshots;
-        result->max_slingshots = lanes[lane].slingshots;
     }
 }
 #endif
@@ -1510,9 +1555,9 @@ void eval_informed_scalar(
         l_py[i] = py[i];
         l_pr_sq[i] = pr_sq[i];
         l_pm[i] = pm[i];
-        double fr = pr[i] + 90.0;
+        double fr = pr[i] + 65.0;
         l_fly_sq[i] = fr * fr;
-        double cr = pr[i] + (min_slingshots > 0 ? 90.0 : 28.0);
+        double cr = pr[i] + (min_slingshots > 0 ? 65.0 : 28.0);
         l_close_sq[i] = cr * cr;
     }
 
@@ -2381,22 +2426,13 @@ void eval_informed_batch(
         return;
     }
 #if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
-    if (min_slingshots == 0 && use_grid == 1 &&
-        (base_dt == 0.25 || base_dt == 0.50) && n_angles >= 8 &&
+    if (min_slingshots >= 0 && use_grid == 1 &&
+        (base_dt == 0.25 || base_dt == 0.50 || base_dt == 1.0) && n_angles >= 8 &&
         informed_grid_avx512_supported()) {
         ensure_informed_grid(n_planets, px, py, pr, pm);
-        int i = 0;
-        for (; i + 8 <= n_angles; i += 8) {
-            eval_informed_grid_octet(ox, oy, n_planets, px, py, pr, pr_sq, pm,
-                                    n_enemies, ex, ey, 8, angles + i, speed,
-                                    base_dt, max_frames, min_slingshots, results + i);
-        }
-        if (i < n_angles) {
-            eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm,
-                                 n_enemies, ex, ey, focus_target, n_angles - i,
-                                 angles + i, speed, base_dt, max_frames,
-                                 min_slingshots, use_grid, results + i);
-        }
+        eval_informed_grid_octet(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                 n_enemies, ex, ey, n_angles, angles, speed,
+                                 base_dt, max_frames, min_slingshots, results);
         return;
     }
 #endif
@@ -2433,6 +2469,38 @@ void eval_informed_batch(
         return;
     }
     eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm, n_enemies, ex, ey, focus_target, n_angles, angles, speed, base_dt, max_frames, min_slingshots, use_grid, results);
+}
+
+void eval_informed_multi_dt004(
+    double ox, double oy, int n_planets, const double* px, const double* py,
+    const double* pr, const double* pr_sq, const double* pm, int n_enemies,
+    const double* ex, const double* ey, int n_items,
+    const double* angles, const double* speeds, const double* horizons,
+    int min_slingshots, EvalResult* results
+) {
+#if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+    if (min_slingshots == 0 && n_items >= 4 && gravity_octet_uses_avx512()) {
+        eval_informed_octet_core(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                 n_enemies, ex, ey, angles, speeds[0], speeds, 0.04,
+                                 horizons[0], horizons, n_items, results);
+        return;
+    }
+#endif
+    for (int i = 0; i < n_items; ++i) {
+        double a = angles[i];
+        double s = speeds[i];
+        double h = horizons[i];
+        if (min_slingshots == 0 &&
+            fused_single_scene_supported(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                         n_enemies, ex, ey, &a, s, h)) {
+            eval_informed_fused_single_dt004(ox, oy, n_planets, px, py, pr_sq,
+                                             pm, n_enemies, ex, ey, a, s, h, results + i);
+        } else {
+            eval_informed_scalar(ox, oy, n_planets, px, py, pr, pr_sq, pm,
+                                 n_enemies, ex, ey, -1, 1, &a, s, 0.04, h,
+                                 min_slingshots, 0, results + i);
+        }
+    }
 }
 
 /* ── Hidden-Mode 20-unit Residual & Total Gravity Grid ── */
@@ -2473,16 +2541,16 @@ void build_hidden_grid(
         l_px[i] = px[i]; l_py[i] = py[i]; l_pr_sq[i] = pr_sq[i]; l_pm[i] = pm[i];
     }
 
-    /* Index 100x100 cells covering xi in [-6..24], yi in [-6..16] */
-    int bucket_head[32 * 24];
-    int bucket_next[512];
-    for (int i = 0; i < 32 * 24; ++i) bucket_head[i] = -1;
-    int nc = n_cells > 512 ? 512 : n_cells;
+    /* Index 50x50 cells covering xi in [-12..51], yi in [-12..35] */
+    int bucket_head[64 * 48];
+    int bucket_next[2048];
+    for (int i = 0; i < 64 * 48; ++i) bucket_head[i] = -1;
+    int nc = n_cells > 2048 ? 2048 : n_cells;
     for (int i = 0; i < nc; ++i) {
-        int bxi = cell_xi[i] + 6;
-        int byi = cell_yi[i] + 6;
-        if (bxi >= 0 && bxi < 32 && byi >= 0 && byi < 24) {
-            int b = byi * 32 + bxi;
+        int bxi = cell_xi[i] + 12;
+        int byi = cell_yi[i] + 12;
+        if (bxi >= 0 && bxi < 64 && byi >= 0 && byi < 48) {
+            int b = byi * 64 + bxi;
             bucket_next[i] = bucket_head[b];
             bucket_head[b] = i;
         }
@@ -2491,24 +2559,24 @@ void build_hidden_grid(
     double base_conf = 0.024 * n_planets;
     if (base_conf > 0.55) base_conf = 0.55;
     double conf_scale = 1.0 - base_conf;
-    double inv_cell_sq = 1.0 / (100.0 * 100.0);
+    double inv_cell_sq = 1.0 / (85.0 * 85.0);
 
     for (int gy = 0; gy < HID_GH; ++gy) {
         double qy = HID_YMIN + (gy + 0.5) * 20.0;
-        int cy_i = (int)floor(qy / 100.0);
+        int cy_i = (int)floor(qy / 50.0);
         int row = gy * HID_GW;
         for (int gx = 0; gx < HID_GW; ++gx) {
             double qx = HID_XMIN + (gx + 0.5) * 20.0;
-            int cx_i = (int)floor(qx / 100.0);
+            int cx_i = (int)floor(qx / 50.0);
             double wx = 0.0, wy = 0.0, wt = 0.0, cov = 0.0;
 
-            for (int xi = cx_i - 1; xi <= cx_i + 1; ++xi) {
-                int bxi = xi + 6;
-                if (bxi < 0 || bxi >= 32) continue;
-                for (int yi = cy_i - 1; yi <= cy_i + 1; ++yi) {
-                    int byi = yi + 6;
-                    if (byi < 0 || byi >= 24) continue;
-                    int idx = bucket_head[byi * 32 + bxi];
+            for (int xi = cx_i - 2; xi <= cx_i + 2; ++xi) {
+                int bxi = xi + 12;
+                if (bxi < 0 || bxi >= 64) continue;
+                for (int yi = cy_i - 2; yi <= cy_i + 2; ++yi) {
+                    int byi = yi + 12;
+                    if (byi < 0 || byi >= 48) continue;
+                    int idx = bucket_head[byi * 64 + bxi];
                     while (idx != -1) {
                         double d2 = (qx - cell_cx[idx])*(qx - cell_cx[idx]) + (qy - cell_cy[idx])*(qy - cell_cy[idx]);
                         double kernel = 1.0 / (1.0 + 2.0 * d2 * inv_cell_sq);
@@ -2516,7 +2584,7 @@ void build_hidden_grid(
                         wx += cell_rx[idx] * w;
                         wy += cell_ry[idx] * w;
                         wt += kernel;
-                        double cnt_f = cell_cnt[idx] / 8.0;
+                        double cnt_f = cell_cnt[idx] / 4.0;
                         if (cnt_f > 1.0) cnt_f = 1.0;
                         cov += kernel * cnt_f;
                         idx = bucket_next[idx];
@@ -2878,41 +2946,54 @@ def _load_fastsim() -> ctypes.CDLL | None:
     cache_dir = Path(tempfile.gettempdir())
     so_path = cache_dir / f"nwbot_fastsim_{digest}.so"
     if not so_path.is_file():
-        compiler = shutil.which("gcc") or shutil.which("cc")
-        if compiler is None:
-            known_nix_gcc = "/nix/store/vdaz6sk455r8sbpi7wzaf9vlz5i9yyvx-gcc-wrapper-15.2.0/bin/gcc"
-            if os.path.isfile(known_nix_gcc):
-                compiler = known_nix_gcc
-            else:
-                nix_gccs = sorted(glob.glob("/nix/store/*-gcc-wrapper-*/bin/gcc"))
-                if nix_gccs:
-                    compiler = nix_gccs[-1]
-        if compiler is None:
-            return None
-        c_path = cache_dir / f"nwbot_fastsim_{digest}_{os.getpid()}.c"
-        tmp_so = cache_dir / f"nwbot_fastsim_{digest}_{os.getpid()}.so"
+        lock_file = None
         try:
-            c_path.write_text(_C_SOURCE, encoding="utf-8")
-            res = subprocess.run(
-                [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
-            if res.returncode != 0:
-                subprocess.run(
-                    [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                )
-            tmp_so.replace(so_path)
+            import fcntl
+            lock_path = cache_dir / f"nwbot_fastsim_{digest}.lock"
+            lock_file = open(lock_path, "wb")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         except Exception:
-            return None
+            lock_file = None
+        try:
+            if not so_path.is_file():
+                compiler = shutil.which("gcc") or shutil.which("cc")
+                if compiler is None:
+                    known_nix_gcc = "/nix/store/vdaz6sk455r8sbpi7wzaf9vlz5i9yyvx-gcc-wrapper-15.2.0/bin/gcc"
+                    if os.path.isfile(known_nix_gcc):
+                        compiler = known_nix_gcc
+                    else:
+                        nix_gccs = sorted(glob.glob("/nix/store/*-gcc-wrapper-*/bin/gcc"))
+                        if nix_gccs:
+                            compiler = nix_gccs[-1]
+                if compiler is None:
+                    return None
+                c_path = cache_dir / f"nwbot_fastsim_{digest}_{os.getpid()}.c"
+                tmp_so = cache_dir / f"nwbot_fastsim_{digest}_{os.getpid()}.so"
+                try:
+                    c_path.write_text(_C_SOURCE, encoding="utf-8")
+                    res = subprocess.run(
+                        [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                    )
+                    if res.returncode != 0:
+                        subprocess.run(
+                            [compiler, "-O3", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so), "-lm"],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=30,
+                        )
+                    tmp_so.replace(so_path)
+                except Exception:
+                    return None
+                finally:
+                    c_path.unlink(missing_ok=True)
+                    tmp_so.unlink(missing_ok=True)
         finally:
-            c_path.unlink(missing_ok=True)
-            tmp_so.unlink(missing_ok=True)
+            if lock_file is not None:
+                lock_file.close()
     try:
         return ctypes.CDLL(str(so_path))
     except OSError:
@@ -2950,8 +3031,8 @@ def _sync_hidden_grid_c(gravity: GravityField) -> tuple[
         nc = len(cell_list)
         I_NC = ctypes.c_int * max(1, nc)
         D_NC = ctypes.c_double * max(1, nc)
-        c_xi = I_NC(*(math.floor(c[0] / 100.0) for c in cell_list))
-        c_yi = I_NC(*(math.floor(c[1] / 100.0) for c in cell_list))
+        c_xi = I_NC(*(math.floor(c[0] / 50.0) for c in cell_list))
+        c_yi = I_NC(*(math.floor(c[1] / 50.0) for c in cell_list))
         c_cx = D_NC(*(c[0] for c in cell_list))
         c_cy = D_NC(*(c[1] for c in cell_list))
         c_rx = D_NC(*(c[2] for c in cell_list))
@@ -3129,7 +3210,7 @@ def _filter_blocked_angles(
     return tuple(
         angle
         for angle in angles
-        if not any(abs((angle - blocked_angle + 180.0) % 360.0 - 180.0) <= 1.4 for blocked_angle in blocked)
+        if not any(abs((angle - blocked_angle + 180.0) % 360.0 - 180.0) <= 1.4 + 1e-9 for blocked_angle in blocked)
     )
 
 
@@ -3306,7 +3387,7 @@ def _exploration_shot(
                 for cap_r in (_capture_radius(oradius, speed),)
             )
             b = (
-                interior_bearing + (enemy_index * 137.507764) + (context.shot_number * 47.0)
+                interior_bearing + (enemy_index * 137.507764) + ((context.shot_number + len(recent_trajectories)) * 137.507764)
                 if early_hidden_probe
                 else math.degrees(math.atan2(origin_y - enemy.y, enemy.x - origin_x))
             )
@@ -3357,7 +3438,7 @@ def _exploration_shot(
                 recent = _is_recent_route(origin_x, origin_y, cand_angle, speed, recent_trajectories)
                 if clear and not crashed and not recent and not (rank_warm_probes and early_hidden_probe):
                     return ShotPlan(cand_angle, speed, False, enemy, 0)
-                if not crashed and (best_candidate is None or min_obstacle_clearance > best_candidate[0]):
+                if not crashed and not recent and (best_candidate is None or min_obstacle_clearance > best_candidate[0]):
                     best_candidate = (min_obstacle_clearance, ShotPlan(cand_angle, speed, False, enemy, 0))
 
     if best_candidate is not None:
@@ -3960,7 +4041,8 @@ def choose_hidden_shot(
         )
 
     try:
-        clearance_extra = max(0.0, float(os.environ.get("NW_HIDDEN_CLEARANCE", "8")))
+        default_clearance = "0" if min_slingshots > 0 else ("7" if high_support_planets < 12 else "4")
+        clearance_extra = max(0.0, float(os.environ.get("NW_HIDDEN_CLEARANCE", default_clearance)))
     except ValueError:
         clearance_extra = 0.0
     obstacle_data = tuple(
@@ -3968,7 +4050,10 @@ def choose_hidden_shot(
         for ox, oy, oradius in obstacles
         for radius in (oradius + clearance_extra,)
     )
-    enemy_coords = tuple((e.x, e.y) for e in context.enemies)
+    active_enemy_count = len(context.enemies)
+    all_enemies_list = (*context.enemies, *context.blocked_enemies) if min_slingshots > 0 and context.blocked_enemies else context.enemies
+    enemy_coords = tuple((e.x, e.y) for e in all_enemies_list)
+    enemy_weights = context.enemy_weights
     origin_x, origin_y = context.origin.x, context.origin.y
     distances = [math.hypot(e.x - origin_x, e.y - origin_y) for e in context.enemies]
     min_distance = min(distances) if distances else 0.0
@@ -3977,8 +4062,16 @@ def choose_hidden_shot(
     if min_slingshots > 0:
         eval_speeds = speeds[:4]
     else:
-        preferred = [s for s in (10.0, 15.0, 20.0, 30.0, 40.0, 50.0) if s in speeds]
-        eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
+        # High speeds dramatically reduce unknown-gravity deflection (delta_y ~ a * (D/v)^2).
+        if high_support_planets < 18 and energy >= 41.0:
+            preferred = [s for s in (50.0, 40.0, 30.0, 20.0, 15.0, 10.0) if s in speeds]
+            eval_speeds = tuple(preferred[:5]) if preferred else speeds[:1]
+        elif high_support_planets < 18 and energy >= 31.0:
+            preferred = [s for s in (30.0, 20.0, 15.0, 10.0) if s in speeds]
+            eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
+        else:
+            preferred = [s for s in (10.0, 15.0, 20.0, 30.0, 40.0, 50.0) if s in speeds]
+            eval_speeds = tuple(preferred[:4]) if preferred else speeds[:1]
 
     candidates = _candidate_angles(context, planets_tuple, min_slingshots)
     choices: list[tuple[bool, float, float, float, int, float, float, int]] = []
@@ -4045,7 +4138,7 @@ def choose_hidden_shot(
             )
             for i in range(n_ang):
                 r = res_arr[i]
-                if r.miss >= 1e29:
+                if r.miss >= 1e29 or r.target_index < 0 or r.target_index >= active_enemy_count:
                     continue
                 if speed < 10.0 and obstacles and r.miss > (28.0 if min_slingshots > 0 else 16.0):
                     continue
@@ -4057,15 +4150,17 @@ def choose_hidden_shot(
                     and math.hypot(target_pt.x - engaged_target.x, target_pt.y - engaged_target.y) <= PLAYER_RADIUS
                 )
                 engagement_bonus = 6.0 if is_engaged else 0.0
+                target_bonus = enemy_weights[r.target_index] if r.target_index < len(enemy_weights) else 0.0
                 speed_scale = 18.0 / max(10.0, speed)
-                uncertainty = 18.0 * (1.0 - r.confidence) * speed_scale
+                quad_unc = (1.0 - r.confidence) * min(20.0, (r.flight_frames / 45.0) ** 2) if min_slingshots == 0 else 0.0
+                uncertainty = 16.0 * (1.0 - r.confidence) * speed_scale + quad_unc
                 speed_penalty = 0.0
                 ff_weight = 0.015 if min_slingshots > 0 else 0.07
                 flight_penalty = r.flight_frames * ff_weight
                 dist_to_target = math.hypot(target_pt.x - origin_x, target_pt.y - origin_y)
                 dist_penalty = (dist_to_target / 100.0) * 0.35 * (1.0 - r.confidence)
                 miss_pen = max(0.0, r.miss - PLAYER_RADIUS) + 0.35 * min(r.miss, PLAYER_RADIUS)
-                cost = miss_pen + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus
+                cost = miss_pen + uncertainty + speed_penalty + flight_penalty + dist_penalty - engagement_bonus - target_bonus
                 is_hit_cand = (r.miss <= PLAYER_RADIUS) and r.confidence >= 0.30
                 if is_hit_cand:
                     direct_hit_count += 1
@@ -4392,8 +4487,10 @@ def choose_hidden_shot(
             best_clearance = 0.0
 
         spd_scale = 18.0 / max(10.0, speed)
-        unc = 18.0 * (1.0 - best_cert) * spd_scale
-        spd_pen = (speed * 0.08) if min_slingshots == 0 else ((40.0 - speed) * 0.08)
+        quad_unc = (1.0 - best_cert) * min(32.0, (best_flight / 18.0) ** 2) if min_slingshots == 0 else 0.0
+        unc = 14.0 * (1.0 - best_cert) * spd_scale + quad_unc
+        spd_pen = (speed * 0.04) if min_slingshots == 0 else ((40.0 - speed) * 0.08)
+        target_bonus = enemy_weights[index] if index < len(enemy_weights) else 0.0
         cost = (
             max(0.0, best_miss - PLAYER_RADIUS)
             + 0.35 * min(best_miss, PLAYER_RADIUS)
@@ -4401,6 +4498,7 @@ def choose_hidden_shot(
             + spd_pen
             + best_flight * (0.015 if min_slingshots > 0 else 0.07)
             - engagement_bonus
+            - target_bonus
         )
         cost = _clearance_adjusted_cost(cost, best_miss, best_cert, best_clearance)
         cand_tuple = (best_miss > PLAYER_RADIUS or best_cert < 0.30, cost, speed, best_ang, index, s2_slingshots, best_flight)
@@ -4461,7 +4559,7 @@ def choose_hidden_shot(
         best_choice = ranked[0]
         return ShotPlan(best_choice[3] % 360.0, best_choice[2], True, context.enemies[best_choice[4]], best_choice[7], best_choice[6])
     _, _, speed, angle, index, final_slingshots, final_flight = best_overall
-    if hidden_wire_finalists:
+    if hidden_wire_finalists and (min_slingshots > 0 or high_support_planets >= 16 or best_overall[0] is False and gravity.paths_seen >= 24):
         finalists_wire = tuple(
             candidate for _, candidate in sorted(hidden_wire_finalists, key=lambda item: item[0])[:6]
         )
@@ -4793,6 +4891,7 @@ def _search_informed_speed_phase(
     ne = len(context.enemies)
     D_NE = ctypes.c_double * max(1, ne)
     ex, ey = D_NE(*(e.x for e in context.enemies)), D_NE(*(e.y for e in context.enemies))
+    enemy_weights = context.enemy_weights
     n_ang = len(phase_angles)
     ang_arr = (ctypes.c_double * n_ang)(*phase_angles)
     best_verified: tuple[float, float, float, bool, ShotPlan, float] | None = None
@@ -4821,7 +4920,8 @@ def _search_informed_speed_phase(
             if 0 <= result.target_index < ne and result.miss < 200.0 and result.slingshots >= context.min_slingshots:
                 target = context.enemies[result.target_index]
                 distance = math.hypot(target.x - ox, target.y - oy)
-                speed_corridors.append((max(0.0, result.miss - PLAYER_RADIUS) + speed * 0.5 + result.flight_frames * 0.045 + (distance * 0.02 if np < 20 else 0.0), angle, result.target_index, result.slingshots, result.flight_frames, result.miss))
+                t_bonus = enemy_weights[result.target_index] if result.target_index < len(enemy_weights) else 0.0
+                speed_corridors.append((max(0.0, result.miss - PLAYER_RADIUS) + speed * 0.5 + result.flight_frames * 0.045 + (distance * 0.02 if np < 20 else 0.0) - t_bonus, angle, result.target_index, result.slingshots, result.flight_frames, result.miss))
         speed_corridors.sort()
         finalists: list[tuple[float, float, int, int, float, float]] = []
         qualifying_corridors = [candidate for candidate in speed_corridors if candidate[5] < 42.0]
@@ -4975,7 +5075,8 @@ def _search_informed_speed_phase(
                 or speed == 8.0 and verified.flight_frames > 54.0 and energy >= 14.0
                 or speed == 10.0 and verified.flight_frames > 72.0 and energy >= 22.0
             )
-            cost = 14.0 / max(0.04, width + 0.03) + max(0.0, verified.miss - 1.2) * 1.5 + speed * (0.65 if any_slow else 0.42) + verified.flight_frames * (0.095 if any_slow else 0.05)
+            t_bonus = enemy_weights[verified.target_index] if verified.target_index < len(enemy_weights) else 0.0
+            cost = 14.0 / max(0.04, width + 0.03) + max(0.0, verified.miss - 1.2) * 1.5 + speed * (0.65 if any_slow else 0.42) + verified.flight_frames * (0.095 if any_slow else 0.05) - t_bonus
             found_valid = True
             verified_candidate = (cost, width, clearance, any_slow, plan, verified.miss)
             verified_finalists.append((cost, plan))
@@ -5003,7 +5104,7 @@ def _search_informed_speed_phase(
                 plan.speed,
                 target_key,
                 context.min_slingshots,
-                min(1998, max(120, math.ceil(plan.flight_frames + 10.0))),
+                min(1998, max(24, math.ceil(plan.flight_frames + 15.0))),
             ))
             if len(wire_seeds) == 2:
                 break
@@ -5032,6 +5133,34 @@ def _search_informed_speed_phase(
                 evaluated.slingshots,
             )
 
+        def evaluate_focused_wire_batch(batch_candidates: tuple[EvaluationInput, ...]) -> tuple[EvaluationResult, ...]:
+            if not hasattr(_FASTSIM, "eval_informed_multi_dt004"):
+                return tuple(evaluate_focused_wire(candidate) for candidate in batch_candidates)
+            n_items = len(batch_candidates)
+            ang_a = (ctypes.c_double * n_items)(*(c.angle for c in batch_candidates))
+            spd_a = (ctypes.c_double * n_items)(*(c.speed for c in batch_candidates))
+            hor_a = (ctypes.c_double * n_items)(*(float(c.horizon_frames) for c in batch_candidates))
+            res_a = (_CEvalResult * n_items)()
+            _FASTSIM.eval_informed_multi_dt004(
+                ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                ctypes.c_int(ne), ex, ey, ctypes.c_int(n_items), ang_a, spd_a, hor_a,
+                ctypes.c_int(context.min_slingshots), res_a,
+            )
+            out: list[EvaluationResult] = []
+            for idx in range(n_items):
+                ev = res_a[idx]
+                actual_target = context.enemies[ev.target_index] if 0 <= ev.target_index < ne else Point(math.inf, math.inf)
+                out.append(EvaluationResult(
+                    ev.signed_miss,
+                    ev.miss if ev.miss < 1e20 else math.inf,
+                    ev.confidence,
+                    ev.flight_frames,
+                    (actual_target.x, actual_target.y),
+                    ev.slingshots,
+                ))
+            return tuple(out)
+
+        evaluate_focused_wire.batch = evaluate_focused_wire_batch  # type: ignore[attr-defined]
         refined = refine_wire_speed(
             RefinementRequest(
                 tuple(wire_seeds), energy, context.min_slingshots, crashed_angles, max_enemy_dist
@@ -5119,95 +5248,28 @@ def choose_informed_shot(
         pr = D_NP(*col_r)
         pr_sq = D_NP(*(r * r for r in col_r))
         pm = D_NP(*(p.mass for p in planets))
-        ne = len(context.enemies)
+        active_ne = len(context.enemies)
+        all_enemies = (*context.enemies, *context.blocked_enemies) if req_slingshots > 0 and context.blocked_enemies else context.enemies
+        ne = len(all_enemies)
         D_NE = ctypes.c_double * max(1, ne)
-        ex = D_NE(*(e.x for e in context.enemies))
-        ey = D_NE(*(e.y for e in context.enemies))
+        ex = D_NE(*(e.x for e in all_enemies))
+        ey = D_NE(*(e.y for e in all_enemies))
+        enemy_weights = context.enemy_weights
 
-        n_ang = len(candidates)
-        ang_arr = (ctypes.c_double * n_ang)(*candidates)
+        if req_slingshots > 0 and len(candidates) > 1400:
+            stride = 3 if req_slingshots <= 2 else 2
+            tier1_candidates = candidates[::stride]
+            tier1_set = set(tier1_candidates)
+            tier2_candidates = tuple(a for a in candidates if a not in tier1_set)
+            angle_tiers = (tier1_candidates, tier2_candidates) if tier2_candidates else (tier1_candidates,)
+        else:
+            angle_tiers = (candidates,)
+
         corridors: list[tuple[bool, float, float, float, int, int, float]] = []
-        best_safe_slingshot: tuple[int, float, float, int] | None = None
-        direct_hit_count = 0
-        ff_weight = 0.05 if req_slingshots > 0 else 0.045
-
-        for s_idx, speed in enumerate(ordered_speeds):
-            max_f = (
-                min(220.0, max(math.hypot(e.x - ox, e.y - oy) for e in context.enemies) / speed * 2.2 + 75.0)
-                if req_slingshots == 0
-                else float(_planning_frames(ShotTrajectory(context, speed)))
-            )
-            res_arr = (_CEvalResult * n_ang)()
-            stage1_dt = 0.50 if req_slingshots == 0 or req_slingshots >= 4 else 1.0
-            stage1_grid = 0 if req_slingshots == 0 or req_slingshots >= 3 else 1
-            _FASTSIM.eval_informed_batch(
-                ctypes.c_double(ox),
-                ctypes.c_double(oy),
-                ctypes.c_int(np),
-                px,
-                py,
-                pr,
-                pr_sq,
-                pm,
-                ctypes.c_int(ne),
-                ex,
-                ey,
-                ctypes.c_int(-1),
-                ctypes.c_int(n_ang),
-                ang_arr,
-                ctypes.c_double(speed),
-                ctypes.c_double(stage1_dt),
-                ctypes.c_double(max_f),
-                ctypes.c_int(req_slingshots),
-                ctypes.c_int(stage1_grid),
-                res_arr,
-            )
-            miss_cap = 280.0 if req_slingshots > 0 else 200.0
-            blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
-            for i in range(n_ang):
-                ang = candidates[i]
-                if any(abs((ang - bang + 180.0) % 360.0 - 180.0) <= 1.4 for bang in blocked_for_speed):
-                    continue
-                r = res_arr[i]
-                if r.max_slingshots >= 0:
-                    cand_safe = (r.max_slingshots, speed, ang, r.target_index)
-                    if best_safe_slingshot is None or cand_safe > best_safe_slingshot:
-                        best_safe_slingshot = cand_safe
-                if r.miss < miss_cap:
-                    if r.miss <= PLAYER_RADIUS:
-                        direct_hit_count += 1
-                    t_pt = context.enemies[r.target_index]
-                    dist_to_t = math.hypot(t_pt.x - ox, t_pt.y - oy)
-                    dist_pen = dist_to_t * 0.02 if np < 20 else 0.0
-                    extra_s_pen = max(0, r.slingshots - req_slingshots) * 16.0 if req_slingshots > 0 else 0.0
-                    speed_cost = speed * (0.50 if req_slingshots == 0 else 0.10)
-                    cost = max(0.0, r.miss - PLAYER_RADIUS) + speed_cost + r.flight_frames * ff_weight + dist_pen + extra_s_pen
-                    corridors.append((r.miss > PLAYER_RADIUS, cost, speed, ang, r.target_index, r.slingshots, r.flight_frames))
-
-            # For unconstrained shots, a coarse direct hit at the fastest
-            # affordable tier is enough to enter exact refinement.  Do not
-            # brute-force slower tiers before Stage 2/3 has a chance to verify
-            # that corridor at the server timestep.
-
-        if not corridors:
-            return None
-
-        corridors.sort()
-        max_finalists = 6 if req_slingshots > 0 else 4
-        finalists: list[tuple[bool, float, float, float, int, int, float]] = []
-        for c in corridors:
-            if all(c[4] != f[4] for f in finalists):
-                finalists.append(c)
-            if len(finalists) >= max_finalists:
-                break
-        for c in corridors:
-            if len(finalists) >= max_finalists:
-                break
-            if all(c[2] != f[2] or abs((c[3] - f[3] + 180.0) % 360.0 - 180.0) >= 2.0 for f in finalists):
-                finalists.append(c)
-
         best_exact: tuple[bool, float, float, float, int, int, float, float] | None = None
         exact_finalists: list[tuple[bool, float, float, float, int, int, float, float]] = []
+        ff_weight = 0.05 if req_slingshots > 0 else 0.045
+        exact_horizon_cap = 1998.0 if req_slingshots > 0 else 1500.0
         s2_dense_offs = (
             tuple(k * 0.02 for k in range(-20, 21))
             + tuple(k * 0.08 for k in range(-18, -5))
@@ -5218,194 +5280,318 @@ def choose_informed_shot(
             tuple(k * 0.001 for k in range(-5, 6))
             + (-0.015, -0.010, -0.007, 0.007, 0.010, 0.015, -0.03, 0.03, -0.06, 0.06, -0.10, 0.10, -0.15, 0.15)
         )
-        for _, _, spd, base_ang, tidx, coarse_s, coarse_f in finalists:
-            if len(exact_finalists) >= 2:
-                break
-            # Stage 2: dense sweep at dt=0.25 with exact 24-planet gravity
-            med_unwrapped = list(_filter_blocked_angles(
-                tuple(base_ang + off for off in s2_dense_offs), spd, crashed_angles
-            ))
-            if not med_unwrapped:
-                continue
-            nm = len(med_unwrapped)
-            med_arr = (ctypes.c_double * nm)(*(u % 360.0 for u in med_unwrapped))
-            m_res = (_CEvalResult * nm)()
-            exact_horizon_cap = 1998.0 if req_slingshots > 0 else 1500.0
-            max_f_exact = min(exact_horizon_cap, coarse_f + 45.0)
-            _FASTSIM.eval_informed_batch(
-                ctypes.c_double(ox),
-                ctypes.c_double(oy),
-                ctypes.c_int(np),
-                px,
-                py,
-                pr,
-                pr_sq,
-                pm,
-                ctypes.c_int(ne),
-                ex,
-                ey,
-                ctypes.c_int(tidx),
-                ctypes.c_int(nm),
-                med_arr,
-                ctypes.c_double(spd),
-                ctypes.c_double(0.25),
-                ctypes.c_double(max_f_exact),
-                ctypes.c_int(req_slingshots),
-                ctypes.c_int(0),
-                m_res,
-            )
-            best_m: tuple[bool, float, float, float, float, int, int] | None = None
-            for k in range(nm):
-                if (
-                    math.isfinite(m_res[k].miss)
-                    and m_res[k].miss < 1e20
-                    and m_res[k].target_index == tidx
-                    and m_res[k].slingshots >= req_slingshots
-                ):
-                    cand_m = (
-                        m_res[k].miss > PLAYER_RADIUS,
-                        m_res[k].miss + m_res[k].flight_frames * ff_weight,
-                        m_res[k].miss,
-                        med_unwrapped[k],
-                        m_res[k].flight_frames,
-                        m_res[k].slingshots,
-                        m_res[k].target_index,
-                    )
-                    if best_m is None or cand_m < best_m:
-                        best_m = cand_m
-            if best_m is None:
-                continue
 
-            center_ang = best_m[3]
-            max_f_fine = min(exact_horizon_cap, best_m[4] + 30.0)
-            focus_tidx = best_m[6]
-            # Stage 3: 13-point micro-bracket + secant root-finding at exact server substep dt=0.04!
-            fine_pairs = tuple(
-                (offset, center_ang + offset)
-                for offset in fine_offs
-                if _filter_blocked_angles((center_ang + offset,), spd, crashed_angles)
-            )
-            if not fine_pairs:
-                continue
-            nf = len(fine_pairs)
-            f_res = (_CEvalResult * nf)()
-            _FASTSIM.eval_informed_batch(
-                ctypes.c_double(ox),
-                ctypes.c_double(oy),
-                ctypes.c_int(np),
-                px,
-                py,
-                pr,
-                pr_sq,
-                pm,
-                ctypes.c_int(ne),
-                ex,
-                ey,
-                ctypes.c_int(focus_tidx),
-                ctypes.c_int(nf),
-                (ctypes.c_double * nf)(*(angle % 360.0 for _, angle in fine_pairs)),
-                ctypes.c_double(spd),
-                ctypes.c_double(0.04),
-                ctypes.c_double(max_f_fine),
-                ctypes.c_int(req_slingshots),
-                ctypes.c_int(0),
-                f_res,
-            )
-            samples: list[tuple[float, float, float, int, float, int]] = []
-            bracket_samples: list[tuple[float, float | None]] = []
-            fine_result_index = 0
-            for o in fine_offs:
-                absolute_angle = center_ang + o
-                if not _filter_blocked_angles((absolute_angle,), spd, crashed_angles):
-                    bracket_samples.append((absolute_angle, None))
+        def _refine_corridor_list(speed_finalists: list[tuple[bool, float, float, float, int, int, float]]) -> None:
+            nonlocal best_exact
+            for _, _, spd, base_ang, tidx, coarse_s, coarse_f in speed_finalists:
+                if len(exact_finalists) >= 2:
+                    break
+                # Stage 2: dense sweep at dt=0.25 with exact planet gravity
+                med_unwrapped = list(_filter_blocked_angles(
+                    tuple(base_ang + off for off in s2_dense_offs), spd, crashed_angles
+                ))
+                if not med_unwrapped:
                     continue
-                k = fine_result_index
-                fine_result_index += 1
-                eligible = (
-                    math.isfinite(f_res[k].miss)
-                    and math.isfinite(f_res[k].signed_miss)
-                    and f_res[k].miss < 1e20
-                    and f_res[k].target_index == tidx
-                    and f_res[k].slingshots >= req_slingshots
+                nm = len(med_unwrapped)
+                med_arr = (ctypes.c_double * nm)(*(u % 360.0 for u in med_unwrapped))
+                m_res = (_CEvalResult * nm)()
+                max_f_exact = min(exact_horizon_cap, coarse_f + 45.0)
+                _FASTSIM.eval_informed_batch(
+                    ctypes.c_double(ox),
+                    ctypes.c_double(oy),
+                    ctypes.c_int(np),
+                    px,
+                    py,
+                    pr,
+                    pr_sq,
+                    pm,
+                    ctypes.c_int(ne),
+                    ex,
+                    ey,
+                    ctypes.c_int(tidx),
+                    ctypes.c_int(nm),
+                    med_arr,
+                    ctypes.c_double(spd),
+                    ctypes.c_double(0.25),
+                    ctypes.c_double(max_f_exact),
+                    ctypes.c_int(req_slingshots),
+                    ctypes.c_int(0),
+                    m_res,
                 )
-                bracket_samples.append((center_ang + o, f_res[k].signed_miss if eligible else None))
-                if eligible:
-                    samples.append((center_ang + o, f_res[k].signed_miss, f_res[k].miss, f_res[k].slingshots, f_res[k].flight_frames, f_res[k].target_index))
+                best_m: tuple[bool, float, float, float, float, int, int] | None = None
+                s2_ordered: list[tuple[float, float, float, float, int]] = []
+                for k in range(nm):
+                    if (
+                        math.isfinite(m_res[k].miss)
+                        and m_res[k].miss < 1e20
+                        and m_res[k].target_index == tidx
+                        and m_res[k].slingshots >= req_slingshots
+                    ):
+                        if math.isfinite(m_res[k].signed_miss):
+                            s2_ordered.append((med_unwrapped[k], m_res[k].signed_miss, m_res[k].miss, m_res[k].flight_frames, m_res[k].slingshots))
+                        cand_m = (
+                            m_res[k].miss > PLAYER_RADIUS,
+                            m_res[k].miss + m_res[k].flight_frames * ff_weight,
+                            m_res[k].miss,
+                            med_unwrapped[k],
+                            m_res[k].flight_frames,
+                            m_res[k].slingshots,
+                            m_res[k].target_index,
+                        )
+                        if best_m is None or cand_m < best_m:
+                            best_m = cand_m
+                if best_m is None:
+                    continue
 
-            evaluations = 0
-            while evaluations < 5:
-                if not samples:
-                    break
-                samples.sort(key=lambda s: s[2])
-                if samples[0][2] <= 0.04:
-                    break
-                bracket = _select_secant_bracket(tuple(bracket_samples))
-                if bracket is None:
-                    break
-                proposals = _secant_retry_angles(bracket, tuple(angle for angle, _ in bracket_samples))
-                retry_angles = _filter_blocked_angles(proposals, spd, crashed_angles)[: 5 - evaluations]
-                for blocked_angle in proposals:
-                    if not _filter_blocked_angles((blocked_angle,), spd, crashed_angles):
-                        bracket_samples.append((blocked_angle, None))
-                if not retry_angles:
-                    break
-                best_miss_before = samples[0][2]
-                made_progress = False
-                for nxt in retry_angles:
-                    r1 = (_CEvalResult * 1)()
-                    a1 = (ctypes.c_double * 1)(nxt % 360.0)
-                    _FASTSIM.eval_informed_batch(
-                        ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
-                        ctypes.c_int(ne), ex, ey, ctypes.c_int(focus_tidx), ctypes.c_int(1), a1,
-                        ctypes.c_double(spd), ctypes.c_double(0.04), ctypes.c_double(max_f_fine),
-                        ctypes.c_int(req_slingshots), ctypes.c_int(0), r1,
-                    )
-                    evaluations += 1
-                    eligible = (
-                    math.isfinite(r1[0].miss)
-                    and math.isfinite(r1[0].signed_miss)
-                    and r1[0].miss < 1e20
-                    and r1[0].target_index == focus_tidx
-                    and r1[0].slingshots >= req_slingshots
-                    )
-                    bracket_samples.append((nxt, r1[0].signed_miss if eligible else None))
-                    if eligible:
-                        samples.append((nxt, r1[0].signed_miss, r1[0].miss, r1[0].slingshots, r1[0].flight_frames, r1[0].target_index))
-                        if r1[0].miss < best_miss_before:
-                            made_progress = True
-                            break
-                if not made_progress:
-                    break
+                center_ang = best_m[3]
+                center_flight = best_m[4]
+                # Sign-crossing detection catches narrow multi-slingshot hit windows between Stage-2 samples.
+                if req_slingshots >= 2 and best_m[2] > PLAYER_RADIUS and len(s2_ordered) >= 2:
+                    s2_ordered.sort(key=lambda item: item[0])
+                    best_cross: tuple[float, float, float] | None = None
+                    for left_s, right_s in zip(s2_ordered, s2_ordered[1:]):
+                        if left_s[1] * right_s[1] < 0.0 and (right_s[0] - left_s[0]) <= 0.25:
+                            span_miss = abs(left_s[1]) + abs(right_s[1])
+                            t_interp = abs(left_s[1]) / max(1e-9, span_miss)
+                            cross_ang = left_s[0] + t_interp * (right_s[0] - left_s[0])
+                            cross_f = max(left_s[3], right_s[3])
+                            if best_cross is None or span_miss < best_cross[0]:
+                                best_cross = (span_miss, cross_ang, cross_f)
+                    if best_cross is not None:
+                        center_ang = best_cross[1]
+                        center_flight = best_cross[2]
 
-            if samples:
-                samples.sort(key=lambda s: s[2])
-                win_ang, _, win_miss, win_s, win_f, win_tidx = samples[0]
-                neighbor_worst_miss = 0.0
-                if req_slingshots == 0:
-                    neighbor_angles = (win_ang - 0.004, win_ang + 0.004)
-                    neighbor_results = (_CEvalResult * 2)()
-                    _FASTSIM.eval_informed_batch(
-                        ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
-                        ctypes.c_int(ne), ex, ey, ctypes.c_int(win_tidx), ctypes.c_int(2),
-                        (ctypes.c_double * 2)(*(a % 360.0 for a in neighbor_angles)), ctypes.c_double(spd),
-                        ctypes.c_double(0.04), ctypes.c_double(max_f_fine), ctypes.c_int(0), ctypes.c_int(0), neighbor_results,
-                    )
-                    neighbor_worst_miss = max(
-                        (r.miss if r.miss < 1e20 else math.inf for r in neighbor_results), default=math.inf
-                    )
-                    if win_miss > PLAYER_RADIUS - 0.15 or neighbor_worst_miss > 4.0:
+                max_f_fine = min(exact_horizon_cap, center_flight + 30.0)
+                focus_tidx = best_m[6]
+                # Stage 3: micro-bracket + secant root-finding at exact server substep dt=0.04!
+                fine_pairs = tuple(
+                    (offset, center_ang + offset)
+                    for offset in fine_offs
+                    if _filter_blocked_angles((center_ang + offset,), spd, crashed_angles)
+                )
+                if not fine_pairs:
+                    continue
+                nf = len(fine_pairs)
+                f_res = (_CEvalResult * nf)()
+                _FASTSIM.eval_informed_batch(
+                    ctypes.c_double(ox),
+                    ctypes.c_double(oy),
+                    ctypes.c_int(np),
+                    px,
+                    py,
+                    pr,
+                    pr_sq,
+                    pm,
+                    ctypes.c_int(ne),
+                    ex,
+                    ey,
+                    ctypes.c_int(focus_tidx),
+                    ctypes.c_int(nf),
+                    (ctypes.c_double * nf)(*(angle % 360.0 for _, angle in fine_pairs)),
+                    ctypes.c_double(spd),
+                    ctypes.c_double(0.04),
+                    ctypes.c_double(max_f_fine),
+                    ctypes.c_int(req_slingshots),
+                    ctypes.c_int(0),
+                    f_res,
+                )
+                samples: list[tuple[float, float, float, int, float, int]] = []
+                bracket_samples: list[tuple[float, float | None]] = []
+                fine_result_index = 0
+                for o in fine_offs:
+                    absolute_angle = center_ang + o
+                    if not _filter_blocked_angles((absolute_angle,), spd, crashed_angles):
+                        bracket_samples.append((absolute_angle, None))
                         continue
-                speed_cost = spd * (0.50 if req_slingshots == 0 else 0.10)
-                cost = max(0.0, win_miss - PLAYER_RADIUS) + speed_cost + win_f * ff_weight
-                cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, win_tidx, win_s, win_f, win_miss)
-                if (req_slingshots > 0 and win_miss <= PLAYER_RADIUS) or (
-                    req_slingshots == 0 and win_miss <= PLAYER_RADIUS - 0.15
-                ):
-                    exact_finalists.append(cand_e)
-                if best_exact is None or cand_e < best_exact:
-                    best_exact = cand_e
-                if win_miss <= 0.8 and win_f <= 300.0 and (req_slingshots > 0 or neighbor_worst_miss <= 3.85):
+                    k = fine_result_index
+                    fine_result_index += 1
+                    eligible = (
+                        math.isfinite(f_res[k].miss)
+                        and math.isfinite(f_res[k].signed_miss)
+                        and f_res[k].miss < 1e20
+                        and f_res[k].target_index == tidx
+                        and f_res[k].slingshots >= req_slingshots
+                    )
+                    bracket_samples.append((center_ang + o, f_res[k].signed_miss if eligible else None))
+                    if eligible:
+                        samples.append((center_ang + o, f_res[k].signed_miss, f_res[k].miss, f_res[k].slingshots, f_res[k].flight_frames, f_res[k].target_index))
+
+                evaluations = 0
+                while evaluations < 5:
+                    if not samples:
+                        break
+                    samples.sort(key=lambda s: s[2])
+                    if samples[0][2] <= 0.04:
+                        break
+                    bracket = _select_secant_bracket(tuple(bracket_samples))
+                    if bracket is None:
+                        break
+                    proposals = _secant_retry_angles(bracket, tuple(angle for angle, _ in bracket_samples))
+                    retry_angles = _filter_blocked_angles(proposals, spd, crashed_angles)[: 5 - evaluations]
+                    for blocked_angle in proposals:
+                        if not _filter_blocked_angles((blocked_angle,), spd, crashed_angles):
+                            bracket_samples.append((blocked_angle, None))
+                    if not retry_angles:
+                        break
+                    best_miss_before = samples[0][2]
+                    made_progress = False
+                    for nxt in retry_angles:
+                        r1 = (_CEvalResult * 1)()
+                        a1 = (ctypes.c_double * 1)(nxt % 360.0)
+                        _FASTSIM.eval_informed_batch(
+                            ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                            ctypes.c_int(ne), ex, ey, ctypes.c_int(focus_tidx), ctypes.c_int(1), a1,
+                            ctypes.c_double(spd), ctypes.c_double(0.04), ctypes.c_double(max_f_fine),
+                            ctypes.c_int(req_slingshots), ctypes.c_int(0), r1,
+                        )
+                        evaluations += 1
+                        eligible = (
+                            math.isfinite(r1[0].miss)
+                            and math.isfinite(r1[0].signed_miss)
+                            and r1[0].miss < 1e20
+                            and r1[0].target_index == focus_tidx
+                            and r1[0].slingshots >= req_slingshots
+                        )
+                        bracket_samples.append((nxt, r1[0].signed_miss if eligible else None))
+                        if eligible:
+                            samples.append((nxt, r1[0].signed_miss, r1[0].miss, r1[0].slingshots, r1[0].flight_frames, r1[0].target_index))
+                            if r1[0].miss < best_miss_before:
+                                made_progress = True
+                                break
+                    if not made_progress:
+                        break
+
+                if samples:
+                    samples.sort(key=lambda s: s[2])
+                    win_ang, _, win_miss, win_s, win_f, win_tidx = samples[0]
+                    neighbor_worst_miss = 0.0
+                    if req_slingshots == 0:
+                        neighbor_angles = (win_ang - 0.004, win_ang + 0.004)
+                        neighbor_results = (_CEvalResult * 2)()
+                        _FASTSIM.eval_informed_batch(
+                            ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                            ctypes.c_int(ne), ex, ey, ctypes.c_int(win_tidx), ctypes.c_int(2),
+                            (ctypes.c_double * 2)(*(a % 360.0 for a in neighbor_angles)), ctypes.c_double(spd),
+                            ctypes.c_double(0.04), ctypes.c_double(max_f_fine), ctypes.c_int(0), ctypes.c_int(0), neighbor_results,
+                        )
+                        neighbor_worst_miss = max(
+                            (r.miss if r.miss < 1e20 else math.inf for r in neighbor_results), default=math.inf
+                        )
+                        if win_miss > PLAYER_RADIUS - 0.15 or neighbor_worst_miss > 4.0:
+                            continue
+                    speed_cost = spd * (0.50 if req_slingshots == 0 else 0.10)
+                    t_bonus = enemy_weights[win_tidx] if win_tidx < len(enemy_weights) else 0.0
+                    cost = max(0.0, win_miss - PLAYER_RADIUS) + speed_cost + win_f * ff_weight - t_bonus
+                    cand_e = (win_miss > PLAYER_RADIUS, cost, spd, win_ang % 360.0, win_tidx, win_s, win_f, win_miss)
+                    if (req_slingshots > 0 and win_miss <= PLAYER_RADIUS) or (
+                        req_slingshots == 0 and win_miss <= PLAYER_RADIUS - 0.15
+                    ):
+                        exact_finalists.append(cand_e)
+                    if best_exact is None or cand_e < best_exact:
+                        best_exact = cand_e
+                    if win_miss <= 0.8 and win_f <= 300.0 and (req_slingshots > 0 or neighbor_worst_miss <= 3.85):
+                        break
+
+        speeds_since_hit = 0
+        for tier_idx, tier_angles in enumerate(angle_tiers):
+            if exact_finalists:
+                break
+            n_ang = len(tier_angles)
+            ang_arr = (ctypes.c_double * n_ang)(*tier_angles)
+            tier_speeds = ordered_speeds if tier_idx == 0 else ordered_speeds[:6]
+            for speed in tier_speeds:
+                max_f = (
+                    min(220.0, max(math.hypot(e.x - ox, e.y - oy) for e in context.enemies) / speed * 2.2 + 75.0)
+                    if req_slingshots == 0
+                    else float(_planning_frames(ShotTrajectory(context, speed)))
+                )
+                res_arr = (_CEvalResult * n_ang)()
+                stage1_dt = 0.50 if req_slingshots == 0 or req_slingshots >= 4 else 1.0
+                stage1_grid = 0 if req_slingshots == 0 else 1
+                _FASTSIM.eval_informed_batch(
+                    ctypes.c_double(ox),
+                    ctypes.c_double(oy),
+                    ctypes.c_int(np),
+                    px,
+                    py,
+                    pr,
+                    pr_sq,
+                    pm,
+                    ctypes.c_int(ne),
+                    ex,
+                    ey,
+                    ctypes.c_int(-1),
+                    ctypes.c_int(n_ang),
+                    ang_arr,
+                    ctypes.c_double(speed),
+                    ctypes.c_double(stage1_dt),
+                    ctypes.c_double(max_f),
+                    ctypes.c_int(req_slingshots),
+                    ctypes.c_int(stage1_grid),
+                    res_arr,
+                )
+                miss_cap = 280.0 if req_slingshots > 0 else 200.0
+                blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
+                speed_corridors: list[tuple[bool, float, float, float, int, int, float]] = []
+                for i in range(n_ang):
+                    ang = tier_angles[i]
+                    if any(abs((ang - bang + 180.0) % 360.0 - 180.0) <= 1.4 for bang in blocked_for_speed):
+                        continue
+                    r = res_arr[i]
+                    if r.miss < miss_cap and 0 <= r.target_index < active_ne and r.slingshots >= req_slingshots:
+                        t_pt = context.enemies[r.target_index]
+                        dist_to_t = math.hypot(t_pt.x - ox, t_pt.y - oy)
+                        dist_pen = dist_to_t * 0.02 if np < 20 else 0.0
+                        extra_s_pen = max(0, r.slingshots - req_slingshots) * 16.0 if req_slingshots > 0 else 0.0
+                        speed_cost = speed * (0.50 if req_slingshots == 0 else 0.10)
+                        t_bonus = enemy_weights[r.target_index] if r.target_index < len(enemy_weights) else 0.0
+                        cost = max(0.0, r.miss - PLAYER_RADIUS) + speed_cost + r.flight_frames * ff_weight + dist_pen + extra_s_pen - t_bonus
+                        entry = (r.miss > PLAYER_RADIUS, cost, speed, ang, r.target_index, r.slingshots, r.flight_frames)
+                        corridors.append(entry)
+                        if r.miss <= 65.0:
+                            speed_corridors.append(entry)
+
+                if speed_corridors:
+                    speed_corridors.sort()
+                    speed_finalists: list[tuple[bool, float, float, float, int, int, float]] = []
+                    for c in speed_corridors:
+                        if all(c[4] != f[4] for f in speed_finalists):
+                            speed_finalists.append(c)
+                        if len(speed_finalists) >= 4:
+                            break
+                    for c in speed_corridors:
+                        if len(speed_finalists) >= 4:
+                            break
+                        if all(abs((c[3] - f[3] + 180.0) % 360.0 - 180.0) >= 2.0 for f in speed_finalists):
+                            speed_finalists.append(c)
+                    _refine_corridor_list(speed_finalists)
+
+                if exact_finalists:
+                    best_f = min(exact_finalists)
+                    if best_f[7] <= 2.5 and best_f[6] <= 260.0 and best_f[2] <= 20.0:
+                        break
+                    speeds_since_hit += 1
+                    if speeds_since_hit >= 2:
+                        break
+
+        if not exact_finalists and corridors:
+            corridors.sort()
+            max_finalists = 6 if req_slingshots > 0 else 4
+            finalists: list[tuple[bool, float, float, float, int, int, float]] = []
+            for c in corridors:
+                if all(c[4] != f[4] for f in finalists):
+                    finalists.append(c)
+                if len(finalists) >= max_finalists:
                     break
+            for c in corridors:
+                if len(finalists) >= max_finalists:
+                    break
+                if all(c[2] != f[2] or abs((c[3] - f[3] + 180.0) % 360.0 - 180.0) >= 2.0 for f in finalists):
+                    finalists.append(c)
+            _refine_corridor_list(finalists)
+
+        if not corridors and not exact_finalists:
+            return None
 
         if exact_finalists:
             wire_seeds: list[EvaluationInput] = []
@@ -5451,7 +5637,7 @@ def choose_informed_shot(
                     ctypes.c_int(req_slingshots), ctypes.c_int(0), result,
                 )
                 outcome = result[0]
-                actual_target = context.enemies[outcome.target_index] if 0 <= outcome.target_index < ne else Point(math.inf, math.inf)
+                actual_target = context.enemies[outcome.target_index] if 0 <= outcome.target_index < active_ne else Point(math.inf, math.inf)
                 miss = outcome.miss if outcome.miss < 1e20 else math.inf
                 return EvaluationResult(
                     outcome.signed_miss,
@@ -5462,6 +5648,35 @@ def choose_informed_shot(
                     outcome.slingshots,
                 )
 
+            def evaluate_wire_batch(batch_candidates: tuple[EvaluationInput, ...]) -> tuple[EvaluationResult, ...]:
+                if not hasattr(_FASTSIM, "eval_informed_multi_dt004"):
+                    return tuple(evaluate_wire(candidate) for candidate in batch_candidates)
+                n_items = len(batch_candidates)
+                ang_a = (ctypes.c_double * n_items)(*(c.angle for c in batch_candidates))
+                spd_a = (ctypes.c_double * n_items)(*(c.speed for c in batch_candidates))
+                hor_a = (ctypes.c_double * n_items)(*(float(c.horizon_frames) for c in batch_candidates))
+                res_a = (_CEvalResult * n_items)()
+                _FASTSIM.eval_informed_multi_dt004(
+                    ctypes.c_double(ox), ctypes.c_double(oy), ctypes.c_int(np), px, py, pr, pr_sq, pm,
+                    ctypes.c_int(ne), ex, ey, ctypes.c_int(n_items), ang_a, spd_a, hor_a,
+                    ctypes.c_int(req_slingshots), res_a,
+                )
+                out: list[EvaluationResult] = []
+                for idx in range(n_items):
+                    outcome = res_a[idx]
+                    actual_target = context.enemies[outcome.target_index] if 0 <= outcome.target_index < active_ne else Point(math.inf, math.inf)
+                    miss = outcome.miss if outcome.miss < 1e20 else math.inf
+                    out.append(EvaluationResult(
+                        outcome.signed_miss,
+                        miss,
+                        outcome.confidence,
+                        outcome.flight_frames,
+                        (actual_target.x, actual_target.y),
+                        outcome.slingshots,
+                    ))
+                return tuple(out)
+
+            evaluate_wire.batch = evaluate_wire_batch  # type: ignore[attr-defined]
             refined = refine_wire_speed(
                 RefinementRequest(
                     tuple(wire_seeds), energy, req_slingshots, crashed_angles,

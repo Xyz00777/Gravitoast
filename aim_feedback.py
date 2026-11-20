@@ -23,15 +23,16 @@ ARENA_ASPECT: Final = 16.0 / 9.0
 BATTLEFIELD_W: Final = math.sqrt(ARENA_AREA * ARENA_ASPECT)
 BATTLEFIELD_H: Final = math.sqrt(ARENA_AREA / ARENA_ASPECT)
 ATTEMPT_MEMORY: Final = 16
-FEEDBACK_MATCH_RADIUS: Final = 1.4
+FEEDBACK_MATCH_RADIUS: Final = 1.6
 ANGLE_MATCH_RADIUS: Final = 0.5
 SECANT_MAX_STEP: Final = 2.2
-ENGAGE_RADIUS: Final = 24.0
+ENGAGE_RADIUS: Final = 42.0
 """A measured own-shot miss within this distance locks the bot onto that target and speed."""
 ENGAGE_MAX_STALL: Final = 3
 """Consecutive non-improving shots before an engagement is abandoned."""
-ENGAGE_MAX_STEP: Final = 3.0
+ENGAGE_MAX_STEP: Final = 3.5
 ENGAGE_HISTORY: Final = 10
+SPEED_MATCH_TOLERANCE: Final = 0.6
 
 
 def _angle_delta(angle: float, other: float) -> float:
@@ -261,13 +262,14 @@ class AimFeedback:
         planets: tuple[object, ...] = (),
     ) -> None:
         """Record accidental near-misses against other enemies passed along the trajectory."""
+        engage_radius = 65.0 if min_slingshots > 0 else ENGAGE_RADIUS
         for enemy in enemies:
             key = ShotKey(origin, enemy, speed)
             measured = measure_miss(key, path)
             if measured is None:
                 continue
             signed_miss, distance = measured
-            if distance > ENGAGE_RADIUS:
+            if distance > engage_radius:
                 continue
             if min_slingshots > 0 and (not planets or count_path_slingshots(path, planets, enemy) < min_slingshots):
                 continue
@@ -281,12 +283,27 @@ class AimFeedback:
                 self.best_outcome[key] = outcome
                 self.engage_stall[key] = 0
 
+    def matching_observations(self, key: ShotKey, speed_tol: float = SPEED_MATCH_TOLERANCE) -> tuple[ShotOutcome, ...]:
+        """Return observations matching (origin, target) within small wire-speed drift."""
+        exact = self.observations.get(key)
+        if exact:
+            return exact
+        matched: list[ShotOutcome] = []
+        for other_key, outcomes in self.observations.items():
+            if (
+                abs(other_key.speed - key.speed) <= speed_tol
+                and math.hypot(other_key.origin.x - key.origin.x, other_key.origin.y - key.origin.y) <= PLAYER_RADIUS
+                and math.hypot(other_key.target.x - key.target.x, other_key.target.y - key.target.y) <= PLAYER_RADIUS
+            ):
+                matched.extend(outcomes)
+        return tuple(matched[-2:])
+
     def engaged_key(self, context: AimContext) -> ShotKey | None:
         """Return the (origin, target, speed) whose real shots came closest to a still-present enemy."""
         chosen: ShotKey | None = None
         chosen_distance = math.inf
         ox, oy = context.origin.x, context.origin.y
-        engage_radius = 38.0 if context.min_slingshots > 0 else ENGAGE_RADIUS
+        engage_radius = 65.0 if context.min_slingshots > 0 else ENGAGE_RADIUS
         for key, best in self.best_outcome.items():
             if best.distance > engage_radius or best.distance >= chosen_distance:
                 continue
@@ -322,7 +339,7 @@ class AimFeedback:
         if key is None:
             return None, False
         best = self.best_outcome.get(key)
-        if context.min_slingshots == 0 and key.speed < 15.0 and energy >= 21.0 and (best is None or (best.distance > 12.0 and not best.shortfall)):
+        if context.min_slingshots == 0 and key.speed < 15.0 and energy >= 21.0 and (best is None or (best.distance > 22.0 and not best.shortfall)):
             return None, False
         if key.speed + reserve > energy:
             return None, True
@@ -436,19 +453,27 @@ class AimFeedback:
                 else:
                     step = -0.45 * step
             chosen = best.angle + step
-            tried = [rec.angle for rec in self.attempts.get(key, [])]
+            tried = [rec.angle for rec in self.attempts.get(key, [])] + [o.angle for o in hist]
             if any(abs(_angle_delta(chosen, t)) <= 0.03 for t in tried) or (
                 obstacles and self._ray_hits_obstacle(key.origin, chosen % 360.0, key.target, obstacles, key.speed, gravity, min_slingshots, True)
             ):
                 sign = 1.0 if step >= 0.0 else -1.0
                 step_offsets = (0.04, -0.04, 0.08, -0.08, 0.14, -0.14, 0.22, -0.22) if min_slingshots > 0 else (0.14, -0.14, 0.28, -0.28, 0.48, -0.48, 0.75, -0.75)
+                found_alt = False
                 for offset in step_offsets:
                     alt = best.angle + sign * offset
                     if not any(abs(_angle_delta(alt, t)) <= 0.03 for t in tried) and not (
                         obstacles and self._ray_hits_obstacle(key.origin, alt % 360.0, key.target, obstacles, key.speed, gravity, min_slingshots, True)
                     ):
                         chosen = alt
+                        found_alt = True
                         break
+                if not found_alt and any(abs(_angle_delta(chosen, t)) <= 0.03 for t in tried):
+                    for offset in step_offsets:
+                        alt = best.angle + sign * offset
+                        if not any(abs(_angle_delta(alt, t)) <= 0.03 for t in tried):
+                            chosen = alt
+                            break
             return chosen
 
         # 1. Bracketed root: shots on both sides of the target -> interpolate between the tightest pair.
@@ -496,7 +521,7 @@ class AimFeedback:
         bounded obstacle-aware probe whenever the planner re-proposes an aim that already failed."""
         min_slingshots = context.min_slingshots
         key = ShotKey.for_plan(context, plan)
-        outcomes = self.observations.get(key, ())
+        outcomes = self.matching_observations(key)
         if plan.learned_field:
             outcomes = tuple(
                 outcome
@@ -526,7 +551,7 @@ class AimFeedback:
             ):
                 refined = secant_plan
                 secant_applied = True
-        elif len(outcomes) == 1 and PLAYER_RADIUS < outcomes[0].distance <= (45.0 if min_slingshots > 0 else 38.0):
+        elif len(outcomes) == 1 and PLAYER_RADIUS < outcomes[0].distance <= (65.0 if min_slingshots > 0 else 55.0):
             prop_plan = self._proportional_plan(key, plan, outcomes[0], gravity, obstacles, min_slingshots)
             if (
                 prop_plan is not None

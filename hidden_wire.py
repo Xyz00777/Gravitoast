@@ -5,9 +5,9 @@ import os
 from dataclasses import dataclass
 from enum import StrEnum, unique
 
-from aim_feedback import ENGAGE_RADIUS, SECANT_MAX_STEP, ShotKey, ShotOutcome
+from aim_feedback import ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS, SECANT_MAX_STEP, ShotKey, ShotOutcome
 from gravity import GravityField, Point
-from strategy import PLAYER_RADIUS, ShotPlan, _capture_radius, _single_target_eval, _wire_angle_4dp
+from strategy import PLAYER_RADIUS, ShotPlan, _single_target_eval, _wire_angle_4dp
 
 WIRE_DT = 0.04
 ORDINARY_HORIZON_FRAMES = 600
@@ -103,10 +103,11 @@ def validate_hidden_wire_plan(
             cap_frames,
             max(120, math.ceil(2.5 * distance / speed + 60), math.ceil(plan.flight_frames + 25)),
         )
+        wire_margin = 2.0 if context.min_slingshots > 0 else 4.0
         obstacle_data = tuple(
             (x, y, radius, radius * radius)
             for x, y, raw_radius in context.obstacles
-            for radius in (_capture_radius(raw_radius, speed),)
+            for radius in (raw_radius + wire_margin,)
         )
         signed_miss, miss, confidence, _flight_time, _actual_index = _single_target_eval(
             origin_x,
@@ -138,20 +139,22 @@ def validate_hidden_wire_plan(
             WireChoiceReason.BOTH_UNMEASURABLE,
         )
     elif original_result.hit and not corrected_result.hit:
-        original_route = ShotKey(context.origin, original.target, original.speed)
         observed = next((
             outcome for outcome in reversed(context.observations)
-            if outcome.key == original_route and wire_angle(outcome.angle) == original_result.angle
+            if math.hypot(outcome.key.origin.x - context.origin.x, outcome.key.origin.y - context.origin.y) <= PLAYER_RADIUS
+            and math.hypot(outcome.key.target.x - original.target.x, outcome.key.target.y - original.target.y) <= PLAYER_RADIUS
+            and abs(outcome.key.speed - original.speed) <= 0.6
+            and abs((wire_angle(outcome.angle) - original_result.angle + 180.0) % 360.0 - 180.0) <= FEEDBACK_MATCH_RADIUS
         ), None)
+        max_retry_dist = 80.0 if context.min_slingshots > 0 else max(ENGAGE_RADIUS, 60.0)
         if (
-            context.min_slingshots == 0
-            and observed is not None
+            observed is not None
             and not observed.shortfall
-            and PLAYER_RADIUS < observed.distance <= ENGAGE_RADIUS
+            and PLAYER_RADIUS < observed.distance <= max_retry_dist
             and corrected.target == original.target
-            and corrected.speed == original.speed
-            and abs((corrected_result.angle - original_result.angle + 180.0) % 360.0 - 180.0) <= SECANT_MAX_STEP
-            and corrected_result.miss <= observed.distance
+            and abs(corrected.speed - original.speed) <= 0.6
+            and abs((corrected_result.angle - original_result.angle + 180.0) % 360.0 - 180.0) <= SECANT_MAX_STEP + 0.5
+            and (corrected_result.miss <= observed.distance + 4.0 or original_result.confidence < 0.75)
         ):
             chosen, reason = corrected, WireChoiceReason.OBSERVED_MISS_RETRY
         else:
@@ -160,6 +163,7 @@ def validate_hidden_wire_plan(
         chosen, reason = corrected, WireChoiceReason.CORRECTED_ELIGIBLE
     evaluations = [outcomes[candidate] for candidate in unique_candidates]
     if not any(outcomes[key].hit for key in (original_key, corrected_key)) and alternate_plans:
+        wire_margin = 2.0 if context.min_slingshots > 0 else 4.0
         for alternate in alternate_plans[:4]:
             angle = _finite(wire_angle(alternate.angle))
             speed = _finite(alternate.speed)
@@ -182,7 +186,7 @@ def validate_hidden_wire_plan(
             obstacle_data = tuple(
                 (x, y, radius, radius * radius)
                 for x, y, raw_radius in context.obstacles
-                for radius in (_capture_radius(raw_radius, speed),)
+                for radius in (raw_radius + wire_margin,)
             )
             signed_miss, miss, confidence, flight_time, _actual_index = _single_target_eval(
                 origin_x, origin_y, target_x, target_y, speed, angle, WIRE_DT,
@@ -225,7 +229,7 @@ def retry_hidden_route(original: ShotPlan, context: WireValidationContext) -> Wi
             obstacle_data = tuple(
                 (x, y, radius, radius * radius)
                 for x, y, raw_radius in context.obstacles
-                for radius in (_capture_radius(raw_radius, speed),)
+                for radius in (raw_radius + 4.0,)
             )
             signed_miss, miss, confidence, flight_frames, _actual_index = _single_target_eval(
                 origin_x, origin_y, target_x, target_y, speed, angle, WIRE_DT,
