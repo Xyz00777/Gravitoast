@@ -141,7 +141,7 @@ def parse_shot_events(output: str, trace_enabled: bool) -> tuple[tuple[ShotRecor
                 raise ShotArtifactError("invalid or duplicate shot launch")
             if launch.kind != "primary":
                 raise ShotArtifactError("non-primary launch must not enter shot artifacts")
-            if not 0.0 < launch.speed <= 50.0 or not 0.0 <= launch.angle < 360.0:
+            if not 0.0 <= launch.speed <= 50.0 or not 0.0 <= launch.angle < 360.0:
                 raise ShotArtifactError("launch angle or speed outside bounds")
             for prior in launches.values():
                 if prior.player == launch.player and prior.slot == launch.slot and prior.shot_id not in terminals and prior.shot_id not in censored:

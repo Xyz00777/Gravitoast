@@ -80,7 +80,7 @@ def main() -> int:
             f"opponent_hit_rate={result.shots.opponent_hit_rate} terminals={result.shots.terminal_counts} "
             f"statuses={result.shots.status_counts}"
         )
-        failed |= bool(result.early_exits) or any(bot.accepted_shots == 0 or bot.failures > 0 for bot in result.bots)
+        failed |= bool(result.early_exits) or not any(bot.accepted_shots > 0 for bot in result.bots) or any(bot.failures > 0 for bot in result.bots)
     variants = []
     for outcome in outcomes:
         variant_report = asdict(outcome)

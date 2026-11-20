@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import run_bot_trials as trials
+from shot_models import RawShotEvents, ShotLaunch
+from shot_normalization import normalize_shot_events
 from shot_telemetry import ShotArtifactError
 from trial_errors import TestServerAnchorError
 
@@ -23,6 +25,24 @@ def lifecycle() -> str:
 
 
 class ShotArtifactTests(unittest.TestCase):
+    def test_zero_speed_round_trips_and_invalid_speeds_are_rejected(self) -> None:
+        output = lifecycle().replace("1 1 0 1 10 20 100 100 Alpha primary", "1 1 0 1 10 0 100 100 Alpha primary")
+
+        records, _summary = trials.parse_shot_events(output, trace_enabled=False)
+        self.assertEqual(records[0].speed, 0.0)
+        launch = ShotLaunch(1, 1, 0, 1, 1, 10.0, 0.0, 100.0, 100.0, "Alpha", "primary", 1)
+        normalized, _summary = normalize_shot_events(
+            RawShotEvents((launch,), (), (), (), (), (), ()), trace_enabled=False
+        )
+        self.assertEqual(normalized[0].speed, 0.0)
+
+        for speed in ("-0.1", "nan", "50.1"):
+            with self.subTest(speed=speed), self.assertRaises(ShotArtifactError):
+                trials.parse_shot_events(
+                    lifecycle().replace("1 1 0 1 10 20 100 100 Alpha primary", f"1 1 0 1 10 {speed} 100 100 Alpha primary"),
+                    trace_enabled=False,
+                )
+
     def test_normal_hit_normalizes_once_and_recomputes_metrics(self) -> None:
         records, summary = trials.parse_shot_events(lifecycle(), trace_enabled=False)
         validated = trials.validate_shot_artifacts(records, summary)
