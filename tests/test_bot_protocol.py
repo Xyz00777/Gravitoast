@@ -253,6 +253,60 @@ class BotProtocolTests(unittest.TestCase):
         self.assertEqual((record.angle, record.speed), (wire_angle, wire_speed))
         self.assertEqual((record.attempt[1].angle, record.attempt[1].speed), (wire_angle, wire_speed))
 
+    def test_off_mode_preserves_selected_plan_and_emitted_payload(self) -> None:
+        # Given handout mode is off, When energy arrives, Then the original planner's wire payload is emitted unchanged.
+        selected = ShotPlan(12.34567, 18.3, False, Point(100, 0), 0, 10.0)
+        with patch.dict("os.environ", {"NW_HANDOUT_MODE": "off"}):
+            harness = ProtocolHarness(self, min_shot_interval=0.0)
+            with patch.object(bot, "choose_informed_shot", return_value=selected) as planner:
+                harness.send(packet(1, 1) + position(1, 0, 0) + position(2, 100, 0))
+                harness.send(packet(9, 0, struct.pack("<I", 32)))
+                wire_angle, wire_speed = harness.wait_shot()
+        planner.assert_called_once()
+        self.assertEqual((wire_angle, wire_speed), (12.3457, 18.3))
+        self.assertEqual(harness.received_wire_lines[-2:], ["v 18.30\n", "12.3457\n"])
+
+    def test_handout_mode_pairs_opponent_launch_with_completed_path(self) -> None:
+        # Given an opponent launch and completion, When handout planning runs, Then the captured arc retains launch origin and path.
+        captured: list[bot.ReverseInput] = []
+        candidate = ShotPlan(180.0, 10.0, False, Point(-10, 10), 0, 10.0)
+        with patch.dict("os.environ", {"NW_HANDOUT_MODE": "handout"}):
+            harness = ProtocolHarness(self, min_shot_interval=0.0)
+            with patch.object(bot, "reverse_trace_candidates", side_effect=lambda data: (captured.append(data), (candidate,))[1]):
+                harness.send(packet(1, 1) + position(1, 0, 0) + position(2, -10, 10))
+                opponent_path = tuple(Point(float(index - 10), 10.0) for index in range(10))
+                harness.send(packet(5, 2, struct.pack("<dd", 0.0, 10.0)))
+                harness.send(path_message(2, 0.0, 10.0, opponent_path))
+                harness.send(packet(9, 0, struct.pack("<I", 32)))
+                harness.wait_shot()
+        self.assertEqual(len(captured), 1)
+        arc, = captured[0].arcs
+        self.assertEqual((arc.shooter_pid, arc.origin), (2, Point(-10, 10)))
+        self.assertEqual(arc.path, opponent_path)
+
+    def test_handout_zero_speed_probe_is_resolved_without_aim_observation(self) -> None:
+        # Given handout mode has no usable candidates, When its zero-speed trace completes, Then acceleration is observed without an accepted aim.
+        acceleration_observed = threading.Event()
+        with patch.dict("os.environ", {"NW_HANDOUT_MODE": "handout"}):
+            with patch.object(
+                bot.GravityField,
+                "observe_drop_acceleration",
+                autospec=True,
+                create=True,
+                side_effect=lambda *_: acceleration_observed.set(),
+            ) as observe:
+                harness = ProtocolHarness(self, min_shot_interval=0.0)
+                harness.send(packet(1, 1) + position(1, 0, 0) + position(2, 100, 0))
+                angle, speed = harness.wait_shot()
+                self.assertEqual((angle, speed), (0.0, 0.0))
+                harness.send(packet(5, 1, struct.pack("<dd", 0.0, 0.0)))
+                harness.send(path_message(1, 0.0, 0.0, (Point(0, 0), Point(1, 2))))
+                self.assertTrue(acceleration_observed.wait(2.0))
+                observe.assert_called_once_with(unittest.mock.ANY, Point(0, 0), Point(2, 4))
+        self.assertEqual(harness.received_wire_lines[-2:], ["v 0\n", "0\n"])
+        self.assertNotIn("shot accepted:", harness.output.getvalue())
+        self.assertNotIn("own-shot feedback:", harness.output.getvalue())
+
     def test_shot_record_fields_and_default(self) -> None:
         context = AimContext(Point(0, 0), (Point(10, 0),), 4, 0)
         plan = ShotPlan(0.0, 10.0, True, Point(10, 0), 0, 2.0)

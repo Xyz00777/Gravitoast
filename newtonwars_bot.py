@@ -27,10 +27,20 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Final
+from typing import Callable, Final, assert_never
 
 from aim_feedback import AimFeedback, ShotKey, evaluate_miss
 from gravity import GravityField, Point
+from handout_methods import (
+    ExternalArc,
+    HandoutMode,
+    ReverseInput,
+    drop_acceleration,
+    empirical_plan,
+    handout_active,
+    handout_mode,
+    reverse_trace_candidates,
+)
 from hidden_wire import WireChoiceReason, WireValidationContext, retry_hidden_route, validate_hidden_wire_plan
 from strategy import (
     ENERGY_RESERVE,
@@ -296,6 +306,19 @@ def run_dummy(connection: socket.socket, name: str, keepalive_interval: float = 
 
 def run(options: Options) -> None:
     global _debug_log
+    selected_handout_mode = handout_mode()
+    match selected_handout_mode:
+        case HandoutMode.OFF:
+            handout_enabled = False
+            handout_first = False
+        case HandoutMode.HANDOUT:
+            handout_enabled = True
+            handout_first = True
+        case HandoutMode.COMBINED:
+            handout_enabled = True
+            handout_first = False
+        case unreachable:
+            assert_never(unreachable)
     if options.debug and _debug_log is None:
         slug = "".join(character if character.isalnum() else "-" for character in options.name)
         _debug_log = f"nwbot-debug-{slug}-{os.getpid()}.log"
@@ -426,6 +449,10 @@ def run(options: Options) -> None:
         spawn_points: set[Point] = set()
         traces_seen = 0
         launches_seen = 0
+        external_arcs: dict[tuple[int, float, float], ExternalArc] = {}
+        pending_external_arcs: dict[tuple[int, float, float], tuple[Point, float]] = {}
+        probed_origins: set[Point] = set()
+        pending_drop_probe: tuple[Point, float] | None = None
         visualizer = (
             BotVisualizer(
                 export_path=options.export_viz,
@@ -438,6 +465,9 @@ def run(options: Options) -> None:
 
         while True:
             now = time.monotonic()
+            if handout_enabled:
+                external_arcs = {key: arc for key, arc in external_arcs.items() if arc.expires_at > now}
+                pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if value[1] > now}
             if hidden_pipeline:
                 expired_launches = tuple(
                     key for key, sent_at in launch_times.items() if now - sent_at > 12.0
@@ -481,6 +511,9 @@ def run(options: Options) -> None:
                     own_id = player_id
                 case 2:
                     players.pop(player_id, None)
+                    if handout_enabled:
+                        external_arcs = {key: arc for key, arc in external_arcs.items() if arc.shooter_pid != player_id}
+                        pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if key[0] != player_id}
                     if visualizer is not None:
                         visualizer.update_players(players, own_id)
                 case 3:
@@ -488,6 +521,11 @@ def run(options: Options) -> None:
                     position = Point(x, y)
                     previous = players.get(player_id)
                     if previous is not None and math.hypot(previous.x - x, previous.y - y) > 1.0:
+                        if handout_enabled:
+                            external_arcs = {key: arc for key, arc in external_arcs.items() if arc.shooter_pid != player_id}
+                            pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if key[0] != player_id}
+                            if player_id == own_id:
+                                pending_drop_probe = None
                         position_changes[player_id] = position
                         move_generations[player_id] = move_generations.get(player_id, 0) + 1
                         new_generation = move_generations[player_id]
@@ -524,6 +562,11 @@ def run(options: Options) -> None:
                             energy_retry_at = 0.0
                             awaiting_launch_ack = False
                             dbg(f"own bot respawned at ({x:.1f}, {y:.1f}); cleared active shot state")
+                        if handout_enabled:
+                            external_arcs.clear()
+                            pending_external_arcs.clear()
+                            probed_origins.clear()
+                            pending_drop_probe = None
                         if visualizer is not None:
                             visualizer.record_death(player_id, previous, position)
                     if len(position_changes) >= max(2, len(players) // 2 + 1) and not position_reset_done and not informed:
@@ -540,6 +583,10 @@ def run(options: Options) -> None:
                         started = False; awaiting_launch_ack = False; in_flight_targets.clear(); shot_history.clear(); awaiting_respawn.clear()
                         pending_launch_acks.clear(); launch_times.clear()
                         external_shots.clear()
+                        external_arcs.clear()
+                        pending_external_arcs.clear()
+                        probed_origins.clear()
+                        pending_drop_probe = None
                         active_shot = None
                         active_attempt = None
                         shot_number = 0
@@ -565,6 +612,8 @@ def run(options: Options) -> None:
                         cadence_launches.setdefault(cadence_key, deque()).append(time.monotonic())
                     launches_seen += 1
                     dbg(f"player {player_id} shot begin: speed={speed:.1f}, angle={angle:.2f}°")
+                    if handout_enabled and player_id != own_id and player_id in players:
+                        pending_external_arcs[(player_id, angle, speed)] = (players[player_id], time.monotonic() + 25.0)
                     if player_id == own_id and speed >= 5.0:
                         print(f"shot accepted: speed={speed:.1f}, angle={angle:.2f}°", flush=True)
                         if hidden_pipeline:
@@ -595,6 +644,22 @@ def run(options: Options) -> None:
                     angle, speed, count = DOUBLE_HEADER.unpack(read_exact(connection, DOUBLE_HEADER.size))
                     raw_path = read_exact(connection, count * FLOATS.size)
                     path = tuple(Point(x, y) for x, y in FLOATS.iter_unpack(raw_path))
+                    if handout_enabled:
+                        arc_now = time.monotonic()
+                        external_arcs = {key: arc for key, arc in external_arcs.items() if arc.expires_at > arc_now}
+                        pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if value[1] > arc_now}
+                        if player_id != own_id:
+                            arc_key = (player_id, angle, speed)
+                            pending_arc = pending_external_arcs.pop(arc_key, None)
+                            if pending_arc is not None and path:
+                                external_arcs[arc_key] = ExternalArc(player_id, pending_arc[0], angle, speed, path, pending_arc[1])
+                        elif speed == 0.0 and pending_drop_probe is not None:
+                            probe_origin, _probe_started = pending_drop_probe
+                            acceleration = drop_acceleration(probe_origin, path)
+                            if acceleration is not None:
+                                gravity.observe_drop_acceleration(probe_origin, acceleration)
+                            pending_drop_probe = None
+                            continue
                     if _replay_capture and player_id == own_id:
                         print(
                             "NW_PATH " + json.dumps({
@@ -851,12 +916,50 @@ def run(options: Options) -> None:
                         if pending_context is not None:
                             planning_started = time.monotonic()
                             use_planets = informed and options.mode != "search" and not options.hidden_planner
+                            handout_planning = handout_active(selected_handout_mode, use_planets)
                             engaged = False
                             obstacles: tuple[tuple[float, float, float], ...] = ()
+                            plan: ShotPlan | None = None
+                            reverse_data: ReverseInput | None = None
+                            if handout_planning and handout_first:
+                                obstacles = gravity.obstacles(tuple(players.values()), tuple(spawn_points))
+                                reverse_data = ReverseInput(
+                                    pending_context,
+                                    tuple(external_arcs.values()),
+                                    tuple(players.items()),
+                                    own_id,
+                                    energy,
+                                    planets if informed and options.mode != "search" else gravity.planet_tuple(),
+                                )
+                                plan = empirical_plan(feedback, pending_context, energy, obstacles, gravity)
+                                if plan is None:
+                                    candidates = reverse_trace_candidates(reverse_data)
+                                    plan = candidates[0] if candidates else None
+                            if (
+                                plan is None
+                                and handout_planning
+                                and handout_first
+                                and gravity.paths_seen < 12
+                                and pending_context.origin not in probed_origins
+                            ):
+                                send(b"v 0\n0\n")
+                                last_sent_speed = 0.0
+                                probed_origins.add(pending_context.origin)
+                                pending_drop_probe = (pending_context.origin, time.monotonic())
+                                last_shot_sent_at = time.monotonic()
+                                awaiting_launch_ack = False
+                                started = False
+                                active_shot = None
+                                active_attempt = None
+                                pending_context = None
+                                waiting_for_energy = False
+                                continue
                             choice_reason: str | None = None
                             selected_wire_miss: float | None = None
                             alternate_plans: list[ShotPlan] | None = None
-                            if use_planets:
+                            if handout_first and plan is not None:
+                                aiming_mode = "handout"
+                            elif use_planets:
                                 plan = choose_informed_shot(pending_context, planets, energy)
                                 aiming_mode = "informed"
                             else:
@@ -908,7 +1011,49 @@ def run(options: Options) -> None:
                                         alternate_plans=alternate_plans,
                                     )
                                     aiming_mode = "learned-field" if plan is not None and plan.learned_field else "exploration"
+                            if handout_planning and not handout_first and plan is None:
+                                obstacles = gravity.obstacles(tuple(players.values()), tuple(spawn_points))
+                                reverse_data = ReverseInput(
+                                    pending_context,
+                                    tuple(external_arcs.values()),
+                                    tuple(players.items()),
+                                    own_id,
+                                    energy,
+                                    planets if informed and options.mode != "search" else gravity.planet_tuple(),
+                                )
+                                fallback = empirical_plan(feedback, pending_context, energy, obstacles, gravity)
+                                if fallback is None:
+                                    candidates = reverse_trace_candidates(reverse_data)
+                                    fallback = candidates[0] if candidates else None
+                                plan = fallback
+                                if plan is not None:
+                                    aiming_mode = "handout"
                             planning_ms = (time.monotonic() - planning_started) * 1000.0
+                            if (
+                                plan is None
+                                and handout_planning
+                                and gravity.paths_seen < 12
+                                and not handout_first
+                                and pending_context.origin not in probed_origins
+                            ):
+                                probe_payload = b"v 0\n0\n"
+                                if select.select((connection,), (), (), 0.0)[0]:
+                                    pending_context = None
+                                    waiting_for_energy = True
+                                    energy_retry_at = time.monotonic()
+                                    continue
+                                send(probe_payload)
+                                last_sent_speed = 0.0
+                                probed_origins.add(pending_context.origin)
+                                pending_drop_probe = (pending_context.origin, time.monotonic())
+                                last_shot_sent_at = time.monotonic()
+                                awaiting_launch_ack = False
+                                started = False
+                                active_shot = None
+                                active_attempt = None
+                                pending_context = None
+                                waiting_for_energy = False
+                                continue
                             if plan is None:
                                 waiting_for_energy = True
                                 energy_retry_at = time.monotonic() + (0.2 if loopback else 0.75)
