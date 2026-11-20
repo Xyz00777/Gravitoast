@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from array import array
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Final, Protocol
 
 ARENA_AREA = 2_000_000.0
 ARENA_ASPECT = 16.0 / 9.0
@@ -25,6 +25,8 @@ FREE_SPACE_BIN = 20.0
 MAX_ACCELERATION = 8.0
 MIN_SOURCE_ACCELERATION = 0.12
 PLANET_PLAYER_CLEARANCE = 4.0
+SPAWN_POTENTIAL_EPSILON: Final[float] = 1e-6
+SPAWN_POTENTIAL_BAND: Final[float] = 40.0
 RAW_SAMPLES_PER_CELL = 96
 RESIDUAL_GRID = 20.0
 """Residual (unexplained) acceleration is smooth, so it is cached on a 20-unit grid."""
@@ -109,6 +111,44 @@ _RESIDUAL_ACCELERATOR = _load_residual_accelerator()
 class Point:
     x: float
     y: float
+
+
+def spawn_potential(
+    planets: tuple[tuple[float, float, float, float], ...],
+    point: Point,
+) -> float:
+    """Return NewtonWars spawn potential, or zero when the point is on a planet."""
+    potential = 0.0
+    for x, y, radius, mass in planets:
+        distance = math.hypot(point.x - x, point.y - y)
+        if distance <= radius:
+            return 0.0
+        potential += mass / max(distance, SPAWN_POTENTIAL_EPSILON)
+    return potential
+
+
+def spawn_band_ok(
+    planets: tuple[tuple[float, float, float, float], ...],
+    spawns: tuple[Point, ...],
+    tolerance: float = 1.0,
+) -> bool:
+    """Return whether spawns meet the planet-clearance and potential-band constraints."""
+    if len(spawns) <= 1:
+        return True
+    potentials: list[float] = []
+    for spawn in spawns:
+        if any(
+            math.hypot(spawn.x - x, spawn.y - y) < radius + PLANET_PLAYER_CLEARANCE
+            for x, y, radius, _ in planets
+        ):
+            return False
+        potentials.append(spawn_potential(planets, spawn))
+    return max(potentials) - min(potentials) <= SPAWN_POTENTIAL_BAND + tolerance
+
+
+def _handout_spawn_filter_enabled() -> bool:
+    """Parse the two opt-in environment settings for spawn-based region filtering."""
+    return os.environ.get("NW_HANDOUT_MODE") in ("handout", "combined") and os.environ.get("NW_HANDOUT_SPAWN") == "1"
 
 
 class _KnownPlanet(Protocol):
@@ -448,6 +488,14 @@ class GravityField:
             for ky in range(min_ky, max_ky + 1):
                 self.acceleration_cache.pop((kx, ky), None)
                 self.residual_cache.pop((kx, ky), None)
+
+    def observe_drop_acceleration(self, origin: Point, acceleration: Point) -> None:
+        """Record a single acceleration measurement without treating it as a shot path."""
+        cell_key = (math.floor(origin.x / CELL_SIZE), math.floor(origin.y / CELL_SIZE))
+        self.cells.setdefault(cell_key, AccelerationCell()).add(origin, acceleration)
+        self.samples += 1
+        self._residual_cells.pop(cell_key, None)
+        self._invalidate_cache_around(origin.x, origin.y)
 
     def _local_residual_samples(
         self,
@@ -1325,11 +1373,13 @@ class GravityField:
         exclusions = tuple(dict.fromkeys((*player_positions, *spawn_points)))
         if self._cached_planets is not None:
             if not exclusions:
-                return self._cached_planets
-            return tuple(
+                regions = self._cached_planets
+            else:
+                regions = tuple(
                 r for r in self._cached_planets
                 if all(math.hypot(r.x - p.x, r.y - p.y) >= r.radius + PLANET_PLAYER_CLEARANCE for p in exclusions)
             )
+            return self._filter_handout_spawn_regions(regions, spawn_points)
 
         final_regions: list[PlanetRegion] = []
 
@@ -1402,7 +1452,7 @@ class GravityField:
         if len(final_regions) >= 24:
             result = tuple(final_regions)
             self._cached_planets = result
-            return result
+            return self._filter_handout_spawn_regions(result, spawn_points)
 
         # 2. Secondary non-collided planets from RESIDUAL curvature rays (after subtracting known impact planets)
         sources: list[tuple[Point, float, float, float, set[int]]] = []
@@ -1531,7 +1581,24 @@ class GravityField:
 
         result = tuple(final_regions)
         self._cached_planets = result
-        return result
+        return self._filter_handout_spawn_regions(result, spawn_points)
+
+    @staticmethod
+    def _filter_handout_spawn_regions(
+        regions: tuple[PlanetRegion, ...],
+        spawn_points: tuple[Point, ...],
+    ) -> tuple[PlanetRegion, ...]:
+        if not _handout_spawn_filter_enabled():
+            return regions
+        return tuple(
+            region
+            for region in regions
+            if all(
+                math.hypot(region.x - spawn.x, region.y - spawn.y)
+                >= region.radius + PLANET_PLAYER_CLEARANCE
+                for spawn in spawn_points
+            )
+        )
 
     def acceleration_at(self, point: Point) -> tuple[float, float, float]:
         """Memoize the smoothed field on a 20-unit grid while evaluating shot candidates."""

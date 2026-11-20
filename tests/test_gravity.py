@@ -144,6 +144,16 @@ class GravityFieldTests(unittest.TestCase):
         self.assertEqual(field.samples, 0)
         self.assertGreater(field.dropped, 0)
 
+    def test_Given_cached_field_When_drop_acceleration_is_observed_Then_local_estimate_cache_is_invalidated(self):
+        field = GravityField()
+        field.acceleration_cache[(5, 5)] = (1.0, 2.0, 0.5)
+        field.residual_cache[(5, 5)] = (1.0, 2.0, 0.5)
+
+        field.observe_drop_acceleration(Point(110.0, 110.0), Point(0.2, 0.3))
+
+        self.assertNotIn((5, 5), field.acceleration_cache)
+        self.assertNotIn((5, 5), field.residual_cache)
+
     def test_clear_resets_learned_and_cached_state(self):
         field = GravityField()
         field.observe_path(self.orbit_path(), angle=270.0, speed=math.sqrt(75.0**2 / 10.0))
