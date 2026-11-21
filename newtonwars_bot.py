@@ -426,6 +426,10 @@ def run(options: Options) -> None:
         last_aimed_target: Point | None = None
         in_flight_targets: dict[int, tuple[int, float]] = {}
         shot_history: deque[ShotRecord] = deque()
+        own_ring_slots: list[tuple[float, float, float] | None] = [None] * 16
+        own_ring_cursor = 0
+        last_known_energy = 20.0
+        recent_external_launches: deque[tuple[int, Point, float, float, float]] = deque()
         last_shot_sent_at = 0.0
         loopback = name_animation_interval(options.host, options.port) == NAME_ANIMATION_INTERVAL_LOCAL
         min_shot_interval = options.min_shot_interval if options.min_shot_interval is not None else (0.0 if loopback else 0.5)
@@ -635,6 +639,7 @@ def run(options: Options) -> None:
                     x, y = FLOATS.unpack(read_exact(connection, FLOATS.size))
                     position = Point(x, y)
                     previous = players.get(player_id)
+                    moved_or_respawned = (previous is not None and math.hypot(previous.x-x, previous.y-y) > 1.0) or (previous is None and len(players) >= 1)
                     if previous is None:
                         player_alive_since[player_id] = time.monotonic()
                         player_energy_est[player_id] = 20.0
@@ -672,7 +677,8 @@ def run(options: Options) -> None:
                                 for angle, speed, victim_pid, expires_at in shots
                             )
                         if player_id == own_id:
-                            # Respawning does not terminate already-launched missiles.
+                            last_known_energy = 20.0
+                            # Respawning does not terminate already-launched missiles or reset currentShot.
                             started = False
                             active_shot = None
                             active_attempt = None
@@ -730,10 +736,26 @@ def run(options: Options) -> None:
                         traces_seen = 0
                         launches_seen = 0
                         position_reset_done = True
+                        own_ring_slots = [None] * 16
+                        own_ring_cursor = 0
+                        recent_external_launches.clear()
+                        last_known_energy = 20.0
                         print("multiple players repositioned; reset learned planet map for the new round", flush=True)
                         dbg(f"layout reset trigger: {sorted((pid, (point.x, point.y)) for pid, point in position_changes.items())}")
                         position_changes.clear()
                     players[player_id] = position
+                    if (moved_or_respawned and player_id != own_id and informed and options.mode != "search"
+                        and planets and simulate_live_shot is not None):
+                        now_respawn = time.monotonic()
+                        recent_external_launches = deque((item for item in recent_external_launches if item[4] > now_respawn), maxlen=128)
+                        possible_shots = [(record.attempt[0].origin, record.attempt[1].angle, record.attempt[1].speed)
+                                          for record in shot_history]
+                        possible_shots.extend((origin, angle, speed) for _, origin, angle, speed, expiry in recent_external_launches if expiry > now_respawn)
+                        for shot_origin, shot_angle, shot_speed in possible_shots:
+                            _idx, hit_miss, hit_ff = simulate_live_shot(shot_origin.x, shot_origin.y, shot_angle, shot_speed, planets, (position,))
+                            if _idx == 0 and hit_miss <= PLAYER_RADIUS + 0.25:
+                                in_flight_targets[player_id] = (move_generations.get(player_id, 0), now_respawn + min(15.0, max(2.5, hit_ff / 8.0 + 1.5)))
+                                break
                     awaiting_respawn.pop(player_id, None)
                     spawn_points.add(position)
                     if visualizer is not None:
@@ -747,6 +769,20 @@ def run(options: Options) -> None:
                         q_sim.append(now_b)
                         if len(sim_launches) > 128:
                             sim_launches.pop(next(iter(sim_launches)))
+                    if player_id == own_id:
+                        own_ring_cursor = (own_ring_cursor + 1) % 16
+                        sim_hz_est = (
+                            max(12.0, sorted(sim_hz_samples)[len(sim_hz_samples) // 2])
+                            if len(sim_hz_samples) >= 2
+                            else 20.0
+                        )
+                        own_ring_slots[own_ring_cursor] = (
+                            (angle, speed, now_b + 2000.0 / sim_hz_est + 5.0) if speed >= 5.0 else None
+                        )
+                    elif speed > 0.0 and player_id in players:
+                        recent_external_launches.append((player_id, players[player_id], angle, speed, now_b + 8.0))
+                        while len(recent_external_launches) > 128:
+                            recent_external_launches.popleft()
                     if effective_byte_rate > 0.0 and speed >= 5.0:
                         cadence_key = (player_id, round(angle, 2), round(speed, 4))
                         cadence_launches.setdefault(cadence_key, deque()).append(now_b)
@@ -770,7 +806,7 @@ def run(options: Options) -> None:
                         player_id != own_id and speed > 0.0 and informed and options.mode != "search"
                         and player_id in players and planets and simulate_live_shot is not None
                     ):
-                        pids = [pid for pid in players if pid != player_id]
+                        pids = list(players) if speed < 5.0 else [pid for pid in players if pid != player_id]
                         pts = [players[pid] for pid in pids]
                         target_index, miss_dist, flight_frames = simulate_live_shot(
                             players[player_id].x, players[player_id].y, angle, speed, planets, pts
@@ -789,6 +825,12 @@ def run(options: Options) -> None:
                     raw_path = read_exact(connection, count * FLOATS.size)
                     path = tuple(Point(x, y) for x, y in FLOATS.iter_unpack(raw_path))
                     now_f = time.monotonic()
+                    if player_id == own_id:
+                        for slot_index in ((own_ring_cursor + 1 + offset) % 16 for offset in range(16)):
+                            slot = own_ring_slots[slot_index]
+                            if slot is not None and abs(slot[0]-angle) <= 1e-2 and abs(slot[1]-speed) <= 1e-4:
+                                own_ring_slots[slot_index] = None
+                                break
                     last_shotfin_at = now_f
                     intermission_suspected = False
                     if player_id == own_id and speed >= 5.0 and live_own_shots > 0:
@@ -918,6 +960,10 @@ def run(options: Options) -> None:
                             target_moved = matched_record.target_moved if matched_record is not None else False
                             generation_changed = target_pid is not None and move_generations.get(target_pid, 0) != target_generation
                             observed = None
+                            if len(path) >= 12 and current_origin is not None and math.hypot(current_origin.x-context.origin.x, current_origin.y-context.origin.y) <= PLAYER_RADIUS:
+                                opp_enemies = tuple(p for pid, p in players.items() if pid != own_id and (pid != target_pid or target_moved or generation_changed))
+                                feedback.observe_opportunistic(current_origin, plan.speed, plan.angle, opp_enemies, path,
+                                    context.min_slingshots, planets if (informed and options.mode != "search") else gravity.planet_tuple())
                             if (
                                 current_target is not None
                                 and current_origin is not None
@@ -942,19 +988,6 @@ def run(options: Options) -> None:
                                 elif _debug_log is not None:
                                     _, reason = evaluate_miss(ShotKey.for_plan(context, plan), path)
                                     dbg(f"own-shot feedback rejected: {reason}")
-                                if current_origin is not None:
-                                    opp_enemies = tuple(
-                                        p for pid, p in players.items() if pid != own_id and pid != target_pid
-                                    )
-                                    feedback.observe_opportunistic(
-                                        current_origin,
-                                        plan.speed,
-                                        plan.angle,
-                                        opp_enemies,
-                                        path,
-                                        context.min_slingshots,
-                                        planets if (informed and options.mode != "search") else gravity.planet_tuple(),
-                                    )
                             else:
                                 if (
                                     current_origin is not None
@@ -1052,6 +1085,8 @@ def run(options: Options) -> None:
                     read_exact(connection, 4)
                 case 8:
                     energy = struct.unpack("<d", read_exact(connection, 8))[0]
+                    if player_id == own_id:
+                        last_known_energy = energy
                     if player_id == own_id and energy_request_pending and deferred_send is None and not intermission_suspected:
                         energy_request_pending = False
                         now_m = time.monotonic()
@@ -1149,7 +1184,11 @@ def run(options: Options) -> None:
                                 hold_for_engaged = (
                                     wait_for_engaged_speed
                                     and engaged_key is not None
-                                    and engaged_key.speed + ENERGY_RESERVE - energy <= 11.0
+                                    and engaged_key.speed + ENERGY_RESERVE - energy <= (
+                                        22.0 if (feedback.best_outcome.get(engaged_key) is not None
+                                        and not feedback.best_outcome[engaged_key].shortfall
+                                        and feedback.best_outcome[engaged_key].distance <= 12.0) else 11.0
+                                    )
                                 )
                                 if engaged:
                                     aiming_mode = "engaged"
@@ -1440,6 +1479,10 @@ def run(options: Options) -> None:
                         raise ConnectionError(f"unsupported planet record size: {record_size}")
                     new_planets = tuple(Planet(*PLANET.unpack(read_exact(connection, record_size))) for _ in range(count))
                     if informed and planets != new_planets:
+                        own_ring_slots = [None] * 16
+                        own_ring_cursor = 0
+                        recent_external_launches.clear()
+                        last_known_energy = 20.0
                         gravity.clear()
                         last_sent_speed = None
                         feedback.clear()
@@ -1482,7 +1525,11 @@ def run(options: Options) -> None:
 
             if deferred_send is not None:
                 continue
-            if own_id is None or own_id not in players or live_own_shots >= 14 or (started if not hidden_pipeline else len(shot_history) >= 2):
+            now_m = time.monotonic()
+            own_ring_slots = [slot if slot is None or slot[2] > now_m else None for slot in own_ring_slots]
+            ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16] is not None
+            history_guard = len(shot_history) >= 2
+            if own_id is None or own_id not in players or live_own_shots >= 14 or ring_guard or (started if not hidden_pipeline else history_guard):
                 continue
             now_m = time.monotonic()
             if not intermission_suspected and len(sim_hz_samples) >= 2 and shot_history:
@@ -1494,8 +1541,8 @@ def run(options: Options) -> None:
                         continue
                     exp_s = max(15.0, rec.attempt[1].flight_frames or 80.0) / measured_sim_hz
                     if (
-                        now_m - rec_launched > max(1.8, exp_s * 2.2 + 1.0)
-                        and now_m - last_shotfin_at > max(1.8, exp_s * 1.8 + 0.8)
+                        now_m - rec_launched > max(1.0, exp_s * 1.5 + 0.45)
+                        and now_m - last_shotfin_at > max(1.0, exp_s * 1.35 + 0.35)
                     ):
                         intermission_suspected = True
                         energy_request_pending = False

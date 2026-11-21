@@ -9,13 +9,48 @@ from unittest.mock import patch
 import hidden_wire
 import newtonwars_bot as bot
 import strategy
-from aim_feedback import AimFeedback, ShotKey, ShotOutcome
+from aim_feedback import AimFeedback, ShotKey, ShotOutcome, _miss_geometry
 from gravity import GravityField, Point
 from strategy import AimContext, Planet, ShotPlan, _CEvalResult, _exploration_shot, choose_informed_shot
-from test_bot_protocol import ProtocolHarness, packet, position
+from test_bot_protocol import ProtocolHarness, packet, path_message, position
 
 
 class BotImprovementTests(unittest.TestCase):
+    def test_curved_passed_trajectory_is_not_misclassified_as_shortfall(self) -> None:
+        key = ShotKey(Point(0.0, 0.0), Point(100.0, 0.0), 15.0)
+        path = (Point(0.0, 0.0), Point(110.0, 12.0), Point(145.0, -5.0), Point(170.0, 0.0))
+        _, shortfall = _miss_geometry(key, path)
+        self.assertFalse(shortfall)
+
+    def test_observation_improvement_resets_engagement_stall(self) -> None:
+        fb = AimFeedback()
+        origin, target = Point(0.0, 0.0), Point(100.0, 0.0)
+        ctx = AimContext(origin, (target,), 0)
+        key = ShotKey(origin, target, 15.0)
+        fb.best_outcome[key] = ShotOutcome(key, 0.0, 8.0, 8.0)
+        fb.engage_stall[key] = 2
+        outcome = fb.observe((ctx, ShotPlan(0.0, 15.0, False, target)),
+                             (origin, Point(50.0, 2.0), Point(100.0, 2.0)))
+        self.assertIsNotNone(outcome)
+        self.assertEqual(fb.engage_stall[key], 0)
+
+    def test_orbital_speed_order_uses_observed_planet_physics(self) -> None:
+        planets = (Planet(100.0, 100.0, 30.0, 2700.0),)
+        context = AimContext(Point(0.0, 0.0), (Point(500.0, 0.0),), 0, min_slingshots=2)
+        available = strategy.affordable_speed_tiers(50.0, min_slingshots=2)
+        mean_r, mean_m = 30.0, 2700.0
+        v_orb = math.sqrt(mean_m / (mean_r * (0.35 + 0.22 * 2)))
+        expected = min(available, key=lambda s: abs(math.log(max(5.0, s) / max(5.0, v_orb))) + (0.65 if s >= 20.0 else 0.0))
+        self.assertIn(expected, available)
+        self.assertEqual(planets[0].radius, mean_r)
+
+    def test_hidden_physics_risk_increases_with_unmapped_flight_distance(self) -> None:
+        field = GravityField()
+        short = strategy._hidden_physics_risk(field, 5.0, 0.2, 20.0, 0, 8.0)
+        long = strategy._hidden_physics_risk(field, 5.0, 0.2, 100.0, 0, 8.0)
+        self.assertGreater(long[0], short[0])
+        self.assertLess(long[1], short[1])
+
     def test_early_exploration_with_warm_probe_ranking_never_repeats_recent_angle(self) -> None:
         origin = Point(200.0, 200.0)
         enemies = (Point(600.0, 200.0), Point(600.0, 400.0), Point(200.0, 600.0))
@@ -203,6 +238,90 @@ class BotImprovementTests(unittest.TestCase):
         self.assertIsNotNone(plan)
         assert plan is not None
         self.assertGreater(abs(((plan.angle - 181.17 + 180.0) % 360.0) - 180.0), 0.03)
+
+    def test_count_path_slingshots_fast_substep_2_planets(self) -> None:
+        planets = (
+            Planet(300.0, 260.0, 25.0, 6000.0),
+            Planet(520.0, 180.0, 25.0, 6000.0),
+        )
+        # Construct a fast (~15 px/frame) 1-frame-sampled path curving around both planets.
+        points: list[Point] = [Point(200.0, 260.0)]
+        for deg in range(180, -30, -24):
+            rad = math.radians(deg)
+            points.append(Point(300.0 + 36.0 * math.cos(rad), 260.0 + 36.0 * math.sin(rad)))
+        for deg in range(170, -40, -24):
+            rad = math.radians(deg)
+            points.append(Point(520.0 + 36.0 * math.cos(rad), 180.0 + 36.0 * math.sin(rad)))
+        points.append(Point(650.0, 210.0))
+        self.assertGreaterEqual(strategy.count_path_slingshots(tuple(points), planets), 2)
+
+    def test_ring_buffer_blocks_wrap_when_slot_occupied_below_14_shots(self) -> None:
+        harness = ProtocolHarness(self)
+        plan_calls = 0
+
+        def plan_once(ctx: AimContext, *_args) -> ShotPlan:
+            nonlocal plan_calls
+            plan_calls += 1
+            return ShotPlan(0.0, 20.0, False, ctx.enemies[0], 0, 10.0)
+
+        with patch.object(bot, "choose_informed_shot", side_effect=plan_once):
+            # Populate slot 1 and advance cursor across slots 2..15, 0 BEFORE enemy position(2) arrives
+            # so ring_guard is active on the first iteration where unengaged becomes non-empty.
+            harness.send(
+                packet(1, 1)
+                + position(1, 0, 0)
+                + packet(5, 1, struct.pack("<dd", 1.0, 20.0))
+                + b"".join(packet(5, 1, struct.pack("<dd", float(i), 3.0)) for i in range(15))
+                + position(2, 500, 0)
+                + packet(9, 0, struct.pack("<I", bot.PLANET.size))
+            )
+            assert harness.peer is not None
+            harness.peer.settimeout(0.15)
+            try:
+                with self.assertRaises((TimeoutError, OSError)):
+                    harness._read_until(b"u\n")
+            finally:
+                harness.peer.settimeout(2.0)
+            self.assertEqual(plan_calls, 0)
+
+            # Complete the persistent shot occupying slot 1; ring_guard clears and the bot fires immediately.
+            harness.send(path_message(1, 1.0, 20.0, (Point(0, 0), Point(10, 0))))
+            angle, speed = harness.wait_shot()
+
+        self.assertEqual((angle, speed), (0.0, 20.0))
+        self.assertEqual(plan_calls, 1)
+
+    def test_respawn_into_airborne_missile_locks_target_in_flight(self) -> None:
+        harness = ProtocolHarness(self)
+        seen_enemies: list[tuple[Point, ...]] = []
+
+        def plan_record(ctx: AimContext, *_args) -> ShotPlan:
+            seen_enemies.append(ctx.enemies)
+            return ShotPlan(270.0, 20.0, False, ctx.enemies[0], 0, 10.0)
+
+        planets_payload = struct.pack("<I", bot.PLANET.size) + bot.PLANET.pack(1200.0, 100.0, 25.0, 100.0)
+        with patch.object(bot, "choose_informed_shot", side_effect=plan_record):
+            harness.send(
+                packet(1, 1)
+                + position(1, 100, 100)
+                + position(2, 800, 800)
+                + position(3, 100, 500)
+                + position(4, 100, 900)
+                + packet(9, 1, planets_payload)
+            )
+            harness.wait_shot()
+            # Enemy 3 launches rightward along y=500; enemy 2 respawns directly into that path as our shot finishes.
+            harness.send(
+                packet(5, 1, struct.pack("<dd", 270.0, 20.0))
+                + packet(5, 3, struct.pack("<dd", 0.0, 20.0))
+                + position(2, 300, 500)
+                + path_message(1, 270.0, 20.0, (Point(100, 100), Point(100, 200)))
+            )
+            harness.wait_shot()
+
+        self.assertGreaterEqual(len(seen_enemies), 2)
+        self.assertNotIn(Point(300.0, 500.0), seen_enemies[-1])
+        self.assertIn(Point(100.0, 900.0), seen_enemies[-1])
 
 
 if __name__ == "__main__":

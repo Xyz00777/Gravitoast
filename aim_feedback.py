@@ -125,10 +125,23 @@ def _miss_geometry(key: ShotKey, path: tuple[Point, ...]) -> tuple[float, bool]:
     if distance <= PLAYER_RADIUS:
         return 0.0, False
     ux, uy = dx / distance, dy / distance
-    end = path[-1]
-    axial = (end.x - key.target.x) * ux + (end.y - key.target.y) * uy
-    passed_target = any((p.x - key.origin.x) * ux + (p.y - key.origin.y) * uy >= distance for p in path)
-    return axial, (not passed_target and len(path) < 1999) or axial < -PLAYER_RADIUS
+    best_distance = math.inf
+    closest_index = 0
+    closest = path[0]
+    for index, (start, end) in enumerate(pairwise(path), start=1):
+        sx, sy = end.x - start.x, end.y - start.y
+        ss = sx * sx + sy * sy
+        t = 0.0 if ss == 0.0 else min(1.0, max(0.0, ((key.target.x-start.x)*sx+(key.target.y-start.y)*sy)/ss))
+        point = Point(start.x+t*sx, start.y+t*sy)
+        d = math.hypot(point.x-key.target.x, point.y-key.target.y)
+        if d < best_distance:
+            best_distance, closest, closest_index = d, point, index
+    axial = (closest.x-key.target.x)*ux + (closest.y-key.target.y)*uy
+    passed_target = any((p.x-key.origin.x)*ux+(p.y-key.origin.y)*uy >= distance for p in path)
+    shortfall = (not passed_target and len(path) < 1999) or axial < -PLAYER_RADIUS
+    if passed_target and closest_index < len(path)-2:
+        shortfall = False
+    return axial, shortfall
 
 
 def measure_miss(key: ShotKey, path: tuple[Point, ...]) -> tuple[float, float] | None:
@@ -239,8 +252,23 @@ class AimFeedback:
         hist.append(outcome)
         del hist[:-ENGAGE_HISTORY]
         best = self.best_outcome.get(key)
-        if best is None or distance < best.distance - 0.3:
+        had_opposite = best is not None and any(
+            h.signed_miss * best.signed_miss < 0.0 and not h.shortfall for h in hist[:-1]
+        )
+        valid_bracket_cross = (
+            best is not None
+            and not outcome.shortfall
+            and distance <= min(best.distance * 1.15 + 6.0, ENGAGE_RADIUS)
+            and outcome.signed_miss * best.signed_miss < 0.0
+            and not had_opposite
+        )
+        if best is None or distance < best.distance:
             self.best_outcome[key] = outcome
+        if (
+            best is None
+            or distance < best.distance - max(0.4, 0.12 * max(0.0, best.distance - PLAYER_RADIUS))
+            or valid_bracket_cross
+        ):
             self.engage_stall[key] = 0
         else:
             self.engage_stall[key] = self.engage_stall.get(key, 0) + 1
@@ -262,6 +290,8 @@ class AimFeedback:
         planets: tuple[object, ...] = (),
     ) -> None:
         """Record accidental near-misses against other enemies passed along the trajectory."""
+        if len(path) < 12:
+            return
         engage_radius = 65.0 if min_slingshots > 0 else ENGAGE_RADIUS
         for enemy in enemies:
             key = ShotKey(origin, enemy, speed)
@@ -273,14 +303,32 @@ class AimFeedback:
                 continue
             if min_slingshots > 0 and (not planets or count_path_slingshots(path, planets, enemy) < min_slingshots):
                 continue
-            outcome = ShotOutcome(key, angle, signed_miss, distance)
+            axial_miss, shortfall = _miss_geometry(key, path)
+            if shortfall and distance > 14.0:
+                continue
+            outcome = ShotOutcome(key, angle, signed_miss, distance, axial_miss, shortfall)
             self.observations[key] = (*self.observations.get(key, ()), outcome)[-2:]
             hist = self.history.setdefault(key, [])
             hist.append(outcome)
             del hist[:-ENGAGE_HISTORY]
             best = self.best_outcome.get(key)
-            if best is None or distance < best.distance - 0.3:
+            had_opposite = best is not None and any(
+                h.signed_miss * best.signed_miss < 0.0 and not h.shortfall for h in hist[:-1]
+            )
+            valid_bracket_cross = (
+                best is not None
+                and not outcome.shortfall
+                and distance <= min(best.distance * 1.15 + 6.0, ENGAGE_RADIUS)
+                and outcome.signed_miss * best.signed_miss < 0.0
+                and not had_opposite
+            )
+            if best is None or distance < best.distance:
                 self.best_outcome[key] = outcome
+            if (
+                best is None
+                or distance < best.distance - max(0.4, 0.12 * max(0.0, best.distance - PLAYER_RADIUS))
+                or valid_bracket_cross
+            ):
                 self.engage_stall[key] = 0
 
     def matching_observations(self, key: ShotKey, speed_tol: float = SPEED_MATCH_TOLERANCE) -> tuple[ShotOutcome, ...]:
@@ -305,7 +353,10 @@ class AimFeedback:
         ox, oy = context.origin.x, context.origin.y
         engage_radius = 65.0 if context.min_slingshots > 0 else ENGAGE_RADIUS
         for key, best in self.best_outcome.items():
-            if best.distance > engage_radius or best.distance >= chosen_distance:
+            if key.speed < 8.0 and (best.shortfall or best.distance > (18.0 if context.min_slingshots > 0 else 14.0)):
+                continue
+            ranked_distance = best.distance * (1.45 if best.shortfall else 1.0) * (12.0 / max(7.0, min(18.0, key.speed)))
+            if best.distance > engage_radius or ranked_distance >= chosen_distance:
                 continue
             if math.hypot(key.origin.x - ox, key.origin.y - oy) > 1.0:
                 continue
@@ -316,7 +367,7 @@ class AimFeedback:
                 for enemy in context.enemies
             ):
                 continue
-            chosen, chosen_distance = key, best.distance
+            chosen, chosen_distance = key, ranked_distance
         return chosen
 
     def engagement_plan(
@@ -401,7 +452,7 @@ class AimFeedback:
                     )
                     if not math.isinf(a3):
                         return half_step
-            return probe if min_slingshots > 0 else step0
+            return max(-step_cap, min(step_cap, 0.55 * step0)) if min_slingshots > 0 else step0
         return 0.35 * step0 if min_slingshots > 0 else step0
 
     def _engage_angle(
@@ -458,7 +509,8 @@ class AimFeedback:
                 obstacles and self._ray_hits_obstacle(key.origin, chosen % 360.0, key.target, obstacles, key.speed, gravity, min_slingshots, True)
             ):
                 sign = 1.0 if step >= 0.0 else -1.0
-                step_offsets = (0.04, -0.04, 0.08, -0.08, 0.14, -0.14, 0.22, -0.22) if min_slingshots > 0 else (0.14, -0.14, 0.28, -0.28, 0.48, -0.48, 0.75, -0.75)
+                base_step = max(0.06 if min_slingshots > 0 else 0.14, min(0.9, 0.5 * math.degrees(math.atan2(best.distance, lever))))
+                step_offsets = tuple(sign_m * base_step * mult for mult in (1.0, 2.0, 3.5, 5.5) for sign_m in (1.0, -1.0))
                 found_alt = False
                 for offset in step_offsets:
                     alt = best.angle + sign * offset
