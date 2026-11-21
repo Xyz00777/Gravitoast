@@ -101,7 +101,7 @@ def evaluate_miss(key: ShotKey, path: tuple[Point, ...]) -> tuple[tuple[float, f
     passed_target = closest_index < len(path) - 1 or closest_fraction < 0.98
     shortfall = (not passed_target and len(path) < 1999) or (closest_index >= len(path) - 2 and axial < -PLAYER_RADIUS)
     tolerance = max(32.0, distance * 0.15)
-    curved_pass = passed_target and (abs(local_axial) <= 25.0 or closest_distance <= 100.0)
+    curved_pass = passed_target and abs(local_axial) <= 25.0 and closest_distance <= 100.0
     if abs(axial) > tolerance and not curved_pass and closest_distance > PLAYER_RADIUS + 2.0:
         where = "trace start" if closest_index == 0 else ("trace end" if closest_index >= len(path) - 2 else "mid-trace")
         return None, (
@@ -237,21 +237,42 @@ class AimFeedback:
                 return None
         signed_miss, distance = measured
         axial_miss, shortfall = _miss_geometry(key, path)
+        shortfall_limit = 24.0 if context.min_slingshots > 0 else 16.0
+        if shortfall and distance > shortfall_limit and 3 <= len(path) < 1999:
+            end = path[-1]
+            if (
+                math.hypot(path[0].x - key.origin.x, path[0].y - key.origin.y) <= 1.0
+                and 0.0 <= end.x <= BATTLEFIELD_W
+                and 0.0 <= end.y <= BATTLEFIELD_H
+                and all(math.hypot(end.x - p.x, end.y - p.y) > 12.0 for p in (key.origin, key.target, *context.enemies))
+            ):
+                bucket = self.crashed_angles.setdefault(key.origin, [])
+                if (plan.speed, plan.angle) not in bucket[-4:]:
+                    bucket.append((plan.speed, plan.angle))
+                    del bucket[:-48]
         outcome = ShotOutcome(key, plan.angle, signed_miss, distance, axial_miss, shortfall, plan.learned_field)
         self.observations[key] = (*self.observations.get(key, ()), outcome)[-2:]
         if len(self.observations) > 64:
             del self.observations[next(iter(self.observations))]
+        best = self.best_outcome.get(key)
+        crashed_short_while_engaged = (
+            best is not None
+            and (
+                (shortfall and distance > max(shortfall_limit, best.distance))
+                or distance > max(best.distance * 1.35, 65.0 if context.min_slingshots > 0 else ENGAGE_RADIUS)
+            )
+        )
         matching_attempts = [
             record for record in self.attempts.get(key, [])
             if record.miss is None and abs(_angle_delta(record.angle, plan.angle)) <= ANGLE_MATCH_RADIUS
         ]
-        if len(matching_attempts) == 1:
+        if len(matching_attempts) == 1 and not crashed_short_while_engaged:
             matching_attempts[0].miss = distance
 
         hist = self.history.setdefault(key, [])
-        hist.append(outcome)
-        del hist[:-ENGAGE_HISTORY]
-        best = self.best_outcome.get(key)
+        if not crashed_short_while_engaged:
+            hist.append(outcome)
+            del hist[:-ENGAGE_HISTORY]
         had_opposite = best is not None and any(
             h.signed_miss * best.signed_miss < 0.0 and not h.shortfall for h in hist[:-1]
         )
@@ -353,14 +374,21 @@ class AimFeedback:
         ox, oy = context.origin.x, context.origin.y
         engage_radius = 65.0 if context.min_slingshots > 0 else ENGAGE_RADIUS
         for key, best in self.best_outcome.items():
-            if key.speed < 8.0 and (best.shortfall or best.distance > (18.0 if context.min_slingshots > 0 else 14.0)):
+            if best.shortfall and best.distance > (24.0 if context.min_slingshots > 0 else 16.0):
+                continue
+            if key.speed < 8.0 and (best.shortfall or best.distance > (28.0 if context.min_slingshots > 0 else 24.0)):
                 continue
             ranked_distance = best.distance * (1.45 if best.shortfall else 1.0) * (12.0 / max(7.0, min(18.0, key.speed)))
             if best.distance > engage_radius or ranked_distance >= chosen_distance:
                 continue
             if math.hypot(key.origin.x - ox, key.origin.y - oy) > 1.0:
                 continue
-            if self.engage_stall.get(key, 0) >= ENGAGE_MAX_STALL:
+            max_stall = (
+                ENGAGE_MAX_STALL
+                if (best.distance <= (28.0 if context.min_slingshots > 0 else 20.0) and not best.shortfall)
+                else 1
+            )
+            if self.engage_stall.get(key, 0) >= max_stall:
                 continue
             if not any(
                 math.hypot(enemy.x - key.target.x, enemy.y - key.target.y) <= PLAYER_RADIUS

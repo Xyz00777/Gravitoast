@@ -555,14 +555,29 @@ def run(options: Options) -> None:
                     history_expiry = now_d + min(120.0, max(30.0, (ds_plan.flight_frames or 80.0) / 2.5 + 15.0))
                     if ds_target_pid is not None:
                         in_flight_targets[ds_target_pid] = (ds_gen, lock_expiry)
+                    if ds_use_planets and planets and simulate_live_shot is not None:
+                        other_pids = [pid for pid in players if pid != own_id]
+                        other_pts = [players[pid] for pid in other_pids]
+                        if other_pts:
+                            hit_idx, hit_miss, hit_ff = simulate_live_shot(
+                                ds_ctx.origin.x, ds_ctx.origin.y,
+                                ds_angle, ds_speed, planets, other_pts,
+                            )
+                            if hit_idx >= 0 and hit_miss <= PLAYER_RADIUS + 0.25:
+                                actual_vpid = other_pids[hit_idx]
+                                if actual_vpid != ds_target_pid:
+                                    in_flight_targets[actual_vpid] = (
+                                        move_generations.get(actual_vpid, 0),
+                                        now_d + min(25.0, max(4.0, hit_ff / 5.0 + 2.5)),
+                                    )
                     target_point = players[ds_target_pid] if ds_target_pid is not None else ds_plan.target
                     shot_history.append(ShotRecord(
                         ds_angle, ds_speed, ds_ctx.origin, active_attempt,
                         ds_target_pid, ds_gen, target_point, history_expiry,
                     ))
                     launch_times[(ds_angle, ds_speed, ds_ctx.origin)] = now_d
-                    send(ds_payload)
                     feedback.record_shot(ds_ctx.origin, ds_angle, ds_speed)
+                    send(ds_payload)
                     if _replay_capture:
                         print(
                             "NW_LAUNCH " + json.dumps({
@@ -1333,7 +1348,9 @@ def run(options: Options) -> None:
                                     history_expiry = time.monotonic() + min(
                                         120.0, max(30.0, (plan.flight_frames or 80.0) / 2.5 + 15.0)
                                     )
-                                speed_text, wire_speed = format_speed_value(plan.speed)
+                                speed_text, wire_speed = format_speed_value(
+                                    max(5.0, plan.speed) if plan.speed > 0.0 else plan.speed
+                                )
                                 angle_text = f"{plan.angle % 360.0:.4f}"
                                 wire_angle = float(angle_text)
                                 if wire_angle >= 360.0:
@@ -1433,8 +1450,8 @@ def run(options: Options) -> None:
                                     target_pid, generation, target_point, history_expiry,
                                 ))
                                 launch_times[(wire_angle, wire_speed, pending_context.origin)] = now_send
-                                send(payload)
                                 feedback.record_shot(pending_context.origin, wire_angle, wire_speed)
+                                send(payload)
                                 if _replay_capture:
                                     print(
                                         "NW_LAUNCH " + json.dumps({

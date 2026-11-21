@@ -3214,21 +3214,30 @@ def _available_speeds(energy: float) -> tuple[float, ...]:
     return tuple(speed for speed in (*SHOT_SPEEDS, 25.0) if speed + ENERGY_RESERVE <= energy)
 
 
+_HIDDEN_RISK_CACHE: tuple[int, int, int, int, int, float, float, float] | None = None
+
+
 def _hidden_physics_risk(gravity: GravityField, speed: float, confidence: float, flight_frames: float,
                          min_slingshots: int, energy: float) -> tuple[float, float, float]:
-    regions = gravity.planet_regions()
-    mapped = sum(min(1.0, 0.65*r.hits + 0.25*r.supporting_paths + 0.10*r.ray_intersections) for r in regions)
-    density = max(0.0, 24.0-mapped) / (BATTLEFIELD_W*BATTLEFIELD_H)
-    mean_r = (
-        sum(r.radius for r in regions) / len(regions)
-        if len(regions) >= 2
-        else (30.0 + sum(r.radius for r in regions)) / (1.0 + len(regions))
-    )
-    mean_m = (
-        sum(r.mass for r in regions) / len(regions)
-        if len(regions) >= 2
-        else (2700.0 + sum(r.mass for r in regions)) / (1.0 + len(regions))
-    )
+    global _HIDDEN_RISK_CACHE
+    cache_key = (id(gravity), gravity.planet_version, gravity.paths_seen, gravity.samples, len(gravity.cells))
+    if _HIDDEN_RISK_CACHE is not None and _HIDDEN_RISK_CACHE[:5] == cache_key:
+        density, mean_r, mean_m = _HIDDEN_RISK_CACHE[5], _HIDDEN_RISK_CACHE[6], _HIDDEN_RISK_CACHE[7]
+    else:
+        regions = gravity.planet_regions()
+        mapped = sum(min(1.0, 0.65*r.hits + 0.25*r.supporting_paths + 0.10*r.ray_intersections) for r in regions)
+        density = max(0.0, 24.0-mapped) / (BATTLEFIELD_W*BATTLEFIELD_H)
+        mean_r = (
+            sum(r.radius for r in regions) / len(regions)
+            if len(regions) >= 2
+            else (30.0 + sum(r.radius for r in regions)) / (1.0 + len(regions))
+        )
+        mean_m = (
+            sum(r.mass for r in regions) / len(regions)
+            if len(regions) >= 2
+            else (2700.0 + sum(r.mass for r in regions)) / (1.0 + len(regions))
+        )
+        _HIDDEN_RISK_CACHE = (*cache_key, density, mean_r, mean_m)
     r_cap = mean_r * math.sqrt(1.0 + 2.0*mean_m/(mean_r*speed*speed))
     hazard = 2.0*r_cap*(1.0-confidence)*speed*flight_frames*density
     survival = math.exp(-hazard)
@@ -3399,7 +3408,7 @@ def _exploration_shot(
         bot_seed = int(origin_x * 0.17 + origin_y * 0.31)
         offset_index = (context.shot_number * 3 + int(time.monotonic() * 5) + bot_seed) % len(offsets)
         rotated_offsets = offsets[offset_index:] + offsets[:offset_index]
-        candidate_speeds = list(speeds)
+        candidate_speeds = [s for s in (7.0, 8.0, 6.0, 10.0, 5.0, 12.0, 15.0) if s in speeds] or list(speeds)
     else:
         offsets = (0.0, -1.2, 1.2, -2.5, 2.5, -4.5, 4.5, -7.5, 7.5, -12.0, 12.0, -18.0, 18.0, -26.0, 26.0)
         offset_index = context.shot_number % len(offsets)
@@ -4121,7 +4130,10 @@ def choose_hidden_shot(
             + (0.65 if s >= 20.0 else 0.0)
         )))
         if energy >= 10.0:
-            high_s = tuple(s for s in ordered if s >= 10.0)
+            high_s = tuple(s for s in ordered if s >= 8.0)
+            eval_speeds = high_s or ordered
+        elif energy >= 7.0:
+            high_s = tuple(s for s in ordered if s >= 7.0)
             eval_speeds = high_s or ordered
         else:
             eval_speeds = ordered
@@ -4164,7 +4176,12 @@ def choose_hidden_shot(
 
         direct_hit_count = 0
         best_hit_hazard = math.inf
-        for s_idx, speed in enumerate(eval_speeds):
+        stage1_speeds = (
+            ()
+            if (min_slingshots > 0 and np < min_slingshots and type(_FASTSIM).__name__ == "CDLL")
+            else eval_speeds
+        )
+        for s_idx, speed in enumerate(stage1_speeds):
             blocked_for_speed = tuple(ang for spd, ang in crashed_angles if abs(spd - speed) < 0.1)
             valid_angs = [
                 angle
@@ -4280,7 +4297,7 @@ def choose_hidden_shot(
                 choices.append((not is_hit_cand, cost, speed, angle, target_index, confidence, flight_time, min_slingshots))
 
     if not choices:
-        if min_slingshots == 0 or (gravity.paths_seen >= 2 and energy < 10.0):
+        if min_slingshots == 0 or (energy < 8.0 and (gravity.paths_seen == 0 or gravity.paths_seen >= 2)):
             return None
         return _exploration_shot(
             context, speeds, obstacles, exhausted_targets, gravity, crashed_angles, recent_trajectories,
@@ -4638,12 +4655,15 @@ def choose_hidden_shot(
     chosen_plan = ShotPlan(angle % 360.0, speed, True, context.enemies[index], final_slingshots, final_flight)
     chosen_miss, chosen_cert, chosen_flight = refined_stats.get((speed, angle % 360.0, index), (math.inf, 0.0, final_flight))
     mapped_planets = sum(min(1.0, 0.65 * r.hits + 0.25 * r.supporting_paths + 0.10 * r.ray_intersections) for r in regions)
+    min_viable_speed = 8.0 if min_slingshots > 0 else 10.0
     if hidden_wire_finalists and (min_slingshots > 0 or high_support_planets >= 16 or (best_overall[0] is False and gravity.paths_seen >= 20)):
         finalists_wire = tuple(
             candidate for _, candidate in sorted(hidden_wire_finalists, key=lambda item: item[0])[:6]
         )
 
         def evaluate_hidden_wire(candidate: EvaluationInput) -> EvaluationResult:
+            if candidate.speed < 5.0 or (energy >= min_viable_speed and candidate.speed < min_viable_speed):
+                return EvaluationResult(math.inf, math.inf, 0.0, 0.0, candidate.target, min_slingshots)
             target = Point(*candidate.target)
             signed_miss, miss, confidence, flight, _ = _single_target_eval(
                 origin_x,
@@ -4698,7 +4718,7 @@ def choose_hidden_shot(
                 chosen_miss = refined_eval.miss
                 chosen_cert = refined_eval.confidence
                 chosen_flight = refined_eval.flight_frames
-    if gravity.paths_seen > 0 and (energy < 10.0 or chosen_plan.speed < 10.0):
+    if gravity.paths_seen > 0 and energy < min_viable_speed and chosen_plan.speed < min_viable_speed:
         hazard, survival, total_risk = _hidden_physics_risk(
             gravity, chosen_plan.speed, chosen_cert, chosen_flight, min_slingshots, energy
         )
@@ -4710,7 +4730,14 @@ def choose_hidden_shot(
             * (PLAYER_RADIUS / eff_spread)
             * math.exp(-max(0.0, chosen_miss - PLAYER_RADIUS) ** 2 / (2.0 * eff_spread ** 2))
         )
-        if p_hit < chosen_plan.speed / (chosen_plan.speed + 18.0) or hazard > 0.38:
+        if min_slingshots == 0:
+            if p_hit < chosen_plan.speed / (chosen_plan.speed + 18.0) or hazard > 0.38:
+                return None
+        elif (
+            chosen_miss > PLAYER_RADIUS + 0.8
+            or hazard > 0.35
+            or p_hit < chosen_plan.speed / (chosen_plan.speed + 18.0)
+        ):
             return None
     return chosen_plan
 
@@ -5173,6 +5200,7 @@ def _search_informed_speed_phase(
                 speed in (6.0, 7.0) and verified.flight_frames > 36.0 and energy >= 10.0
                 or speed == 8.0 and verified.flight_frames > 54.0 and energy >= 14.0
                 or speed == 10.0 and verified.flight_frames > 72.0 and energy >= 22.0
+                or speed <= 12.0 and verified.flight_frames > 60.0 and energy >= 45.0
             )
             t_bonus = enemy_weights[verified.target_index] if verified.target_index < len(enemy_weights) else 0.0
             cost = 14.0 / max(0.04, width + 0.03) + max(0.0, verified.miss - 1.2) * 1.5 + speed * (0.65 if any_slow else 0.42) + verified.flight_frames * (0.095 if any_slow else 0.05) - t_bonus
@@ -5209,6 +5237,8 @@ def _search_informed_speed_phase(
                 break
 
         def evaluate_focused_wire(candidate: EvaluationInput) -> EvaluationResult:
+            if candidate.speed < 5.0:
+                return EvaluationResult(math.inf, math.inf, 0.0, 0.0, candidate.target, context.min_slingshots)
             target_index = next(
                 index for index, enemy in enumerate(context.enemies)
                 if (enemy.x, enemy.y) == candidate.target
@@ -5237,7 +5267,7 @@ def _search_informed_speed_phase(
                 return tuple(evaluate_focused_wire(candidate) for candidate in batch_candidates)
             n_items = len(batch_candidates)
             ang_a = (ctypes.c_double * n_items)(*(c.angle for c in batch_candidates))
-            spd_a = (ctypes.c_double * n_items)(*(c.speed for c in batch_candidates))
+            spd_a = (ctypes.c_double * n_items)(*(max(5.0, c.speed) for c in batch_candidates))
             hor_a = (ctypes.c_double * n_items)(*(float(c.horizon_frames) for c in batch_candidates))
             res_a = (_CEvalResult * n_items)()
             _FASTSIM.eval_informed_multi_dt004(
@@ -5247,6 +5277,9 @@ def _search_informed_speed_phase(
             )
             out: list[EvaluationResult] = []
             for idx in range(n_items):
+                if batch_candidates[idx].speed < 5.0:
+                    out.append(EvaluationResult(math.inf, math.inf, 0.0, 0.0, batch_candidates[idx].target, context.min_slingshots))
+                    continue
                 ev = res_a[idx]
                 actual_target = context.enemies[ev.target_index] if 0 <= ev.target_index < ne else Point(math.inf, math.inf)
                 out.append(EvaluationResult(
@@ -5781,6 +5814,8 @@ def choose_informed_shot(
                     break
 
             def evaluate_wire(candidate: EvaluationInput) -> EvaluationResult:
+                if candidate.speed < 5.0:
+                    return EvaluationResult(math.inf, math.inf, 0.0, 0.0, candidate.target, req_slingshots)
                 candidate_target = next(
                     index for index, enemy in enumerate(context.enemies)
                     if (enemy.x, enemy.y) == candidate.target
@@ -5810,7 +5845,7 @@ def choose_informed_shot(
                     return tuple(evaluate_wire(candidate) for candidate in batch_candidates)
                 n_items = len(batch_candidates)
                 ang_a = (ctypes.c_double * n_items)(*(c.angle for c in batch_candidates))
-                spd_a = (ctypes.c_double * n_items)(*(c.speed for c in batch_candidates))
+                spd_a = (ctypes.c_double * n_items)(*(max(5.0, c.speed) for c in batch_candidates))
                 hor_a = (ctypes.c_double * n_items)(*(float(c.horizon_frames) for c in batch_candidates))
                 res_a = (_CEvalResult * n_items)()
                 _FASTSIM.eval_informed_multi_dt004(
@@ -5820,6 +5855,9 @@ def choose_informed_shot(
                 )
                 out: list[EvaluationResult] = []
                 for idx in range(n_items):
+                    if batch_candidates[idx].speed < 5.0:
+                        out.append(EvaluationResult(math.inf, math.inf, 0.0, 0.0, batch_candidates[idx].target, req_slingshots))
+                        continue
                     outcome = res_a[idx]
                     actual_target = context.enemies[outcome.target_index] if 0 <= outcome.target_index < active_ne else Point(math.inf, math.inf)
                     miss = outcome.miss if outcome.miss < 1e20 else math.inf
@@ -5930,6 +5968,8 @@ def choose_informed_shot(
         }
 
         def evaluate_known_wire(candidate: EvaluationInput) -> EvaluationResult:
+            if candidate.speed < 5.0:
+                return EvaluationResult(math.inf, math.inf, 0.0, 0.0, candidate.target, req_slingshots)
             target_context = candidate_contexts[candidate.target]
             miss, flight, target_index = _known_trajectory_score(
                 ShotTrajectory(target_context, candidate.speed, 0.04, float(candidate.horizon_frames)),
