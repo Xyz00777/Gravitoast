@@ -8,6 +8,22 @@ from gravity import Point
 
 
 class TestLiveHorizon(unittest.TestCase):
+    def test_python_refinement_does_not_aim_through_another_player(self) -> None:
+        context = strategy.AimContext(Point(0.0, 0.0), (Point(50.0, 0.0), Point(100.0, 0.0)), 0)
+        real_score = strategy._known_trajectory_score
+
+        def score(trajectory: strategy.ShotTrajectory, angle: float, planets: tuple[strategy.Planet, ...]) -> tuple[float, float, int]:
+            if trajectory.timestep == 1.0:
+                return 0.0, 10.0, 1
+            return real_score(trajectory, angle, planets)
+
+        with (
+            patch.object(strategy, "_FASTSIM", None),
+            patch.object(strategy, "_candidate_angles", return_value=(0.0,)),
+            patch.object(strategy, "_known_trajectory_score", side_effect=score),
+        ):
+            self.assertIsNone(strategy.choose_informed_shot(context, (), 10.0))
+
     def test_python_backend_honors_expanded_collision_radius(self) -> None:
         with patch.object(strategy, "_FASTSIM", None):
             result = strategy.simulate_live_shot(

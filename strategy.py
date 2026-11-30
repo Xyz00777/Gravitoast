@@ -5973,11 +5973,12 @@ def choose_informed_shot(
     wire_seeds: list[tuple[float, EvaluationInput]] = []
     for offset in (0.0, -0.5, 0.5, -1.0, 1.0, -2.0, 2.0, -3.0, 3.0):
         for _, _, speed, angle, index in finalists_py:
-            target_context = AimContext(context.origin, (context.enemies[index],), context.shot_number, req_slingshots)
             candidate = angle + offset
             if not _filter_blocked_angles((candidate,), speed, crashed_angles):
                 continue
-            miss, duration, _ = _known_trajectory_score(ShotTrajectory(target_context, speed, 0.04), candidate, python_planets)
+            miss, duration, actual_index = _known_trajectory_score(ShotTrajectory(context, speed, 0.04), candidate, python_planets)
+            if actual_index != index:
+                continue
             if miss <= (PLAYER_RADIUS - 0.15 if req_slingshots == 0 else PLAYER_RADIUS):
                 horizon = (
                     constrained_horizon_frames(
@@ -5987,7 +5988,7 @@ def choose_informed_shot(
                         min_slingshots=req_slingshots,
                     )
                     if req_slingshots > 0
-                    else _planning_frames(ShotTrajectory(target_context, speed))
+                    else _planning_frames(ShotTrajectory(context, speed))
                 )
                 wire_seeds.append((
                     miss + speed * 0.1 + duration * 0.005,
@@ -5997,23 +5998,15 @@ def choose_informed_shot(
             if not math.isinf(miss):
                 refined.append((miss + speed * 0.1 + duration * 0.005, speed, candidate, index))
     if wire_seeds:
-        candidate_contexts = {
-            (context.enemies[index].x, context.enemies[index].y): AimContext(
-                context.origin, (context.enemies[index],), context.shot_number, req_slingshots
-            )
-            for _, _, _, _, index in finalists_py
-        }
-
         def evaluate_known_wire(candidate: EvaluationInput) -> EvaluationResult:
             if candidate.speed < 5.0:
                 return EvaluationResult(math.inf, math.inf, 0.0, 0.0, candidate.target, req_slingshots)
-            target_context = candidate_contexts[candidate.target]
             miss, flight, target_index = _known_trajectory_score(
-                ShotTrajectory(target_context, candidate.speed, 0.04, float(candidate.horizon_frames)),
+                ShotTrajectory(context, candidate.speed, 0.04, float(candidate.horizon_frames)),
                 candidate.angle,
                 python_planets,
             )
-            target = target_context.enemies[target_index]
+            target = context.enemies[target_index]
             valid = math.isfinite(miss)
             return EvaluationResult(
                 0.0 if valid else math.inf,
