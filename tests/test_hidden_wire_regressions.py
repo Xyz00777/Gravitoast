@@ -37,6 +37,116 @@ class HiddenWireRegressionTests(unittest.TestCase):
                 self.assertEqual(choose_hidden.call_count, 1)
                 self.assertEqual(choose_hidden.call_args.kwargs["alternate_plans"] is not None, enabled)
 
+    def test_live_bot_defers_unverified_learned_plan(self) -> None:
+        harness = ProtocolHarness(self)
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, True, target, 0, 5.0)
+        choice = hidden_wire.WirePlanChoice(
+            plan, hidden_wire.WireChoiceReason.BOTH_UNMEASURABLE, (),
+        )
+        with (
+            patch.dict("os.environ", {"NW_HANDOUT_MODE": "off"}),
+            patch.object(bot, "choose_hidden_shot", return_value=plan),
+            patch.object(AimFeedback, "correct", return_value=plan),
+            patch.object(bot, "validate_hidden_wire_plan", return_value=choice),
+        ):
+            harness.send(packet(1, 1) + position(1, 0.0, 0.0) + position(2, target.x, target.y))
+            self.assertEqual(harness._read_line(), b"u\n")
+            harness.send(packet(8, 1, struct.pack("<d", 100.0)))
+            harness.peer.settimeout(0.5)
+            self.assertEqual(harness._read_line(), b"u\n")
+
+    def test_constrained_exploration_is_not_blocked_by_verification_gate(self) -> None:
+        # Given an explicitly exploratory constrained plan, When it is not a verified hit, Then the bot still fires it to learn.
+        harness = ProtocolHarness(self, min_slingshots=2)
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, False, target, 0, 5.0)
+        choice = hidden_wire.WirePlanChoice(
+            plan, hidden_wire.WireChoiceReason.BOTH_UNMEASURABLE, (), False,
+        )
+        with (
+            patch.dict("os.environ", {"NW_HANDOUT_MODE": "off"}),
+            patch.object(bot, "choose_hidden_shot", return_value=plan),
+            patch.object(AimFeedback, "correct", return_value=plan),
+            patch.object(bot, "validate_hidden_wire_plan", return_value=choice),
+            patch.object(bot, "constrained_hidden_shot_safe", return_value=True),
+        ):
+            harness.send(packet(1, 1) + position(1, 0.0, 0.0) + position(2, target.x, target.y))
+            angle, speed = harness.wait_shot()
+
+        self.assertEqual((angle, speed), (0.0, 20.0))
+
+    def test_unverified_constrained_model_plan_falls_back_to_exploration(self) -> None:
+        # Given an unverified constrained model plan, When validation rejects it, Then the bot fires a new exploratory plan instead of starving.
+        harness = ProtocolHarness(self, min_slingshots=2)
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, True, target, 2, 5.0)
+        exploratory = ShotPlan(12.0, 10.0, False, target, 2, 5.0)
+        choice = hidden_wire.WirePlanChoice(
+            plan, hidden_wire.WireChoiceReason.BOTH_UNMEASURABLE, (), False,
+        )
+        with (
+            patch.dict("os.environ", {"NW_HANDOUT_MODE": "off"}),
+            patch.object(bot, "choose_hidden_shot", return_value=plan),
+            patch.object(AimFeedback, "correct", return_value=plan),
+            patch.object(bot, "validate_hidden_wire_plan", return_value=choice),
+            patch.object(bot, "_exploration_shot", create=True, return_value=exploratory) as explore,
+            patch.object(bot, "constrained_hidden_shot_safe", return_value=True),
+        ):
+            harness.send(packet(1, 1) + position(1, 0.0, 0.0) + position(2, target.x, target.y))
+            angle, speed = harness.wait_shot()
+
+        self.assertEqual((angle, speed), (12.0, 10.0))
+        explore.assert_called_once()
+        self.assertIsInstance(explore.call_args.kwargs["gravity"], GravityField)
+
+    def test_constrained_exploration_with_predicted_early_hit_is_deferred(self) -> None:
+        # Given an exploratory constrained path hits before two slingshots, When safety rejects it, Then the bot does not fire.
+        harness = ProtocolHarness(self, min_slingshots=2)
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, False, target, 0, 5.0)
+        choice = hidden_wire.WirePlanChoice(
+            plan, hidden_wire.WireChoiceReason.BOTH_UNMEASURABLE, (), False,
+        )
+        with (
+            patch.dict("os.environ", {"NW_HANDOUT_MODE": "off"}),
+            patch.object(bot, "choose_hidden_shot", return_value=plan),
+            patch.object(AimFeedback, "correct", return_value=plan),
+            patch.object(bot, "validate_hidden_wire_plan", return_value=choice),
+            patch.object(bot, "constrained_hidden_shot_safe", return_value=False),
+        ):
+            harness.send(packet(1, 1) + position(1, 0.0, 0.0) + position(2, target.x, target.y))
+            self.assertEqual(harness._read_line(), b"u\n")
+            harness.send(packet(8, 1, struct.pack("<d", 100.0)))
+            harness.peer.settimeout(0.5)
+            self.assertEqual(harness._read_line(), b"u\n")
+
+    def test_constrained_safety_distinguishes_safe_misses_from_premature_hits(self) -> None:
+        # Given a predicted constrained path, When it misses or hits, Then only sufficiently slingshotted hits are safe.
+        gravity = GravityField()
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, False, target, 0, 5.0)
+        context = hidden_wire.WireValidationContext(Point(0.0, 0.0), ((100.0, 0.0),), gravity, (), 2)
+        hit_path = (Point(0.0, 0.0), Point(50.0, 0.0), target)
+        miss_path = (Point(0.0, 0.0), Point(0.0, 50.0), Point(0.0, 100.0))
+
+        with (
+            patch.object(hidden_wire, "_hidden_shot_path", return_value=hit_path),
+            patch.object(hidden_wire, "count_path_slingshots", return_value=0),
+        ):
+            self.assertFalse(hidden_wire.constrained_hidden_shot_safe(plan, context))
+        with (
+            patch.object(hidden_wire, "_hidden_shot_path", return_value=hit_path),
+            patch.object(hidden_wire, "count_path_slingshots", return_value=2),
+        ):
+            self.assertTrue(hidden_wire.constrained_hidden_shot_safe(plan, context))
+        with (
+            patch.object(hidden_wire, "_hidden_shot_path", return_value=miss_path),
+            patch.object(hidden_wire, "count_path_slingshots") as count,
+        ):
+            self.assertTrue(hidden_wire.constrained_hidden_shot_safe(plan, context))
+            count.assert_not_called()
+
     def _fire_hidden_plan(self, corrected: ShotPlan, evaluations: Mapping[float, float]) -> tuple[float, float]:
         harness = ProtocolHarness(self)
         origin = Point(0.0, 0.0)
@@ -204,6 +314,51 @@ class HiddenWireRegressionTests(unittest.TestCase):
         self.assertEqual(choice.plan.angle, 0.0)
         self.assertEqual(choice.reason, hidden_wire.WireChoiceReason.CORRECTED_ELIGIBLE)
 
+    def test_wire_hit_on_different_enemy_is_not_verified_for_planned_target(self) -> None:
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, True, target, 0, 5.0)
+        context = hidden_wire.WireValidationContext(
+            Point(0.0, 0.0), ((target.x, target.y), (200.0, 0.0)), GravityField(), (), 0,
+        )
+
+        with patch.object(hidden_wire, "_single_target_eval", return_value=(2.0, 2.0, 1.0, 5.0, 1)):
+            choice = hidden_wire.validate_hidden_wire_plan(plan, plan, context)
+
+        self.assertFalse(choice.verified_hit)
+
+    def test_wire_validation_uses_full_server_lifetime_horizon(self) -> None:
+        target = Point(20_000.0, 0.0)
+        plan = ShotPlan(0.0, 5.0, True, target, 0, 5.0)
+        observed_steps: list[int] = []
+
+        def evaluate(
+            _origin_x: float,
+            _origin_y: float,
+            _target_x: float,
+            _target_y: float,
+            _speed: float,
+            _angle: float,
+            _dt: float,
+            max_steps: int,
+            _gravity: GravityField,
+            _obstacles: tuple[tuple[float, float, float, float], ...],
+            _min_slingshots: int,
+            _enemies: tuple[tuple[float, float], ...],
+        ) -> tuple[float, float, float, float, int]:
+            observed_steps.append(max_steps)
+            return 2.0, 2.0, 1.0, 5.0, 0
+
+        with patch.object(hidden_wire, "_single_target_eval", side_effect=evaluate):
+            hidden_wire.validate_hidden_wire_plan(
+                plan,
+                plan,
+                hidden_wire.WireValidationContext(
+                    Point(0.0, 0.0), ((target.x, target.y),), GravityField(), (), 0,
+                ),
+            )
+
+        self.assertEqual(observed_steps, [round(1998 / hidden_wire.WIRE_DT)])
+
     def test_unmeasurable_candidates_do_not_block_exploration_correction(self) -> None:
         # Given no measurable candidate, When correction is explored, Then keep it sendable.
         corrected = ShotPlan(10.23456, 20.0, False, Point(100.0, 0.0), 0, 5.0)
@@ -229,7 +384,7 @@ class HiddenWireRegressionTests(unittest.TestCase):
         ) -> tuple[float, float, float, float, int]:
             calls.append((target_x, speed, angle))
             miss = 2.0 if target_x == 200.0 and speed == 20.0 and angle == 0.0 else 5.0
-            return miss, miss, 1.0, 12.0, 0
+            return miss, miss, 1.0, 12.0, 1 if target_x == 200.0 else 0
 
         with patch.dict("os.environ", {"NW_HIDDEN_ROUTE_RETRY": "1"}), patch.object(
             hidden_wire, "_single_target_eval", side_effect=evaluate,
@@ -272,7 +427,7 @@ class HiddenWireRegressionTests(unittest.TestCase):
         ) -> tuple[float, float, float, float, int]:
             seen_obstacles.append(obstacles)
             miss = 2.0 if target_x == 200.0 else 20.0
-            return miss, miss, 1.0, 12.0, 0
+            return miss, miss, 1.0, 12.0, 1 if target_x == 200.0 else 0
 
         with patch.object(hidden_wire, "_single_target_eval", side_effect=evaluate):
             choice = hidden_wire.validate_hidden_wire_plan(original, original, context, (alternate,))

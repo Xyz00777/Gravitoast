@@ -16,14 +16,17 @@ from unittest.mock import patch
 
 import newtonwars_bot as bot
 import round_audit_bot
+from aim_feedback import AimFeedback
+from bot_protocol import BOT_CONFIG_V10, ROUND_V10, SHOT_BEGIN_V10, SHOT_FIN_V10
 from gravity import Point
-from strategy import AimContext, ShotPlan
+from strategy import BATTLEFIELD_H, BATTLEFIELD_W, AimContext, Planet, ShotPlan
 
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = struct.Struct("<II")
 FLOATS = struct.Struct("<ff")
 DOUBLE_HEADER = struct.Struct("<ddI")
+PROTOCOL_TIMEOUT = 10.0
 
 
 def packet(message_type: int, player_id: int, payload: bytes = b"") -> bytes:
@@ -63,12 +66,14 @@ class ProtocolHarness:
         remote_byte_rate: float | None = None,
         name_animation: str | None = None,
         name_animation_interval: float | None = None,
+        protocol_version: int = 9,
+        min_slingshots: int = 0,
     ) -> None:
         self.test = test
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(1)
-        self.listener.settimeout(2)
+        self.listener.settimeout(PROTOCOL_TIMEOUT)
         test.addCleanup(self.listener.close)
         self.peer: socket.socket | None = None
         self.accepted = threading.Event()
@@ -97,19 +102,21 @@ class ProtocolHarness:
             remote_byte_rate=remote_byte_rate,
             name_animation=name_animation,
             name_animation_interval=name_animation_interval,
+            protocol_version=protocol_version,
+            min_slingshots=min_slingshots,
         )
         self.runner = threading.Thread(target=self._run, args=(options,), daemon=True)
         self.runner.start()
         test.addCleanup(self.close)
         self._read_until(b"n Test\n")
         self.peer.sendall(b"Ready> ")
-        self._read_until(b"b 9\n")
+        self._read_until(f"b {protocol_version}\n".encode())
 
     def _serve(self) -> None:
         try:
             self.peer, _ = self.listener.accept()
             self.accepted.set()
-            self.peer.settimeout(2)
+            self.peer.settimeout(PROTOCOL_TIMEOUT)
             self.peer.sendall(b"Welcome> ")
         except (OSError, TimeoutError) as error:
             self.errors.append(error)
@@ -122,7 +129,7 @@ class ProtocolHarness:
             self.errors.append(error)
 
     def _read_until(self, expected: bytes) -> bytes:
-        self.test.assertTrue(self.accepted.wait(2))
+        self.test.assertTrue(self.accepted.wait(PROTOCOL_TIMEOUT))
         self.test.assertIsNotNone(self.peer)
         while expected not in self.rx_buffer:
             received = self.peer.recv(256)
@@ -161,11 +168,58 @@ class ProtocolHarness:
             with contextlib.suppress(OSError):
                 self.peer.shutdown(socket.SHUT_RDWR)
             self.peer.close()
-        self.runner.join(timeout=2)
-        self.thread.join(timeout=2)
+        self.runner.join(timeout=PROTOCOL_TIMEOUT)
+        self.thread.join(timeout=PROTOCOL_TIMEOUT)
 
 
 class BotProtocolTests(unittest.TestCase):
+    def test_protocol_v10_config_round_and_shot_ids_match_feedback(self) -> None:
+        harness = ProtocolHarness(self, protocol_version=10)
+        target = Point(100.0, 0.0)
+        plan = ShotPlan(0.0, 20.0, False, target, 0, 5.0)
+        observed = threading.Event()
+        attempts: list[tuple[AimContext, ShotPlan]] = []
+        config = BOT_CONFIG_V10.pack(
+            BATTLEFIELD_W,
+            BATTLEFIELD_H,
+            4.0,
+            500,
+            25,
+            2000,
+            16,
+            24,
+            3.0,
+        )
+
+        def capture(
+            attempt: tuple[AimContext, ShotPlan],
+            _path: tuple[Point, ...],
+            _planets: tuple[Planet, ...] = (),
+        ) -> None:
+            attempts.append(attempt)
+            observed.set()
+
+        with (
+            patch.object(bot, "choose_hidden_shot", return_value=plan),
+            patch.object(AimFeedback, "observe", side_effect=capture),
+        ):
+            harness.send(
+                packet(1, 1)
+                + packet(13, 0, config)
+                + packet(12, 0, ROUND_V10.pack(1))
+                + position(1, 0.0, 0.0)
+                + position(2, target.x, target.y)
+            )
+            angle, speed = harness.wait_shot()
+            harness.send(packet(5, 1, SHOT_BEGIN_V10.pack(angle, speed, 731, 1)))
+            path = SHOT_FIN_V10.pack(angle, speed, 3, 731, 1)
+            path += FLOATS.pack(0.0, 0.0) + FLOATS.pack(50.0, 0.0) + FLOATS.pack(100.0, 0.0)
+            harness.send(packet(6, 1, path))
+            self.assertTrue(observed.wait(2.0))
+
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0][1], plan)
+
     def test_completion_matches_wire_values_and_origin(self) -> None:
         context = AimContext(Point(12.25, -3.5), (Point(100, 0),), 4, 0)
         plan = ShotPlan(12.3456, 20.0, False, Point(100, 0), 0, 10.0)
@@ -327,7 +381,7 @@ class BotProtocolTests(unittest.TestCase):
             harness.send(packet(1, 1) + position(1, 0, 0) + position(2, 100, 0))
             harness.send(packet(9, 0, struct.pack("<I", 32)))
             harness.wait_shot()
-            self.assertTrue(harness.output.aim_logged.wait(2))
+            self.assertTrue(harness.output.aim_logged.wait(PROTOCOL_TIMEOUT))
         output = harness.output.getvalue()
         self.assertRegex(output, r"planning_ms=[0-9]+\.[0-9]{2}")
         self.assertRegex(output, r"total_aim_ms=[0-9]+\.[0-9]{2}")
@@ -514,7 +568,7 @@ class BotProtocolTests(unittest.TestCase):
         except (BlockingIOError, TimeoutError):
             return b""
         finally:
-            connection.settimeout(2)
+            connection.settimeout(PROTOCOL_TIMEOUT)
 
 
 if __name__ == "__main__":

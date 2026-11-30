@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Callable, Final, assert_never
 
 from aim_feedback import AimFeedback, ShotKey, evaluate_miss
+from bot_protocol import BOT_CONFIG_V10, PROTOCOL_VERSION, ROUND_V10, SHOT_BEGIN_V10, SHOT_FIN_V10, ServerConfig
 from gravity import GravityField, Point
 from handout_methods import (
     ExternalArc,
@@ -41,16 +42,24 @@ from handout_methods import (
     handout_mode,
     reverse_trace_candidates,
 )
-from hidden_wire import WireChoiceReason, WireValidationContext, retry_hidden_route, validate_hidden_wire_plan
+from hidden_wire import (
+    WireChoiceReason,
+    WireValidationContext,
+    constrained_hidden_shot_safe,
+    retry_hidden_route,
+    validate_hidden_wire_plan,
+)
 from strategy import (
     ENERGY_RESERVE,
     PLAYER_RADIUS,
     AimContext,
     Planet,
     ShotPlan,
+    _exploration_shot,
     choose_hidden_shot,
     choose_informed_shot,
 )
+from visible_refinement import affordable_speed_tiers
 try:
     from strategy import simulate_live_shot
 except ImportError:
@@ -107,6 +116,7 @@ class Options:
     remote_byte_rate: float | None = None
     dummy: bool = False
     hidden_planner: bool = False
+    protocol_version: int = 9
 
 
 @dataclass(slots=True)
@@ -120,6 +130,8 @@ class ShotRecord:
     target_point: Point
     safety_expires_at: float
     target_moved: bool = False
+    server_shot_id: int | None = None
+    server_round_id: int | None = None
 
 
 def _matching_shot_index(
@@ -375,7 +387,7 @@ def run(options: Options) -> None:
 
         read_welcome(connection); send(f"n {options.name}\n".encode())
         read_welcome(connection)
-        send(b"b 9\n")
+        send(f"b {options.protocol_version}\n".encode())
         while connection.recv(4, socket.MSG_PEEK) != b"\x01\x00\x00\x00": (time.sleep(0.001) if (pk := connection.recv(4, socket.MSG_PEEK)) and b"\x01\x00\x00\x00".startswith(pk) else connection.recv(1))
         if options.dummy:
             print("passive dummy mode: connected, draining updates, not firing", flush=True)
@@ -414,6 +426,10 @@ def run(options: Options) -> None:
             print(f"animating player name with {animation} every {interval:.2f}s", flush=True)
 
         own_id: int | None = None
+        protocol_version = options.protocol_version
+        server_config: ServerConfig | None = None
+        server_round_id = 0
+        round_boundary_pending = False
         hidden_pipeline = os.environ.get("NW_HIDDEN_PIPELINE") == "1"
         players: dict[int, Point] = {}
         planets: tuple[Planet, ...] = ()
@@ -713,7 +729,12 @@ def run(options: Options) -> None:
                             pending_drop_probe = None
                         if visualizer is not None:
                             visualizer.record_death(player_id, previous, position)
-                    if len(position_changes) >= max(2, len(players) // 2 + 1) and not position_reset_done and not informed:
+                    if (
+                        protocol_version < 10
+                        and len(position_changes) >= max(2, len(players) // 2 + 1)
+                        and not position_reset_done
+                        and not informed
+                    ):
                         gravity.clear()
                         last_sent_speed = None
                         feedback.clear()
@@ -776,7 +797,14 @@ def run(options: Options) -> None:
                     if visualizer is not None:
                         visualizer.update_players(players, own_id)
                 case 5:
-                    angle, speed = struct.unpack("<dd", read_exact(connection, 16))
+                    if protocol_version >= 10:
+                        angle, speed, server_shot_id, shot_round_id = SHOT_BEGIN_V10.unpack(
+                            read_exact(connection, SHOT_BEGIN_V10.size)
+                        )
+                    else:
+                        angle, speed = struct.unpack("<dd", read_exact(connection, 16))
+                        server_shot_id = None
+                        shot_round_id = None
                     now_b = time.monotonic()
                     if speed > 0.0:
                         sim_key = (player_id, round(angle, 2), round(speed, 4))
@@ -785,6 +813,25 @@ def run(options: Options) -> None:
                         if len(sim_launches) > 128:
                             sim_launches.pop(next(iter(sim_launches)))
                     if player_id == own_id:
+                        if server_shot_id is not None and server_shot_id > 0:
+                            matched_record = next((
+                                record for record in shot_history
+                                if record.server_shot_id is None
+                                and record.angle == angle
+                                and record.speed == speed
+                            ), None)
+                            if matched_record is not None:
+                                matched_record.server_shot_id = server_shot_id
+                                matched_record.server_round_id = shot_round_id
+                                if _replay_capture:
+                                    print(
+                                        "NW_LAUNCH_ACK " + json.dumps({
+                                            "shot_id": server_shot_id,
+                                            "round_id": shot_round_id,
+                                            "target": [matched_record.attempt[1].target.x, matched_record.attempt[1].target.y],
+                                        }, separators=(",", ":")),
+                                        flush=True,
+                                    )
                         own_ring_cursor = (own_ring_cursor + 1) % 16
                         sim_hz_est = (
                             max(12.0, sorted(sim_hz_samples)[len(sim_hz_samples) // 2])
@@ -794,7 +841,7 @@ def run(options: Options) -> None:
                         own_ring_slots[own_ring_cursor] = (
                             (angle, speed, now_b + 2000.0 / sim_hz_est + 5.0) if speed >= 5.0 else None
                         )
-                    elif speed > 0.0 and player_id in players:
+                    elif speed > 0.0 and player_id in players and server_shot_id != 0:
                         recent_external_launches.append((player_id, players[player_id], angle, speed, now_b + 8.0))
                         while len(recent_external_launches) > 128:
                             recent_external_launches.popleft()
@@ -805,7 +852,7 @@ def run(options: Options) -> None:
                     dbg(f"player {player_id} shot begin: speed={speed:.1f}, angle={angle:.2f}°")
                     if player_id != own_id and speed >= 5.0 and player_id in player_energy_est:
                         player_energy_est[player_id] = max(0.0, player_energy_est[player_id] - speed)
-                    if handout_enabled and player_id != own_id and player_id in players:
+                    if handout_enabled and player_id != own_id and player_id in players and server_shot_id != 0:
                         pending_external_arcs[(player_id, angle, speed)] = (players[player_id], now_b + 25.0)
                     if player_id == own_id and speed >= 5.0:
                         live_own_shots += 1
@@ -818,6 +865,8 @@ def run(options: Options) -> None:
                             started = False
                             awaiting_launch_ack = False
                     elif (
+                        server_shot_id != 0
+                        and
                         player_id != own_id and speed > 0.0 and informed and options.mode != "search"
                         and player_id in players and planets and simulate_live_shot is not None
                     ):
@@ -836,9 +885,22 @@ def run(options: Options) -> None:
                                 (angle, speed, victim_pid, now_b + min(15.0, max(2.5, flight_frames / 8.0 + 1.5)))
                             )
                 case 6:
-                    angle, speed, count = DOUBLE_HEADER.unpack(read_exact(connection, DOUBLE_HEADER.size))
+                    if protocol_version >= 10:
+                        angle, speed, count, server_shot_id, shot_round_id = SHOT_FIN_V10.unpack(
+                            read_exact(connection, SHOT_FIN_V10.size)
+                        )
+                    else:
+                        angle, speed, count = DOUBLE_HEADER.unpack(read_exact(connection, DOUBLE_HEADER.size))
+                        server_shot_id = None
+                        shot_round_id = None
                     raw_path = read_exact(connection, count * FLOATS.size)
                     path = tuple(Point(x, y) for x, y in FLOATS.iter_unpack(raw_path))
+                    is_debris = server_shot_id == 0
+                    stale_round = (
+                        shot_round_id is not None
+                        and server_round_id > 0
+                        and shot_round_id != server_round_id
+                    )
                     now_f = time.monotonic()
                     if player_id == own_id:
                         for slot_index in ((own_ring_cursor + 1 + offset) % 16 for offset in range(16)):
@@ -850,7 +912,7 @@ def run(options: Options) -> None:
                     intermission_suspected = False
                     if player_id == own_id and speed >= 5.0 and live_own_shots > 0:
                         live_own_shots -= 1
-                    if speed > 0.0 and len(path) >= 10:
+                    if not is_debris and not stale_round and speed > 0.0 and len(path) >= 10:
                         sim_key = (player_id, round(angle, 2), round(speed, 4))
                         q_sim = sim_launches.get(sim_key)
                         if q_sim:
@@ -859,7 +921,7 @@ def run(options: Options) -> None:
                                 sim_launches.pop(sim_key, None)
                             if 0.05 <= elapsed_sim <= 40.0:
                                 sim_hz_samples.append((len(path) - 1) / elapsed_sim)
-                    if handout_enabled:
+                    if handout_enabled and not is_debris and not stale_round:
                         arc_now = time.monotonic()
                         external_arcs = {key: arc for key, arc in external_arcs.items() if arc.expires_at > arc_now}
                         pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if value[1] > arc_now}
@@ -878,7 +940,9 @@ def run(options: Options) -> None:
                     if _replay_capture and player_id == own_id:
                         print(
                             "NW_PATH " + json.dumps({
-                                "timestamp": time.monotonic(),
+                            "timestamp": time.monotonic(),
+                                "shot_id": server_shot_id,
+                                "round_id": shot_round_id,
                                 "angle": angle,
                                 "speed": speed,
                                 "trace_count": count,
@@ -909,7 +973,7 @@ def run(options: Options) -> None:
                             if (hit_pid != player_id or hit_pid == own_id) and math.hypot(endpoint.x - hit_position.x, endpoint.y - hit_position.y) <= PLAYER_RADIUS:
                                 awaiting_respawn[hit_pid] = time.monotonic() + 0.5
                     hidden_layout = not informed or options.mode == "search"
-                    if not (informed and options.mode != "search"):
+                    if not is_debris and not stale_round and not (informed and options.mode != "search"):
                         # Keep trajectory learning even when target movement gates target-specific correction below.
                         learned = gravity.observe_path(path, tuple(players.values()), angle, speed)
                     else:
@@ -941,8 +1005,16 @@ def run(options: Options) -> None:
                         )
                     matched_attempt = None
                     matched_record: ShotRecord | None = None
-                    if player_id == own_id and shot_history and path:
-                        history_index = _matching_shot_index(shot_history, angle, speed, path[0])
+                    if player_id == own_id and shot_history and path and not is_debris and not stale_round:
+                        history_index = (
+                            next((
+                                index for index, record in enumerate(shot_history)
+                                if record.server_shot_id == server_shot_id
+                                and record.server_round_id == shot_round_id
+                            ), None)
+                            if server_shot_id is not None
+                            else _matching_shot_index(shot_history, angle, speed, path[0])
+                        )
                         if history_index is not None:
                             matched_record = shot_history[history_index]
                             matched_attempt = matched_record.attempt
@@ -950,7 +1022,7 @@ def run(options: Options) -> None:
                             launch_times.pop((matched_record.angle, matched_record.speed, matched_record.origin), None)
                             target_pid = matched_record.target_pid
                             target_generation = matched_record.target_generation
-                    elif player_id != own_id and speed > 0.0 and player_id in external_shots and external_shots[player_id]:
+                    elif not is_debris and player_id != own_id and speed > 0.0 and player_id in external_shots and external_shots[player_id]:
                         shots = external_shots[player_id]
                         match_index = next(
                             (idx for idx, (shot_angle, shot_speed, _, _) in enumerate(shots)
@@ -1293,10 +1365,11 @@ def run(options: Options) -> None:
                                 else:
                                     if not engaged:
                                         original_plan = plan
-                                        corrected = feedback.correct(pending_context, plan, obstacles, gravity)
-                                        if corrected.angle != plan.angle:
-                                            print(f"feedback correction: {plan.angle:.2f}° -> {corrected.angle:.2f}°", flush=True)
-                                        plan = corrected
+                                        if plan.exact_planets is None:
+                                            corrected = feedback.correct(pending_context, plan, obstacles, gravity)
+                                            if corrected.angle != plan.angle:
+                                                print(f"feedback correction: {plan.angle:.2f}° -> {corrected.angle:.2f}°", flush=True)
+                                            plan = corrected
                                     else:
                                         original_plan = plan
                                     wire_context = WireValidationContext(
@@ -1320,7 +1393,49 @@ def run(options: Options) -> None:
                                         if retry is not None:
                                             choice = retry
                                     plan = choice.plan
-                                    choice_reason = choice.reason.value
+                                    used_exploration_fallback = False
+                                    if (
+                                        plan.learned_field
+                                        and not choice.verified_hit
+                                        and pending_context.min_slingshots > 0
+                                    ):
+                                        exploration_speeds = affordable_speed_tiers(
+                                            energy,
+                                            min_slingshots=pending_context.min_slingshots,
+                                        )
+                                        if exploration_speeds:
+                                            plan = _exploration_shot(
+                                                pending_context,
+                                                exploration_speeds,
+                                                obstacles,
+                                                gravity=gravity,
+                                                crashed_angles=feedback.crashed_for_origin(pending_context.origin),
+                                                recent_trajectories=feedback.recent_trajectories(),
+                                            )
+                                            aiming_mode = "exploration"
+                                            used_exploration_fallback = True
+                                    if pending_context.min_slingshots > 0 and not constrained_hidden_shot_safe(plan, wire_context):
+                                        dbg("deferred constrained hidden shot with a predicted premature hit")
+                                        pending_context = None
+                                        energy_request_pending = False
+                                        waiting_for_energy = True
+                                        energy_retry_at = time.monotonic() + (0.2 if loopback else 0.75)
+                                        continue
+                                    if plan.learned_field and not choice.verified_hit:
+                                        dbg(
+                                            f"deferred unverified hidden plan: {choice.reason.value}; "
+                                            f"target=({plan.target.x:.1f},{plan.target.y:.1f})"
+                                        )
+                                        pending_context = None
+                                        energy_request_pending = False
+                                        waiting_for_energy = True
+                                        energy_retry_at = time.monotonic() + (0.2 if loopback else 0.75)
+                                        continue
+                                    choice_reason = (
+                                        "constrained_exploration_after_unverified"
+                                        if used_exploration_fallback
+                                        else choice.reason.value
+                                    )
                                     selected_wire_miss = next(
                                         (evaluation.miss for evaluation in choice.evaluations
                                          if math.isclose(evaluation.angle, plan.angle, abs_tol=1e-9)),
@@ -1363,6 +1478,8 @@ def run(options: Options) -> None:
                                     plan.target,
                                     plan.slingshots,
                                     plan.flight_frames,
+                                    plan.exact_planets,
+                                    plan.exact_collision_radii,
                                 )
                                 if hidden_pipeline and target_pid is not None and (
                                     target_pid in in_flight_targets
@@ -1495,7 +1612,9 @@ def run(options: Options) -> None:
                     if record_size != PLANET.size:
                         raise ConnectionError(f"unsupported planet record size: {record_size}")
                     new_planets = tuple(Planet(*PLANET.unpack(read_exact(connection, record_size))) for _ in range(count))
-                    if informed and planets != new_planets:
+                    if protocol_version >= 10 and informed and planets != new_planets:
+                        round_boundary_pending = True
+                    if informed and planets != new_planets and protocol_version < 10:
                         own_ring_slots = [None] * 16
                         own_ring_cursor = 0
                         recent_external_launches.clear()
@@ -1537,10 +1656,73 @@ def run(options: Options) -> None:
                     informed = True
                     if options.hidden_planner:
                         gravity.seed_known_planets(new_planets)
+                case 12:
+                    server_round_id = ROUND_V10.unpack(read_exact(connection, ROUND_V10.size))[0]
+                    round_epoch += 1
+                    round_boundary_pending = False
+                    gravity.clear()
+                    if options.hidden_planner and planets:
+                        gravity.seed_known_planets(planets)
+                    last_sent_speed = None
+                    feedback.clear()
+                    feedback.clear_recent_shots()
+                    in_flight_targets.clear()
+                    shot_history.clear()
+                    awaiting_respawn.clear()
+                    pending_launch_acks.clear()
+                    launch_times.clear()
+                    external_shots.clear()
+                    external_arcs.clear()
+                    pending_external_arcs.clear()
+                    recent_external_launches.clear()
+                    move_generations.clear()
+                    reported_regions.clear()
+                    spawn_points.clear()
+                    spawn_points.update(players.values())
+                    probed_origins.clear()
+                    pending_drop_probe = None
+                    active_shot = None
+                    active_attempt = None
+                    started = False
+                    awaiting_launch_ack = False
+                    live_own_shots = 0
+                    shot_number = 0
+                    launch_number = 0
+                    sim_launches.clear()
+                    last_shotfin_at = time.monotonic()
+                    player_alive_since = {pid: last_shotfin_at for pid in players}
+                    player_energy_est = {pid: 20.0 for pid in players}
+                    pending_context = None
+                    energy_request_pending = False
+                    waiting_for_energy = False
+                    energy_retry_at = 0.0
+                    position_changes.clear()
+                    position_reset_done = True
+                    own_ring_slots = [None] * 16
+                    own_ring_cursor = 0
+                    last_known_energy = 20.0
+                    intermission_suspected = False
+                    deferred_send = None
+                    if visualizer is not None:
+                        visualizer.clear()
+                    print(f"server announced round {server_round_id}; reset learned data", flush=True)
+                case 13:
+                    raw_config = read_exact(connection, BOT_CONFIG_V10.size)
+                    server_config = ServerConfig(*BOT_CONFIG_V10.unpack(raw_config))
+                    if not server_config.supports_exact_planning:
+                        raise ConnectionError(
+                            "unsupported server geometry for exact aiming: "
+                            f"{server_config.battlefield_width:.3f}x{server_config.battlefield_height:.3f}, "
+                            f"player_radius={server_config.player_radius}, margin={server_config.margin}, "
+                            f"segment_steps={server_config.segment_steps}, max_segments={server_config.max_segments}, "
+                            f"shot_slots={server_config.shot_slots}"
+                        )
                 case other:
                     if other not in (168632382, 1701736294, 0x0A0D223E, 73790, 1634300500): raise ConnectionError(f"unknown server message type {other}")
 
             if deferred_send is not None:
+                continue
+            if round_boundary_pending:
                 continue
             now_m = time.monotonic()
             own_ring_slots = [slot if slot is None or slot[2] > now_m else None for slot in own_ring_slots]
@@ -1752,6 +1934,7 @@ def main() -> None:
                 args.remote_byte_rate,
                 args.dummy,
                 args.hidden_planner,
+                PROTOCOL_VERSION,
             )
         )
     except ConnectionError as error:
