@@ -12,7 +12,10 @@ import subprocess
 import tempfile
 from array import array
 from dataclasses import dataclass, field
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
+
+if TYPE_CHECKING:
+    from trajectory_fit import TrajectoryObservation
 
 ARENA_AREA = 2_000_000.0
 ARENA_ASPECT = 16.0 / 9.0
@@ -667,6 +670,11 @@ class GravityField:
     _cached_residuals_list: list[tuple[float, float, float, float, float, int]] | None = None
     _cached_residuals_samples: int = -1
     _cached_residuals_version: int = -1
+    _trajectory_observations: list[TrajectoryObservation] = field(default_factory=list)
+
+    @property
+    def trajectory_observations(self) -> tuple[TrajectoryObservation, ...]:
+        return tuple(self._trajectory_observations)
 
     # ── Physical planet model ────────────────────────────────────────────────
     def planet_tuple(self) -> tuple[tuple[float, float, float, float], ...]:
@@ -1587,6 +1595,11 @@ class GravityField:
         before = self.samples
         path_id = self.paths_seen
         self.paths_seen += 1
+        if angle is not None and speed is not None and 2 <= len(path) < 1999:
+            from trajectory_fit import TrajectoryObservation
+
+            self._trajectory_observations.append(TrajectoryObservation(path, angle, speed))
+            del self._trajectory_observations[:-32]
 
         # 1. Record non-terminal points in free_space (missile survived every point in path[:-1])
         if len(path) >= 2:
@@ -1909,6 +1922,29 @@ class GravityField:
                 self._merge_overlapping_clusters()
                 cluster_changed = True
 
+        if (
+            os.environ.get("NW_TRAJECTORY_FIT") == "1"
+            and self.paths_seen >= 12
+            and self.paths_seen % 12 == 0
+            and self.impact_clusters
+            and self._trajectory_observations
+            and self._cached_planets is None
+        ):
+            from trajectory_fit import PlanetFit, fit_planets_to_trajectories
+
+            initial = tuple(
+                PlanetFit(cluster.center_x, cluster.center_y, cluster.radius, cluster.mass)
+                for cluster in self.impact_clusters
+            )
+            fitted = fit_planets_to_trajectories(tuple(self._trajectory_observations), initial)
+            if fitted.final_loss < fitted.initial_loss:
+                for cluster, planet in zip(self.impact_clusters, fitted.planets, strict=True):
+                    cluster.center_x = planet.x
+                    cluster.center_y = planet.y
+                    cluster.radius = planet.radius
+                    cluster.mass = planet.mass
+                cluster_changed = True
+
         if cluster_changed or self.paths_seen <= 16 or self.paths_seen % 4 == 0:
             self._cached_planets = None
             self.planet_version += 1
@@ -1942,6 +1978,7 @@ class GravityField:
         self._cached_residuals_list = None
         self._cached_residuals_samples = -1
         self._cached_residuals_version = -1
+        self._trajectory_observations.clear()
         self.planet_version += 1
 
     def seed_known_planets(self, planets: tuple[_KnownPlanet, ...]) -> None:
@@ -1950,12 +1987,12 @@ class GravityField:
             PlanetRegion(
                 x=planet.x,
                 y=planet.y,
-                supporting_paths=1,
-                ray_intersections=1,
+                supporting_paths=4,
+                ray_intersections=6,
                 near_spawn=False,
                 mass=planet.mass,
                 radius=planet.radius,
-                hits=1,
+                hits=2,
             )
             for planet in planets
         )
