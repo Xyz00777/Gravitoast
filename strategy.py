@@ -111,6 +111,7 @@ class ShotTrajectory:
     speed: float
     timestep: float = 1.0
     max_frames: float | None = None
+    first_target_frame: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4801,7 +4802,7 @@ def _known_trajectory_score(
     dt = trajectory.timestep
     max_frames = trajectory.max_frames if trajectory.max_frames is not None else float(_planning_frames(trajectory))
 
-    if _FASTSIM is not None:
+    if _FASTSIM is not None and trajectory.first_target_frame is None:
         np = len(planets)
         D_NP = ctypes.c_double * max(1, np)
         px = D_NP(*(p.x for p in planets))
@@ -4908,7 +4909,9 @@ def _known_trajectory_score(
                         completed[i] = True
                         slingshots += 1
 
-        if slingshots < min_slingshots:
+        if trajectory.first_target_frame is not None and (step + 1) * dt <= trajectory.first_target_frame:
+            pass
+        elif slingshots < min_slingshots:
             for ex, ey in enemy_coords:
                 if seg_sq == 0.0:
                     d_sq = (nx - ex) ** 2 + (ny - ey) ** 2
@@ -4954,12 +4957,14 @@ def simulate_live_shot(
     planets: tuple[Planet, ...],
     enemies: tuple[Point, ...],
     collision_radii: tuple[float, ...] | None = None,
+    *,
+    after_frames: float | None = None,
 ) -> tuple[int, float, float]:
     """Predict one server-step shot, returning target index, miss distance and flight frames."""
     if not enemies:
         return -1, math.inf, 0.0
     collision = collision_radii if collision_radii is not None and len(collision_radii) == len(planets) else tuple(p.radius for p in planets)
-    if _FASTSIM is not None:
+    if _FASTSIM is not None and after_frames is None:
         np, ne = len(planets), len(enemies)
         D_NP, D_NE = ctypes.c_double * max(1, len(planets)), ctypes.c_double * len(enemies)
         px, py = D_NP(*(p.x for p in planets)), D_NP(*(p.y for p in planets))
@@ -4982,7 +4987,9 @@ def simulate_live_shot(
         Planet(planet.x, planet.y, radius, planet.mass)
         for planet, radius in zip(planets, collision, strict=True)
     )
-    miss, flight, target = _known_trajectory_score(ShotTrajectory(context, speed, 0.04, 1999.0), angle, collision_model)
+    horizon = 1999.0 if after_frames is None else min(1999.0, after_frames + 240.0)
+    trajectory = ShotTrajectory(context, speed, 0.04, horizon, after_frames)
+    miss, flight, target = _known_trajectory_score(trajectory, angle, collision_model)
     if miss >= 1e20 or miss > PLAYER_RADIUS or target < 0 or target >= len(enemies):
         return -1, math.inf, 0.0
     return target, miss, flight
