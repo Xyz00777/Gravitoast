@@ -1649,13 +1649,15 @@ class GravityField:
                         pre = path[-3]
                     dx, dy = end.x - pre.x, end.y - pre.y
                     dmag = math.hypot(dx, dy)
-                    if angle is not None and speed is not None:
+                    if dmag > 1e-6:
+                        vux, vuy = dx / dmag, dy / dmag
+                    elif angle is not None and speed is not None:
                         vux = math.cos(math.radians(angle))
                         vuy = -math.sin(math.radians(angle))
                     else:
-                        vux, vuy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (1.0, 0.0)
+                        vux, vuy = 1.0, 0.0
 
-                    ux, uy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (vux, vuy)
+                    ux, uy = vux, vuy
                     est_r = 28.0
                     est_cx = end.x + est_r * ux
                     est_cy = end.y + est_r * uy

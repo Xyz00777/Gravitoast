@@ -5,6 +5,17 @@ from gravity import AccelerationCell, GravityField, ImpactCluster, Point, Planet
 
 
 class GravityInferenceFixTests(unittest.TestCase):
+    def test_bent_path_impact_merges_with_known_planet(self) -> None:
+        field = GravityField()
+        contact = Point(470.0, 500.0)
+        cluster = ImpactCluster(500.0, 500.0, 30.0, 2700.0, contacts=[contact] * 8, hits=8)
+        field.impact_clusters.append(cluster)
+
+        with patch.object(GravityField, "_merge_overlapping_clusters"):
+            field.observe_path((Point(440.0, 490.0), Point(460.0, 500.0), contact), angle=180.0, speed=20.0)
+
+        self.assertEqual(cluster.hits, 9)
+
     def test_weak_inferred_regions_do_not_become_full_size_obstacles(self):
         field = GravityField()
         region = PlanetRegion(500.0, 500.0, 1, 1, False, radius=30.0, hits=0)
