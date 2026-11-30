@@ -121,6 +121,8 @@ class ShotPlan:
     target: Point
     slingshots: int = 0
     flight_frames: float = 0.0
+    exact_planets: tuple[Planet, ...] | None = None
+    exact_collision_radii: tuple[float, ...] | None = None
 
 
 # ── Optional C Batch Trajectory Accelerator (via standard library ctypes) ────
@@ -2789,6 +2791,23 @@ void eval_hidden_batch(
                     c *= 0.70;
                 }
             }
+            if (!hit_obs) {
+                for (int p = 0; p < n_planets; ++p) {
+                    double d_planet_sq;
+                    if (seg_sq == 0.0) {
+                        d_planet_sq = (nx-l_px[p])*(nx-l_px[p]) + (ny-l_py[p])*(ny-l_py[p]);
+                    } else {
+                        d_planet_sq = closest_segment_sq(x, y, sdx, sdy, seg_sq, l_px[p], l_py[p], NULL, NULL);
+                    }
+                    if (d_planet_sq <= l_pr_sq[p]) {
+                        double src_to_planet = (ox-l_px[p])*(ox-l_px[p]) + (oy-l_py[p])*(oy-l_py[p]);
+                        if (src_to_planet > l_pr_sq[p] + 0.5 || d_planet_sq < src_to_planet - 4.0) {
+                            hit_obs = 1;
+                            break;
+                        }
+                    }
+                }
+            }
             if (hit_obs) {
                 double passed_dot = (nx - ex[best_target]) * vx + (ny - ey[best_target]) * vy;
                 if (best_sq <= 16.0 && best_slingshots >= min_slingshots) break;
@@ -3748,6 +3767,18 @@ def _trajectory_score(
             if d_obs_sq <= (oradius + 3.0) ** 2:
                 c *= 0.70
 
+        for cx, cy, r_sq, _ in planets:
+            if seg_len_sq == 0.0:
+                d_planet_sq = (nx - cx) ** 2 + (ny - cy) ** 2
+            else:
+                u = ((cx - x) * dx + (cy - y) * dy) / seg_len_sq
+                frac = 0.0 if u <= 0.0 else (1.0 if u >= 1.0 else u)
+                d_planet_sq = (x + frac * dx - cx) ** 2 + (y + frac * dy - cy) ** 2
+            if d_planet_sq <= r_sq:
+                src_to_planet = (origin_x - cx) ** 2 + (origin_y - cy) ** 2
+                if src_to_planet > r_sq + 0.5 or d_planet_sq < src_to_planet - 4.0:
+                    return math.inf, 0.0, step + 1, target_index, min_planet_clearance
+
         for i, (cx, cy, r_sq, m) in enumerate(planets):
             if completed[i]:
                 continue
@@ -4080,6 +4111,8 @@ def choose_hidden_shot(
                     selected_plan.target,
                     selected_plan.slingshots,
                     selected_plan.flight_frames,
+                    detected_planets,
+                    col_radii,
                 )
     planets_tuple = gravity.planet_tuple()
     if gravity.paths_seen == 0 and not obstacles:

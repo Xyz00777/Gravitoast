@@ -7,11 +7,24 @@ from enum import StrEnum, unique
 
 from aim_feedback import ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS, SECANT_MAX_STEP, ShotKey, ShotOutcome
 from gravity import GravityField, Point
-from strategy import PLAYER_RADIUS, ShotPlan, _single_target_eval, _wire_angle_4dp
+from strategy import (
+    ARENA_MARGIN,
+    BATTLEFIELD_H,
+    BATTLEFIELD_W,
+    PLAYER_RADIUS,
+    AimContext,
+    Planet,
+    ShotPlan,
+    ShotTrajectory,
+    _known_trajectory_score,
+    _single_target_eval,
+    _wire_angle_4dp,
+    count_path_slingshots,
+)
 
 WIRE_DT = 0.04
-ORDINARY_HORIZON_FRAMES = 600
-CONSTRAINED_HORIZON_FRAMES = 1100
+ORDINARY_HORIZON_FRAMES = 1998
+CONSTRAINED_HORIZON_FRAMES = 1998
 
 
 @unique
@@ -41,6 +54,7 @@ class WireEvaluation:
     signed_miss: float
     miss: float
     confidence: float
+    target_matches: bool = False
 
     @property
     def measurable(self) -> bool:
@@ -48,7 +62,7 @@ class WireEvaluation:
 
     @property
     def hit(self) -> bool:
-        return self.measurable and self.miss <= PLAYER_RADIUS
+        return self.measurable and self.target_matches and self.miss <= PLAYER_RADIUS
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +70,7 @@ class WirePlanChoice:
     plan: ShotPlan
     reason: WireChoiceReason
     evaluations: tuple[WireEvaluation, ...]
+    verified_hit: bool = False
 
 
 def wire_angle(angle: float) -> float:
@@ -64,6 +79,55 @@ def wire_angle(angle: float) -> float:
 
 def _finite(value: float) -> float:
     return value if math.isfinite(value) else math.inf
+
+
+def _evaluate_wire_plan(plan: ShotPlan, context: WireValidationContext, horizon_frames: int) -> WireEvaluation:
+    angle = wire_angle(plan.angle)
+    expected_index = next(
+        (index for index, enemy in enumerate(context.enemies) if enemy == (plan.target.x, plan.target.y)),
+        -1,
+    )
+    if plan.exact_planets is not None:
+        radii = (
+            plan.exact_collision_radii
+            if plan.exact_collision_radii is not None and len(plan.exact_collision_radii) == len(plan.exact_planets)
+            else tuple(planet.radius for planet in plan.exact_planets)
+        )
+        model = tuple(
+            Planet(planet.x, planet.y, radii[index], planet.mass)
+            for index, planet in enumerate(plan.exact_planets)
+        )
+        enemies = tuple(Point(x, y) for x, y in context.enemies)
+        trajectory = ShotTrajectory(
+            AimContext(context.origin, enemies, 0, context.min_slingshots),
+            plan.speed,
+            WIRE_DT,
+            float(horizon_frames),
+        )
+        miss, flight, actual_index = _known_trajectory_score(trajectory, angle, model)
+        return WireEvaluation(angle, miss, miss, 1.0, actual_index == expected_index)
+
+    wire_margin = 2.0 if context.min_slingshots > 0 else 4.0
+    obstacle_data = tuple(
+        (x, y, radius, radius * radius)
+        for x, y, raw_radius in context.obstacles
+        for radius in (raw_radius + wire_margin,)
+    )
+    signed_miss, miss, confidence, _flight, actual_index = _single_target_eval(
+        context.origin.x,
+        context.origin.y,
+        plan.target.x,
+        plan.target.y,
+        plan.speed,
+        angle,
+        WIRE_DT,
+        round(horizon_frames / WIRE_DT),
+        context.gravity,
+        obstacle_data,
+        context.min_slingshots,
+        context.enemies,
+    )
+    return WireEvaluation(angle, signed_miss, miss, confidence, actual_index == expected_index)
 
 
 def validate_hidden_wire_plan(
@@ -103,27 +167,20 @@ def validate_hidden_wire_plan(
             cap_frames,
             max(120, math.ceil(2.5 * distance / speed + 60), math.ceil(plan.flight_frames + 25)),
         )
-        wire_margin = 2.0 if context.min_slingshots > 0 else 4.0
-        obstacle_data = tuple(
-            (x, y, radius, radius * radius)
-            for x, y, raw_radius in context.obstacles
-            for radius in (raw_radius + wire_margin,)
+        outcomes[candidate] = _evaluate_wire_plan(
+            ShotPlan(
+                angle,
+                speed,
+                plan.learned_field,
+                target,
+                plan.slingshots,
+                plan.flight_frames,
+                plan.exact_planets,
+                plan.exact_collision_radii,
+            ),
+            context,
+            horizon_frames,
         )
-        signed_miss, miss, confidence, _flight_time, _actual_index = _single_target_eval(
-            origin_x,
-            origin_y,
-            target.x,
-            target.y,
-            speed,
-            angle,
-            WIRE_DT,
-            round(horizon_frames / WIRE_DT),
-            context.gravity,
-            obstacle_data,
-            context.min_slingshots,
-            context.enemies,
-        )
-        outcomes[candidate] = WireEvaluation(angle, signed_miss, miss, confidence)
 
     original_key = (
         _finite(wire_angle(original.angle)), _finite(original.speed), _finite(original.target.x), _finite(original.target.y)
@@ -134,10 +191,12 @@ def validate_hidden_wire_plan(
     original_result = outcomes[original_key]
     corrected_result = outcomes[corrected_key]
     if not corrected_result.measurable:
-        chosen, reason = (original, WireChoiceReason.CORRECTED_UNMEASURABLE) if original_result.measurable else (
-            corrected,
-            WireChoiceReason.BOTH_UNMEASURABLE,
-        )
+        if original_result.measurable:
+            chosen, reason = original, WireChoiceReason.CORRECTED_UNMEASURABLE
+            verified_hit = original_result.hit
+        else:
+            chosen, reason = corrected, WireChoiceReason.BOTH_UNMEASURABLE
+            verified_hit = False
     elif original_result.hit and not corrected_result.hit:
         observed = next((
             outcome for outcome in reversed(context.observations)
@@ -157,13 +216,15 @@ def validate_hidden_wire_plan(
             and (corrected_result.miss <= observed.distance + 4.0 or original_result.confidence < 0.75)
         ):
             chosen, reason = corrected, WireChoiceReason.OBSERVED_MISS_RETRY
+            verified_hit = corrected_result.hit
         else:
             chosen, reason = original, WireChoiceReason.ORIGINAL_HIT_PRESERVED
+            verified_hit = original_result.hit
     else:
         chosen, reason = corrected, WireChoiceReason.CORRECTED_ELIGIBLE
+        verified_hit = corrected_result.hit
     evaluations = [outcomes[candidate] for candidate in unique_candidates]
     if not any(outcomes[key].hit for key in (original_key, corrected_key)) and alternate_plans:
-        wire_margin = 2.0 if context.min_slingshots > 0 else 4.0
         for alternate in alternate_plans[:4]:
             angle = _finite(wire_angle(alternate.angle))
             speed = _finite(alternate.speed)
@@ -183,27 +244,101 @@ def validate_hidden_wire_plan(
                 cap_frames,
                 max(120, math.ceil(2.5 * distance / speed + 60), math.ceil(alternate.flight_frames + 25)),
             )
-            obstacle_data = tuple(
-                (x, y, radius, radius * radius)
-                for x, y, raw_radius in context.obstacles
-                for radius in (raw_radius + wire_margin,)
+            evaluation = _evaluate_wire_plan(
+                ShotPlan(
+                    angle,
+                    speed,
+                    alternate.learned_field,
+                    alternate.target,
+                    alternate.slingshots,
+                    alternate.flight_frames,
+                    alternate.exact_planets,
+                    alternate.exact_collision_radii,
+                ),
+                context,
+                horizon_frames,
             )
-            signed_miss, miss, confidence, flight_time, _actual_index = _single_target_eval(
-                origin_x, origin_y, target_x, target_y, speed, angle, WIRE_DT,
-                round(horizon_frames / WIRE_DT), context.gravity, obstacle_data,
-                context.min_slingshots, context.enemies,
-            )
-            evaluation = WireEvaluation(angle, signed_miss, miss, confidence)
             evaluations.append(evaluation)
             if evaluation.hit:
                 chosen, reason = alternate, WireChoiceReason.ALTERNATE_WIRE_HIT
+                verified_hit = True
                 break
         else:
             reason = WireChoiceReason.ALTERNATES_NO_WIRE_HIT
     canonical = ShotPlan(
-        _finite(wire_angle(chosen.angle)), chosen.speed, chosen.learned_field, chosen.target, chosen.slingshots, chosen.flight_frames
+        _finite(wire_angle(chosen.angle)),
+        chosen.speed,
+        chosen.learned_field,
+        chosen.target,
+        chosen.slingshots,
+        chosen.flight_frames,
+        chosen.exact_planets,
+        chosen.exact_collision_radii,
     )
-    return WirePlanChoice(canonical, reason, tuple(evaluations))
+    return WirePlanChoice(canonical, reason, tuple(evaluations), verified_hit)
+
+
+def _hidden_shot_path(plan: ShotPlan, context: WireValidationContext) -> tuple[Point, ...]:
+    if not math.isfinite(plan.angle) or not math.isfinite(plan.speed) or plan.speed <= 0.0:
+        return ()
+    radians = math.radians(wire_angle(plan.angle))
+    x, y = context.origin.x, context.origin.y
+    vx, vy = plan.speed * math.cos(radians), -plan.speed * math.sin(radians)
+    ax, ay, _confidence = context.gravity.acceleration_at_xy(x, y)
+    path = [Point(x, y)]
+    left_source = False
+    for _step in range(round(CONSTRAINED_HORIZON_FRAMES / WIRE_DT)):
+        dt_half = WIRE_DT / 2.0
+        nx = x + vx * WIRE_DT + ax * dt_half * WIRE_DT
+        ny = y + vy * WIRE_DT + ay * dt_half * WIRE_DT
+        if (
+            nx < -ARENA_MARGIN
+            or nx > BATTLEFIELD_W + ARENA_MARGIN
+            or ny < -ARENA_MARGIN
+            or ny > BATTLEFIELD_H + ARENA_MARGIN
+        ):
+            break
+        path.append(Point(nx, ny))
+        if any((nx - ox) ** 2 + (ny - oy) ** 2 <= (radius + 2.0) ** 2 for ox, oy, radius in context.obstacles):
+            break
+        nax, nay, _confidence = context.gravity.acceleration_at_xy(nx, ny)
+        vx += (ax + nax) * dt_half
+        vy += (ay + nay) * dt_half
+        x, y, ax, ay = nx, ny, nax, nay
+        source_distance_sq = (x - context.origin.x) ** 2 + (y - context.origin.y) ** 2
+        if left_source and source_distance_sq <= PLAYER_RADIUS**2:
+            break
+        left_source |= source_distance_sq > 25.0
+    return tuple(path)
+
+
+def constrained_hidden_shot_safe(plan: ShotPlan, context: WireValidationContext) -> bool:
+    if context.min_slingshots <= 0:
+        return True
+    path = _hidden_shot_path(plan, context)
+    if not path:
+        return False
+    hit_radius_sq = (PLAYER_RADIUS + 0.8) ** 2
+    for index in range(1, len(path)):
+        start, end = path[index - 1], path[index]
+        dx, dy = end.x - start.x, end.y - start.y
+        segment_sq = dx * dx + dy * dy
+        for enemy_x, enemy_y in context.enemies:
+            if segment_sq:
+                projection = ((enemy_x - start.x) * dx + (enemy_y - start.y) * dy) / segment_sq
+                fraction = min(1.0, max(0.0, projection))
+                closest_x, closest_y = start.x + fraction * dx, start.y + fraction * dy
+            else:
+                closest_x, closest_y = start.x, start.y
+            if (closest_x - enemy_x) ** 2 + (closest_y - enemy_y) ** 2 <= hit_radius_sq:
+                hit_path = path[: index + 1]
+                count = count_path_slingshots(
+                    hit_path,
+                    context.gravity.planet_tuple(),
+                    Point(enemy_x, enemy_y),
+                )
+                return count >= context.min_slingshots
+    return True
 
 
 def retry_hidden_route(original: ShotPlan, context: WireValidationContext) -> WirePlanChoice | None:
@@ -231,12 +366,18 @@ def retry_hidden_route(original: ShotPlan, context: WireValidationContext) -> Wi
                 for x, y, raw_radius in context.obstacles
                 for radius in (raw_radius + 4.0,)
             )
-            signed_miss, miss, confidence, flight_frames, _actual_index = _single_target_eval(
+            signed_miss, miss, confidence, flight_frames, actual_index = _single_target_eval(
                 origin_x, origin_y, target_x, target_y, speed, angle, WIRE_DT,
                 round(horizon_frames / WIRE_DT), context.gravity, obstacle_data, 0, context.enemies,
             )
-            evaluation = WireEvaluation(angle, signed_miss, miss, confidence)
+            expected_index = next(
+                (index for index, enemy in enumerate(context.enemies) if enemy == (target_x, target_y)),
+                -1,
+            )
+            evaluation = WireEvaluation(
+                angle, signed_miss, miss, confidence, actual_index == expected_index
+            )
             if evaluation.hit:
                 plan = ShotPlan(angle, speed, False, Point(target_x, target_y), 0, flight_frames)
-                return WirePlanChoice(plan, WireChoiceReason.ALTERNATE_WIRE_HIT, (evaluation,))
+                return WirePlanChoice(plan, WireChoiceReason.ALTERNATE_WIRE_HIT, (evaluation,), True)
     return None
