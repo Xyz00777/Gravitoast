@@ -4,19 +4,49 @@ import math
 import unittest
 from unittest.mock import patch
 
-from server_reference import Launch, Scene, Vec, simulate
-from server_reference import Planet as ReferencePlanet
-
 from gravity import GravityField, ImpactCluster, Point
+from tests.server_reference import Launch, Scene, Vec, simulate
+from tests.server_reference import Planet as ReferencePlanet
 from trajectory_fit import (
     FitResult,
     PlanetFit,
     TrajectoryObservation,
+    _fit_window,
+    _window_loss,
     fit_planets_to_trajectories,
 )
 
 
 class TrajectoryFitTests(unittest.TestCase):
+    def test_long_trace_uses_late_curvature_instead_of_launch_prefix(self) -> None:
+        path = tuple(Point(float(i), float(max(0, i - 110) ** 2)) for i in range(128))
+        window = _fit_window(TrajectoryObservation(path, 0.0, 1.0))
+
+        self.assertGreater(window.focus.x, 110.0)
+        self.assertGreater(window.path[-1].x, 110.0)
+
+    def test_fractional_terminal_is_not_a_full_frame_sample(self) -> None:
+        path = (Point(0.0, 0.0), Point(10.0, 0.0), Point(20.0, 0.0), Point(21.0, 0.0))
+        observation = TrajectoryObservation(path, 0.0, 10.0, terminal_sample=True)
+
+        self.assertAlmostEqual(_window_loss(_fit_window(observation), ()), 0.0)
+
+    def test_rejects_fit_that_hurts_newest_independent_trace(self) -> None:
+        initial = PlanetFit(200.0, 0.0, 30.0, 2_700.0)
+        training_planet = ReferencePlanet(Vec(212.0, 0.0), 30.0, 2_700.0)
+        held_out_planet = ReferencePlanet(Vec(initial.x, initial.y), initial.radius, initial.mass)
+        observations: list[TrajectoryObservation] = []
+        for y, planet in ((15.0, training_planet), (35.0, training_planet), (55.0, held_out_planet)):
+            trace = simulate(
+                Launch(Vec(-100.0, y), 0.0, 10.0),
+                Scene((planet,), (), Vec(2_000.0, 2_000.0), 500.0),
+            )
+            observations.append(TrajectoryObservation(tuple(Point(p.x, p.y) for p in trace.points[:21]), 0.0, 10.0))
+
+        result = fit_planets_to_trajectories(tuple(observations), (initial,))
+
+        self.assertEqual(result.planets, (initial,))
+
     def test_position_fit_improves_perturbed_planet_model(self) -> None:
         # Given a server-generated curved path and a perturbed planet, When fitting positions, Then the model moves closer with lower loss.
         true_planet = ReferencePlanet(Vec(200.0, 0.0), 30.0, 2_700.0)
@@ -39,7 +69,6 @@ class TrajectoryFitTests(unittest.TestCase):
         self.assertAlmostEqual(fitted.mass, fitted.radius**3 / 10.0)
 
     def test_gravity_field_applies_periodic_fit_and_clears_observations(self) -> None:
-        # Given twelve completed traces and an impact cluster, When the periodic fit runs, Then its model is applied and reset clears trace history.
         field = GravityField()
         field.impact_clusters.append(ImpactCluster(100.0, 100.0, 30.0, 2_700.0, hits=2))
         observation = TrajectoryObservation(
@@ -50,10 +79,10 @@ class TrajectoryFitTests(unittest.TestCase):
         fitted = PlanetFit(112.0, 100.0, 30.0, 2_700.0)
 
         with (
-            patch.dict("os.environ", {"NW_TRAJECTORY_FIT": "1"}),
+            patch.dict("os.environ", {}, clear=True),
             patch("trajectory_fit.fit_planets_to_trajectories", return_value=FitResult((fitted,), 5.0, 2.0, 1)) as fit,
         ):
-            for _ in range(12):
+            for _ in range(4):
                 field.observe_path(observation.path, (), observation.angle, observation.speed)
 
         self.assertEqual(fit.call_count, 1)
@@ -61,8 +90,7 @@ class TrajectoryFitTests(unittest.TestCase):
         field.clear()
         self.assertEqual(field.trajectory_observations, ())
 
-    def test_trajectory_fit_is_disabled_by_default(self) -> None:
-        # Given no opt-in flag, When twelve traces arrive, Then the fitter is not called.
+    def test_trajectory_fit_waits_for_four_completed_paths(self) -> None:
         field = GravityField()
         field.impact_clusters.append(ImpactCluster(100.0, 100.0, 30.0, 2_700.0, hits=2))
         path = (Point(-100.0, 0.0), Point(-99.0, 0.0), Point(-98.0, 0.0), Point(-97.0, 0.0))
@@ -71,7 +99,7 @@ class TrajectoryFitTests(unittest.TestCase):
             patch.dict("os.environ", {}, clear=True),
             patch("trajectory_fit.fit_planets_to_trajectories") as fit,
         ):
-            for _ in range(12):
+            for _ in range(3):
                 field.observe_path(path, (), 0.0, 10.0)
 
         fit.assert_not_called()

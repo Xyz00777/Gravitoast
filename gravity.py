@@ -1598,7 +1598,7 @@ class GravityField:
         if angle is not None and speed is not None and 2 <= len(path) < 1999:
             from trajectory_fit import TrajectoryObservation
 
-            self._trajectory_observations.append(TrajectoryObservation(path, angle, speed))
+            self._trajectory_observations.append(TrajectoryObservation(path, angle, speed, terminal_sample=True))
             del self._trajectory_observations[:-32]
 
         # 1. Record non-terminal points in free_space (missile survived every point in path[:-1])
@@ -1655,7 +1655,7 @@ class GravityField:
                     else:
                         vux, vuy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (1.0, 0.0)
 
-                    ux, uy = (-dx / dmag, -dy / dmag) if dmag > 1e-6 else (vux, vuy)
+                    ux, uy = (dx / dmag, dy / dmag) if dmag > 1e-6 else (vux, vuy)
                     est_r = 28.0
                     est_cx = end.x + est_r * ux
                     est_cy = end.y + est_r * uy
@@ -1923,12 +1923,9 @@ class GravityField:
                 cluster_changed = True
 
         if (
-            os.environ.get("NW_TRAJECTORY_FIT") == "1"
-            and self.paths_seen >= 12
-            and self.paths_seen % 12 == 0
+            self.paths_seen % 8 == 4
             and self.impact_clusters
-            and self._trajectory_observations
-            and self._cached_planets is None
+            and len(self._trajectory_observations) >= 4
         ):
             from trajectory_fit import PlanetFit, fit_planets_to_trajectories
 
@@ -1943,6 +1940,8 @@ class GravityField:
                     cluster.center_y = planet.y
                     cluster.radius = planet.radius
                     cluster.mass = planet.mass
+                self.acceleration_cache.clear()
+                self.residual_cache.clear()
                 cluster_changed = True
 
         if cluster_changed or self.paths_seen <= 16 or self.paths_seen % 4 == 0:

@@ -28,7 +28,8 @@ class GravityInferenceFixTests(unittest.TestCase):
         center_dy = cluster.center_y - path[-1].y
         incoming_dx = path[-1].x - path[-2].x
         incoming_dy = path[-1].y - path[-2].y
-        self.assertLess(center_dx * incoming_dx + center_dy * incoming_dy, 0.0)
+        self.assertGreater(center_dx * incoming_dx + center_dy * incoming_dy, 0.0)
+        self.assertGreater(center_dy, center_dx)
 
     def test_ray_votes_require_distinct_path_pairs(self):
         field = GravityField()
