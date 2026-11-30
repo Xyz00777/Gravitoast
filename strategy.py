@@ -4978,7 +4978,11 @@ def simulate_live_shot(
             return -1, math.inf, 0.0
         return r.target_index, r.miss, r.flight_frames
     context = AimContext(Point(ox, oy), enemies, 0, 0)
-    miss, flight, target = _known_trajectory_score(ShotTrajectory(context, speed, 0.04, 1999.0), angle, planets)
+    collision_model = tuple(
+        Planet(planet.x, planet.y, radius, planet.mass)
+        for planet, radius in zip(planets, collision, strict=True)
+    )
+    miss, flight, target = _known_trajectory_score(ShotTrajectory(context, speed, 0.04, 1999.0), angle, collision_model)
     if miss >= 1e20 or miss > PLAYER_RADIUS or target < 0 or target >= len(enemies):
         return -1, math.inf, 0.0
     return target, miss, flight

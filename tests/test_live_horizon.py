@@ -8,6 +8,17 @@ from gravity import Point
 
 
 class TestLiveHorizon(unittest.TestCase):
+    def test_python_backend_honors_expanded_collision_radius(self) -> None:
+        with patch.object(strategy, "_FASTSIM", None):
+            result = strategy.simulate_live_shot(
+                0.0, 0.0, 0.0, 10.0,
+                (strategy.Planet(50.0, 10.0, 5.0, 0.001),),
+                (Point(100.0, 0.0),),
+                (15.0,),
+            )
+
+        self.assertEqual(result[0], -1)
+
     def test_horizon_converts_frames_to_substeps(self) -> None:
         self.assertEqual(1999.0 / 0.04, 49975.0)
 
