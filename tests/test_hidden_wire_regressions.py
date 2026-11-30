@@ -37,10 +37,11 @@ class HiddenWireRegressionTests(unittest.TestCase):
                 self.assertEqual(choose_hidden.call_count, 1)
                 self.assertEqual(choose_hidden.call_args.kwargs["alternate_plans"] is not None, enabled)
 
-    def test_live_bot_defers_unverified_learned_plan(self) -> None:
+    def test_live_bot_explores_instead_of_stalling_on_unverified_learned_plan(self) -> None:
         harness = ProtocolHarness(self)
         target = Point(100.0, 0.0)
         plan = ShotPlan(0.0, 20.0, True, target, 0, 5.0)
+        exploratory = ShotPlan(12.0, 10.0, False, target)
         choice = hidden_wire.WirePlanChoice(
             plan, hidden_wire.WireChoiceReason.BOTH_UNMEASURABLE, (),
         )
@@ -49,12 +50,10 @@ class HiddenWireRegressionTests(unittest.TestCase):
             patch.object(bot, "choose_hidden_shot", return_value=plan),
             patch.object(AimFeedback, "correct", return_value=plan),
             patch.object(bot, "validate_hidden_wire_plan", return_value=choice),
+            patch.object(bot, "_exploration_shot", return_value=exploratory),
         ):
             harness.send(packet(1, 1) + position(1, 0.0, 0.0) + position(2, target.x, target.y))
-            self.assertEqual(harness._read_line(), b"u\n")
-            harness.send(packet(8, 1, struct.pack("<d", 100.0)))
-            harness.peer.settimeout(0.5)
-            self.assertEqual(harness._read_line(), b"u\n")
+            self.assertEqual(harness.wait_shot(), (12.0, 10.0))
 
     def test_constrained_exploration_is_not_blocked_by_verification_gate(self) -> None:
         # Given an explicitly exploratory constrained plan, When it is not a verified hit, Then the bot still fires it to learn.

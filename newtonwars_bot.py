@@ -1394,11 +1394,7 @@ def run(options: Options) -> None:
                                             choice = retry
                                     plan = choice.plan
                                     used_exploration_fallback = False
-                                    if (
-                                        plan.learned_field
-                                        and not choice.verified_hit
-                                        and pending_context.min_slingshots > 0
-                                    ):
+                                    if plan.learned_field and not choice.verified_hit:
                                         exploration_speeds = affordable_speed_tiers(
                                             energy,
                                             min_slingshots=pending_context.min_slingshots,
@@ -1432,7 +1428,7 @@ def run(options: Options) -> None:
                                         energy_retry_at = time.monotonic() + (0.2 if loopback else 0.75)
                                         continue
                                     choice_reason = (
-                                        "constrained_exploration_after_unverified"
+                                        "exploration_after_unverified"
                                         if used_exploration_fallback
                                         else choice.reason.value
                                     )
