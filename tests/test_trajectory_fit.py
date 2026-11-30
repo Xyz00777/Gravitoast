@@ -18,6 +18,22 @@ from trajectory_fit import (
 
 
 class TrajectoryFitTests(unittest.TestCase):
+    def test_fit_resolves_center_shift_smaller_than_coarse_search_step(self) -> None:
+        true_planet = ReferencePlanet(Vec(206.0, 50.0), 30.0, 2_700.0)
+        scene = Scene((true_planet,), (), Vec(2_000.0, 2_000.0), 500.0)
+        observations = tuple(
+            TrajectoryObservation(
+                tuple(Point(p.x, p.y) for p in simulate(Launch(Vec(0.0, y), 0.0, 10.0), scene).points[:21]),
+                0.0,
+                10.0,
+            )
+            for y in (5.0, 95.0, 110.0)
+        )
+
+        result = fit_planets_to_trajectories(observations, (PlanetFit(200.0, 50.0, 30.0, 2_700.0),))
+
+        self.assertLess(math.hypot(result.planets[0].x - 206.0, result.planets[0].y - 50.0), 1.0)
+
     def test_long_trace_uses_late_curvature_instead_of_launch_prefix(self) -> None:
         path = tuple(Point(float(i), float(max(0, i - 110) ** 2)) for i in range(128))
         window = _fit_window(TrajectoryObservation(path, 0.0, 1.0))
@@ -49,9 +65,9 @@ class TrajectoryFitTests(unittest.TestCase):
 
     def test_position_fit_improves_perturbed_planet_model(self) -> None:
         # Given a server-generated curved path and a perturbed planet, When fitting positions, Then the model moves closer with lower loss.
-        true_planet = ReferencePlanet(Vec(200.0, 0.0), 30.0, 2_700.0)
+        true_planet = ReferencePlanet(Vec(200.0, 100.0), 30.0, 2_700.0)
         trace = simulate(
-            Launch(Vec(-200.0, 0.0), 20.0, 10.0),
+            Launch(Vec(-200.0, 100.0), 20.0, 10.0),
             Scene((true_planet,), (), Vec(2_000.0, 2_000.0), 500.0),
         )
         observation = TrajectoryObservation(
@@ -59,13 +75,13 @@ class TrajectoryFitTests(unittest.TestCase):
             20.0,
             10.0,
         )
-        initial = PlanetFit(188.0, 7.0, 30.0, 2_700.0)
+        initial = PlanetFit(188.0, 107.0, 30.0, 2_700.0)
 
         result = fit_planets_to_trajectories((observation,), (initial,))
 
         self.assertLess(result.final_loss, result.initial_loss * 0.98)
         fitted = result.planets[0]
-        self.assertLess(math.hypot(fitted.x - 200.0, fitted.y), math.hypot(initial.x - 200.0, initial.y))
+        self.assertLess(math.hypot(fitted.x - 200.0, fitted.y - 100.0), math.hypot(initial.x - 200.0, initial.y - 100.0))
         self.assertAlmostEqual(fitted.mass, fitted.radius**3 / 10.0)
 
     def test_gravity_field_applies_periodic_fit_and_clears_observations(self) -> None:

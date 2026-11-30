@@ -121,7 +121,7 @@ def _model_loss(windows: tuple[FitWindow, ...], planets: tuple[PlanetFit, ...]) 
     return math.fsum(_window_loss(window, planets) for window in windows) / len(windows)
 
 
-def _variants(planet: PlanetFit) -> tuple[PlanetFit, ...]:
+def _variants(planet: PlanetFit, scale: float) -> tuple[PlanetFit, ...]:
     variants = [planet]
     for dx, dy, radius_delta in (
         (-12.0, 0.0, 0.0), (12.0, 0.0, 0.0),
@@ -132,9 +132,9 @@ def _variants(planet: PlanetFit) -> tuple[PlanetFit, ...]:
         (4.0, -12.0, 0.0), (4.0, 12.0, 0.0),
         (0.0, 0.0, -3.0), (0.0, 0.0, 3.0),
     ):
-        x = min(_BATTLEFIELD_W, max(0.0, planet.x + dx))
-        y = min(_BATTLEFIELD_H, max(0.0, planet.y + dy))
-        radius = min(40.0, max(20.0, planet.radius + radius_delta))
+        radius = min(40.0, max(20.0, planet.radius + radius_delta * scale))
+        x = min(_BATTLEFIELD_W - radius, max(radius, planet.x + dx * scale))
+        y = min(_BATTLEFIELD_H - radius, max(radius, planet.y + dy * scale))
         variants.append(PlanetFit(x, y, radius, radius**3 / 10.0))
     return tuple(variants)
 
@@ -165,13 +165,13 @@ def fit_planets_to_trajectories(
     fitted = list(planets)
     initial_loss = _model_loss(selected, planets)
     evaluations = 1
-    for _ in range(2):
+    for scale in (1.0, 1.0, 0.5):
         for index, _planet in sorted(enumerate(planets), key=lambda item: item[1].mass, reverse=True)[:_MAX_FITTED_PLANETS]:
             current = fitted[index]
             best = current
             best_loss = _model_loss(selected, tuple(fitted))
             evaluations += 1
-            for candidate in _variants(current)[1:]:
+            for candidate in _variants(current, scale)[1:]:
                 candidate_planets = (*fitted[:index], candidate, *fitted[index + 1:])
                 candidate_loss = _model_loss(selected, candidate_planets)
                 evaluations += 1
