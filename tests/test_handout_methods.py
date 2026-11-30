@@ -15,7 +15,8 @@ from handout_methods import (
     handout_mode,
     reverse_trace_candidates,
 )
-from strategy import AimContext, ShotPlan
+from server_reference import Launch, Planet as ReferencePlanet, Scene, Vec, simulate
+from strategy import AimContext, Planet, ShotPlan
 
 
 class FakeAimFeedback(AimFeedback):
@@ -72,6 +73,36 @@ class HandoutMethodTests(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         self.assertAlmostEqual(candidates[0].angle, 180.0)
         self.assertAlmostEqual(candidates[0].speed, 1.0)
+
+    def test_reverse_trace_reverses_vertical_screen_velocity(self) -> None:
+        # Given a downward trace through the bot, When reversed, Then the shot heads upward toward the original shooter.
+        path = tuple(Point(0.0, float(index)) for index in range(10))
+        arc = ExternalArc(2, Point(0, 0), 270.0, 1.0, path, 100.0)
+        context = AimContext(Point(0, 5), (Point(0, 0), Point(50, 0)), 1)
+
+        candidates = reverse_trace_candidates(ReverseInput(context, (arc,), ((2, Point(0, 0)),), 1, 10.0, ()))
+
+        self.assertEqual(len(candidates), 1)
+        self.assertAlmostEqual(candidates[0].angle, 90.0)
+
+    def test_reverse_trace_counts_slingshots_on_reversed_prefix(self) -> None:
+        # Given a curved trace reaching the bot, When one slingshot is required, Then the reversed segment retains its valid flyby.
+        trace = simulate(
+            Launch(Vec(400.0, 500.0), 20.0, 10.0),
+            Scene((ReferencePlanet(Vec(500.0, 500.0), 20.0, 1_000.0),),
+                  (Vec(100.0, 500.0),), Vec(2_000.0, 2_000.0), 5_000.0),
+        )
+        path = tuple(Point(point.x, point.y) for point in trace.points)
+        arc = ExternalArc(2, path[0], 20.0, 10.0, path, 100.0)
+        context = AimContext(path[10], (path[0],), 1, 1)
+        planets = (Planet(500.0, 500.0, 20.0, 1_000.0),)
+        data = ReverseInput(context, (arc,), ((2, path[0]),), 1, 50.0, planets)
+
+        candidates = reverse_trace_candidates(data)
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].slingshots, 1)
+        self.assertEqual(candidates[0].target, path[0])
 
     def test_reverse_trace_rejects_capped_paths(self) -> None:
         # Given a server trace at the cap, When candidates are computed, Then it is not used.

@@ -113,7 +113,8 @@ def reverse_trace_candidates(data: ReverseInput) -> tuple[ShotPlan, ...]:
             continue
         if reverse_speed + ENERGY_RESERVE > data.energy:
             continue
-        slingshots = count_path_slingshots(arc.path, data.planets, arc.origin) if data.planets else 0
+        reversed_path = tuple(reversed(arc.path[: closest_index + 1]))
+        slingshots = count_path_slingshots(reversed_path, data.planets, arc.origin) if data.planets else 0
         if slingshots < data.context.min_slingshots:
             continue
         target = next(
@@ -122,7 +123,7 @@ def reverse_trace_candidates(data: ReverseInput) -> tuple[ShotPlan, ...]:
         )
         if target is None:
             continue
-        plan = ShotPlan(math.degrees(math.atan2(-vy, -vx)) % 360.0, reverse_speed, False, target, slingshots)
+        plan = ShotPlan(math.degrees(math.atan2(vy, -vx)) % 360.0, reverse_speed, False, target, slingshots)
         if not any(existing == plan for _, existing in plans):
             plans.append((approach, plan))
     return tuple(plan for _, plan in sorted(plans, key=lambda item: (item[0], item[1].speed)))
