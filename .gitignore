@@ -1,8 +1,4 @@
-__pycache__/
-*.py[cod]
-.ruff_cache/
-.pytest_cache/
-.venv/
+/target/
 .codegraph
 .omo/
 trial-results/

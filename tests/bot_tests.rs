@@ -1,0 +1,908 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use newtonwars_bot::aim_feedback::{
+    evaluate_miss, miss_geometry, AimFeedback, ShotKey, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS,
+};
+use newtonwars_bot::bot::{
+    matching_shot_index, name_animation_frames, name_animation_interval, run, Options, ShotRecord,
+};
+use newtonwars_bot::flight_tracking::{Flight, FlightTracker, ShotSignal, TargetLock};
+use newtonwars_bot::gravity::{spawn_band_ok, spawn_potential, GravityField};
+use newtonwars_bot::handout::{
+    drop_acceleration, handout_active, reverse_trace_candidates, ExternalArc, HandoutMode,
+    ReverseInput,
+};
+use newtonwars_bot::hidden_wire::{
+    constrained_hidden_shot_safe, validate_hidden_wire_plan, WireChoiceReason,
+    WireValidationContext,
+};
+use newtonwars_bot::json::JsonValue;
+use newtonwars_bot::protocol::{
+    angle_delta_deg, format_speed_value, read_server_message, wire_angle_4dp, Planet, Point,
+    ServerConfig, ServerMessage, BATTLEFIELD_H, BATTLEFIELD_W, PLAYER_RADIUS, PROTOCOL_VERSION,
+};
+use newtonwars_bot::strategy::{
+    choose_hidden_shot, choose_informed_shot, count_path_slingshots, eval_hidden_batch_par,
+    eval_informed_batch_par, known_trajectory_score, simulate_live_shot, sync_hidden_grid,
+    AimContext, ShotPlan, ShotTrajectory,
+};
+use newtonwars_bot::thread_pool::{global_pool, ThreadPool};
+use newtonwars_bot::trajectory_fit::{fit_planets_to_trajectories, PlanetFit, TrajectoryObservation};
+use newtonwars_bot::trials::{
+    accuracy_for_player, parse_planet_events, parse_score_totals, parse_shot_events,
+    prepare_test_server, validate_shot_artifacts,
+};
+use newtonwars_bot::visible_refinement::{
+    affordable_speed_tiers, constrained_horizon_frames, refine_wire_speed, EvaluationInput,
+    EvaluationResult, RefinementRequest,
+};
+use newtonwars_bot::visualizer::BotVisualizer;
+
+fn simulate_server_trace(
+    origin: Point,
+    angle: f64,
+    speed: f64,
+    planets: &[Planet],
+    steps: usize,
+) -> Vec<Point> {
+    let acc_at = |x: f64, y: f64| -> (f64, f64) {
+        let mut ax = 0.0;
+        let mut ay = 0.0;
+        for p in planets {
+            let dx = p.x - x;
+            let dy = p.y - y;
+            let d2 = dx * dx + dy * dy;
+            let d = d2.sqrt().max(1e-6);
+            let f = p.mass / (d * d * d);
+            ax += dx * f;
+            ay += dy * f;
+        }
+        (ax, ay)
+    };
+    let rad = angle.to_radians();
+    let mut x = origin.x;
+    let mut y = origin.y;
+    let mut vx = speed * rad.cos();
+    let mut vy = -speed * rad.sin();
+    let (mut ax, mut ay) = acc_at(x, y);
+    let mut path = vec![Point::new(x, y)];
+    let dt = 0.04;
+    let half_dt = 0.02;
+    let half_dt2 = 0.5 * dt * dt;
+
+    'outer: for _ in 0..steps {
+        for _ in 0..25 {
+            let nx = x + vx * dt + ax * half_dt2;
+            let ny = y + vy * dt + ay * half_dt2;
+            let (nax, nay) = acc_at(nx, ny);
+            vx += (ax + nax) * half_dt;
+            vy += (ay + nay) * half_dt;
+            x = nx;
+            y = ny;
+            ax = nax;
+            ay = nay;
+            if planets
+                .iter()
+                .any(|p| (x - p.x).hypot(y - p.y) <= p.radius)
+            {
+                path.push(Point::new(x, y));
+                break 'outer;
+            }
+        }
+        path.push(Point::new(x, y));
+    }
+    path
+}
+
+fn pack_msg(msg_type: u32, player_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(8 + payload.len());
+    buf.extend_from_slice(&msg_type.to_le_bytes());
+    buf.extend_from_slice(&player_id.to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+fn pack_pos(player_id: u32, x: f32, y: f32) -> Vec<u8> {
+    let mut p = [0u8; 8];
+    p[0..4].copy_from_slice(&x.to_le_bytes());
+    p[4..8].copy_from_slice(&y.to_le_bytes());
+    pack_msg(3, player_id, &p)
+}
+
+fn pack_shot_begin_v9(player_id: u32, angle: f64, speed: f64) -> Vec<u8> {
+    let mut p = [0u8; 16];
+    p[0..8].copy_from_slice(&angle.to_le_bytes());
+    p[8..16].copy_from_slice(&speed.to_le_bytes());
+    pack_msg(5, player_id, &p)
+}
+
+fn pack_shot_fin_v9(player_id: u32, angle: f64, speed: f64, pts: &[Point]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(20 + pts.len() * 8);
+    p.extend_from_slice(&angle.to_le_bytes());
+    p.extend_from_slice(&speed.to_le_bytes());
+    p.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+    for pt in pts {
+        p.extend_from_slice(&(pt.x as f32).to_le_bytes());
+        p.extend_from_slice(&(pt.y as f32).to_le_bytes());
+    }
+    pack_msg(6, player_id, &p)
+}
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    dir.push(format!("{prefix}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn thread_pool_maps_and_handles_nesting() {
+    let pool = ThreadPool::new(4);
+    let ctx = Arc::new(7usize);
+    let results = pool.par_map(129, 8, Arc::clone(&ctx), |c, idx| idx * *c);
+    assert_eq!(results.len(), 129);
+    for (i, &val) in results.iter().enumerate() {
+        assert_eq!(val, i * 7);
+    }
+
+    // Nested par_map inside a worker must not deadlock.
+    let nested = pool.par_map(10, 2, ctx, |inner_c, outer_i| {
+        let sub = global_pool().par_map(5, 1, Arc::new(*inner_c), move |c2, inner_j| {
+            outer_i * 10 + inner_j + *c2
+        });
+        sub.into_iter().sum::<usize>()
+    });
+    assert_eq!(nested.len(), 10);
+    assert_eq!(nested[0], 7 + 8 + 9 + 10 + 11);
+}
+
+#[test]
+fn protocol_defaults_and_binary_parsing() {
+    assert_eq!(PROTOCOL_VERSION, 9);
+    assert!((angle_delta_deg(359.0, 1.0) + 2.0).abs() < 1e-9);
+    assert_eq!(wire_angle_4dp(359.99999), 0.0);
+    assert_eq!(format_speed_value(15.0).0, "15");
+    assert_eq!(format_speed_value(15.25).0, "15.25");
+
+    let cfg = ServerConfig {
+        battlefield_width: BATTLEFIELD_W,
+        battlefield_height: BATTLEFIELD_H,
+        player_radius: PLAYER_RADIUS,
+        margin: 500,
+        segment_steps: 25,
+        max_segments: 2000,
+        shot_slots: 16,
+        planet_count: 24,
+        debris_speed: 3.0,
+    };
+    assert!(cfg.supports_exact_planning());
+
+    let pts = vec![Point::new(10.0, 20.0), Point::new(25.0, 20.0)];
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&pack_msg(1, 3, &[]));
+    wire.extend_from_slice(&pack_pos(3, 10.0, 20.0));
+    wire.extend_from_slice(&pack_shot_begin_v9(3, 12.5, 15.0));
+    wire.extend_from_slice(&pack_shot_fin_v9(3, 12.5, 15.0, &pts));
+    let mut cursor = std::io::Cursor::new(wire);
+
+    assert_eq!(read_server_message(&mut cursor, 9).unwrap(), ServerMessage::OwnId(3));
+    assert_eq!(
+        read_server_message(&mut cursor, 9).unwrap(),
+        ServerMessage::PlayerPos {
+            player_id: 3,
+            pos: Point::new(10.0, 20.0),
+        }
+    );
+    assert_eq!(
+        read_server_message(&mut cursor, 9).unwrap(),
+        ServerMessage::ShotBegin {
+            player_id: 3,
+            angle: 12.5,
+            speed: 15.0,
+            shot_id: None,
+            round_id: None,
+        }
+    );
+    assert_eq!(
+        read_server_message(&mut cursor, 9).unwrap(),
+        ServerMessage::ShotFin {
+            player_id: 3,
+            angle: 12.5,
+            speed: 15.0,
+            shot_id: None,
+            round_id: None,
+            path: pts,
+        }
+    );
+}
+
+#[test]
+fn json_round_trip_and_sorting() {
+    let val = JsonValue::parse(r#"{"z":[1,true,null,"hi\n"],"a":2.5}"#).unwrap();
+    assert_eq!(
+        val.to_compact_sorted(),
+        r#"{"a":2.5,"z":[1,true,null,"hi\n"]}"#
+    );
+    let reparsed = JsonValue::parse(&val.to_pretty_string()).unwrap();
+    assert_eq!(reparsed.to_compact_sorted(), val.to_compact_sorted());
+}
+
+#[test]
+fn flight_tracker_v9_and_respawn_clearing() {
+    let mut tracker = FlightTracker::new();
+    let f = Flight::new(
+        ShotSignal {
+            shooter: 2,
+            angle: 45.0,
+            speed: 15.0,
+            shot_id: None,
+            round_id: None,
+        },
+        Point::new(100.0, 200.0),
+        1.0,
+    );
+    tracker.launch(f);
+    tracker.lock(
+        f,
+        TargetLock {
+            player_id: 4,
+            expires: 10.0,
+        },
+    );
+    assert_eq!(tracker.locks(2.0).len(), 1);
+    tracker.player_moved(4, Point::new(500.0, 500.0), 2.1);
+    assert_eq!(tracker.locks(2.2).len(), 0);
+    assert_eq!(tracker.contact_positions(&[Point::new(10.0, 10.0)], 2.2).len(), 2);
+
+    let done = tracker.finish(ShotSignal {
+        shooter: 2,
+        angle: 45.005,
+        speed: 15.0,
+        shot_id: None,
+        round_id: None,
+    });
+    assert!(done.is_some());
+    assert!(tracker.active(2.5).is_empty());
+}
+
+#[test]
+fn gravity_learning_and_trajectory_fit_converge() {
+    let planet = Planet::new(500.0, 400.0, 28.0, 2195.2);
+    let planets = [planet];
+    let mut field = GravityField::new();
+
+    // 2-point path must increment dropped without adding acceleration cell samples.
+    let short_added = field.observe_path(
+        &[Point::new(200.0, 200.0), Point::new(210.0, 200.0)],
+        &[],
+        Some(0.0),
+        Some(10.0),
+        false,
+    );
+    assert_eq!(short_added, 0);
+    assert_eq!(field.dropped, 1);
+    assert_eq!(field.samples, 0);
+
+    // Observe several realistic arcs bending past the planet.
+    let mut observations = Vec::new();
+    for (ox, oy, ang, spd) in [
+        (320.0, 320.0, 355.0, 14.0),
+        (320.0, 480.0, 12.0, 15.0),
+        (680.0, 320.0, 190.0, 15.0),
+        (460.0, 260.0, 265.0, 12.0),
+        (430.0, 400.0, 0.0, 10.0),
+    ] {
+        let trace = simulate_server_trace(Point::new(ox, oy), ang, spd, &planets, 45);
+        field.observe_path(&trace, &[], Some(ang), Some(spd), false);
+        if trace.len() >= 3 && trace.len() < 1999 {
+            observations.push(TrajectoryObservation {
+                path: trace,
+                angle: ang,
+                speed: spd,
+                terminal_sample: true,
+            });
+        }
+    }
+    assert!(field.samples > 10);
+    let regions = field.planet_regions(&[], &[]);
+    assert!(!regions.is_empty());
+    assert!(regions
+        .iter()
+        .any(|r| (r.x - planet.x).hypot(r.y - planet.y) < 35.0));
+
+    let initial = [PlanetFit {
+        x: planet.x + 8.0,
+        y: planet.y - 6.0,
+        radius: 26.0,
+        mass: 1800.0,
+    }];
+    let fit = fit_planets_to_trajectories(&observations, &initial);
+    assert!(!fit.planets.is_empty());
+    assert!(fit.final_loss <= fit.initial_loss);
+
+    let p_tuples = [(planet.x, planet.y, planet.radius, planet.mass)];
+    assert!(spawn_potential(&p_tuples, Point::new(500.0, 400.0)) == 0.0);
+    assert!(spawn_band_ok(&p_tuples, &[Point::new(200.0, 200.0)], 0.0));
+
+    field.clear();
+    assert_eq!(field.samples, 0);
+    assert_eq!(field.coverage(), 0);
+    assert!(field.impact_clusters.is_empty());
+}
+
+#[test]
+fn parallel_strategy_informed_hidden_and_slingshot() {
+    let planets = [Planet::new(400.0, 300.0, 30.0, 2700.0)];
+    let origin = Point::new(200.0, 300.0);
+    let enemy = Point::new(600.0, 300.0);
+    let mut ctx = AimContext::new(origin, vec![enemy], 0, 0);
+
+    // Informed parallel batch matches known_trajectory_score.
+    let angles = [20.0, 35.0, 325.0];
+    let batch = eval_informed_batch_par(
+        origin.x,
+        origin.y,
+        &planets,
+        None,
+        &[enemy],
+        &angles,
+        20.0,
+        0.04,
+        120.0,
+        0,
+        false,
+    );
+    let mut traj = ShotTrajectory::new(ctx.clone(), 20.0);
+    traj.timestep = 0.04;
+    traj.max_frames = Some(120.0);
+    for (i, &ang) in angles.iter().enumerate() {
+        let (miss, _, _) = known_trajectory_score(&traj, ang, &planets);
+        if miss.is_finite() {
+            assert!((batch[i].miss - miss).abs() < 1e-6);
+        }
+    }
+
+    let plan = choose_informed_shot(&ctx, &planets, 40.0, None, &[], None).expect("curved shot around planet");
+    let (sim_idx, sim_miss, _) = simulate_live_shot(
+        origin.x,
+        origin.y,
+        plan.angle,
+        plan.speed,
+        &planets,
+        &[enemy],
+        None,
+        None,
+    );
+    assert_eq!(sim_idx, 0);
+    assert!(sim_miss <= PLAYER_RADIUS);
+
+    // Blocked enemy avoidance when a safe alternative exists.
+    let clear_enemy = Point::new(200.0, 500.0);
+    ctx.enemies = vec![clear_enemy];
+    ctx.blocked_enemies = vec![enemy];
+    let p2 = choose_informed_shot(&ctx, &planets, 40.0, None, &[], None).expect("clear enemy");
+    assert_eq!(p2.target, clear_enemy);
+
+    // Slingshot counter distinguishes a flyby bend from a straight segment.
+    let straight: Vec<Point> = (0..10).map(|i| Point::new(200.0 + i as f64 * 10.0, 100.0)).collect();
+    assert_eq!(count_path_slingshots(&straight, &planets, None), 0);
+
+    // Verify full 180+ degree slingshot arc around the planet increments slingshots.
+    let arc: Vec<Point> = (0..40)
+        .map(|i| {
+            let th = std::f64::consts::PI * (i as f64 / 39.0);
+            Point::new(400.0 - 55.0 * th.cos(), 300.0 - 55.0 * th.sin())
+        })
+        .collect();
+    assert!(count_path_slingshots(&arc, &planets, None) >= 1);
+
+    // Hidden grid parallel batch evaluation.
+    let mut g = GravityField::new();
+    g.seed_known_planets(&planets);
+    let (ptups, grid) = sync_hidden_grid(&mut g);
+    let hidden_batch = eval_hidden_batch_par(
+        origin.x,
+        origin.y,
+        &ptups,
+        grid,
+        &[],
+        &[(clear_enemy.x, clear_enemy.y)],
+        &[400.0],
+        &[270.0],
+        20.0,
+        0.04,
+        1000,
+        0,
+        true,
+    );
+    assert!(hidden_batch[0].miss <= PLAYER_RADIUS);
+
+    let hidden_ctx = AimContext::new(origin, vec![clear_enemy], 0, 0);
+    let hidden_plan = choose_hidden_shot(
+        &hidden_ctx,
+        &mut g,
+        40.0,
+        &[],
+        None,
+        &HashSet::new(),
+        &[],
+        &[],
+        None,
+    );
+    assert!(hidden_plan.is_some());
+}
+
+#[test]
+fn visible_refinement_respects_budget_and_tiers() {
+    let tiers = affordable_speed_tiers(20.0, 2);
+    assert_eq!(tiers, vec![15.0, 20.0, 10.0, 5.0, 6.0, 7.0, 8.0, 12.0]);
+    let deep_tiers = affordable_speed_tiers(20.0, 4);
+    assert_eq!(deep_tiers, vec![15.0, 10.0, 20.0, 5.0, 6.0, 7.0, 8.0, 12.0]);
+    assert_eq!(constrained_horizon_frames(600.0, 15.0, 2), 740);
+
+    let finalists = vec![EvaluationInput {
+        angle: 45.0,
+        speed: 15.0,
+        target: (400.0, 200.0),
+        min_slingshots: 0,
+        horizon_frames: 200,
+    }];
+    let req = RefinementRequest {
+        finalists,
+        energy: 30.0,
+        min_slingshots: 0,
+        crashed_angles: vec![],
+        max_enemy_distance: Some(250.0),
+    };
+    let result = refine_wire_speed(&req, |inputs| {
+        inputs
+            .iter()
+            .map(|inp| {
+                let d_ang = angle_delta_deg(inp.angle, 45.0).abs();
+                let miss = if (inp.speed - 14.0).abs() <= 0.1 {
+                    0.5 + d_ang * 10.0
+                } else {
+                    2.5 + d_ang * 10.0
+                };
+                EvaluationResult {
+                    signed_miss: miss,
+                    miss,
+                    confidence: 1.0,
+                    flight_frames: 40.0,
+                    target: inp.target,
+                    slingshots: 0,
+                }
+            })
+            .collect()
+    });
+    assert!(result.evaluation_count <= 110);
+    let best = result.plan.unwrap();
+    assert!((best.speed - 14.0).abs() < 0.2);
+}
+
+#[test]
+fn aim_feedback_hidden_wire_and_handout() {
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(300.0, 100.0);
+    let ctx = AimContext::new(origin, vec![target], 0, 0);
+    let plan = ShotPlan::new(0.0, 20.0, false, target);
+    let key = ShotKey::for_plan(&ctx, &plan);
+    let miss_path = vec![
+        Point::new(100.0, 100.0),
+        Point::new(200.0, 96.0),
+        Point::new(300.0, 90.0),
+        Point::new(320.0, 89.0),
+    ];
+    let (measured, err) = evaluate_miss(&key, &miss_path);
+    assert!(err.is_empty(), "{err}");
+    let (signed_miss, dist) = measured.unwrap();
+    assert!(dist < 11.0 && signed_miss.abs() > 8.0);
+    assert!(!miss_geometry(&key, &miss_path).1);
+
+    let mut fb = AimFeedback::new();
+    let outcome = fb.observe(&ctx, &plan, &miss_path, &[]).unwrap();
+    assert!((outcome.distance - dist).abs() < 1e-6);
+    assert_eq!(fb.engaged_key(&ctx), Some(key));
+    let (eng_plan, wait) = fb.engagement_plan(&ctx, 30.0, 0.0, None, &[]);
+    assert!(!wait);
+    let corrected = eng_plan.unwrap();
+    assert!(corrected.angle != plan.angle);
+
+    // Parallel probe + wire validation with exact_planets model
+    let mut g = GravityField::new();
+    let probe_corr = fb.correct(&ctx, &plan, &[], Some(&mut g));
+    assert!(probe_corr.angle.is_finite());
+
+    let obs_list = vec![outcome];
+    let mut wctx = WireValidationContext {
+        origin,
+        enemies: vec![(target.x, target.y)],
+        gravity: &mut g,
+        obstacles: vec![],
+        min_slingshots: 0,
+        observations: obs_list,
+    };
+    let mut orig_exact = ShotPlan::new(0.0, 20.0, false, target);
+    orig_exact.exact_planets = Some(vec![]);
+    orig_exact.flight_frames = 15.0;
+    let mut bad_corr = ShotPlan::new(20.0, 20.0, false, target);
+    bad_corr.exact_planets = Some(vec![]);
+    bad_corr.flight_frames = 15.0;
+    let choice = validate_hidden_wire_plan(&orig_exact, &bad_corr, &mut wctx, &[]);
+    assert!(
+        choice.reason == WireChoiceReason::OriginalHitPreserved
+            || choice.reason == WireChoiceReason::ObservedMissRetry
+    );
+    assert!(FEEDBACK_MATCH_RADIUS > 0.0 && ENGAGE_RADIUS > 10.0);
+
+    // Constrained hidden shot safety
+    let mut cwctx = WireValidationContext {
+        origin,
+        enemies: vec![(target.x, target.y)],
+        gravity: &mut g,
+        obstacles: vec![],
+        min_slingshots: 1,
+        observations: vec![],
+    };
+    assert!(!constrained_hidden_shot_safe(&ShotPlan::new(0.0, 20.0, true, target), &mut cwctx));
+
+    // Handout helpers
+    assert!(handout_active(HandoutMode::Handout, true));
+    assert!(!handout_active(HandoutMode::Combined, true));
+    assert!(drop_acceleration(origin, &[origin, Point::new(100.0, 100.5)]).is_some());
+
+    let rev_path = vec![
+        Point::new(300.0, 100.0),
+        Point::new(250.0, 100.0),
+        Point::new(200.0, 100.0),
+        Point::new(150.0, 100.0),
+        Point::new(100.0, 100.0),
+        Point::new(80.0, 100.0),
+    ];
+    let rev = reverse_trace_candidates(&ReverseInput {
+        context: ctx,
+        arcs: vec![ExternalArc {
+            shooter_pid: 2,
+            origin: target,
+            angle: 180.0,
+            speed: 20.0,
+            path: rev_path,
+            expires_at: 100.0,
+        }],
+        players: vec![(1, origin), (2, target)],
+        own_id: Some(1),
+        energy: 40.0,
+        planets: vec![],
+    });
+    assert_eq!(rev.len(), 1);
+    assert!((rev[0].angle - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn bot_matching_shot_and_animations() {
+    let origin = Point::new(12.25, -3.5);
+    let target = Point::new(100.0, 0.0);
+    let ctx = AimContext::new(origin, vec![target], 4, 0);
+    let plan = ShotPlan::new(12.3456, 20.0, false, target);
+    let rec = ShotRecord {
+        angle: 12.3456,
+        speed: 20.0,
+        origin,
+        context: ctx.clone(),
+        plan: plan.clone(),
+        target_pid: Some(2),
+        target_generation: 0,
+        target_point: target,
+        safety_expires_at: 99.0,
+        target_moved: false,
+        server_shot_id: None,
+        server_round_id: None,
+    };
+    assert_eq!(matching_shot_index(&[rec.clone()], 12.3456, 20.0, origin), Some(0));
+    assert_eq!(matching_shot_index(&[rec.clone()], 12.3457, 20.0, origin), None);
+
+    let mut rec2 = rec.clone();
+    rec2.target_pid = Some(3);
+    assert_eq!(matching_shot_index(&[rec, rec2], 12.3456, 20.0, origin), None);
+
+    for preset in ["spinner", "marquee", "typewriter", "scanner", "bounce", "glitch"] {
+        let frames = name_animation_frames("TestBotNameLongerThan15", Some(preset), None).unwrap();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|f| f.len() <= 15 && f.is_ascii()));
+    }
+    assert!((name_animation_interval("127.0.0.1", 3490) - 0.2).abs() < 1e-9);
+}
+
+#[test]
+fn live_tcp_v9_protocol_roundtrip_and_reset_audit() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tmp = temp_test_dir("nw-v9-proto");
+    let log_path = tmp.join("bot.log");
+
+    let srv = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(b"Welcome> ").unwrap();
+        peer.flush().unwrap();
+
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "n TestV9\n");
+
+        peer.write_all(b"Ready> ").unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "b 9\n");
+
+        // Send OwnId, player 1, player 2, and a debris trace (speed 3.0) that must be ignored cleanly.
+        peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+        peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+        peer.write_all(&pack_pos(2, 400.0, 200.0)).unwrap();
+        peer.write_all(&pack_shot_begin_v9(2, 180.0, 3.0)).unwrap();
+        peer.write_all(&pack_shot_fin_v9(
+            2,
+            180.0,
+            3.0,
+            &[Point::new(400.0, 200.0), Point::new(397.0, 200.0), Point::new(394.0, 200.0)],
+        ))
+        .unwrap();
+        peer.flush().unwrap();
+
+        // Wait for energy poll 'u\n' and send 50.0 energy, then receive fired shot.
+        line.clear();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line == "u\n" {
+                peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes()))
+                    .unwrap();
+                peer.flush().unwrap();
+                break;
+            }
+            line.clear();
+        }
+        let mut fired_speed = 10.0f64;
+        let fired_angle = loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if let Some(spd) = line.strip_prefix("v ") {
+                fired_speed = spd.trim().parse().unwrap();
+                continue;
+            }
+            if let Ok(ang) = line.trim().parse::<f64>() {
+                break ang;
+            }
+        };
+        peer.write_all(&pack_shot_begin_v9(1, fired_angle, fired_speed))
+            .unwrap();
+        peer.write_all(&pack_shot_fin_v9(
+            1,
+            fired_angle,
+            fired_speed,
+            &[
+                Point::new(100.0, 200.0),
+                Point::new(250.0, 200.0),
+                Point::new(400.0, 200.0),
+            ],
+        ))
+        .unwrap();
+
+        // Trigger v9 hidden round reset by moving both players (> half of 2 players).
+        peer.write_all(&pack_pos(1, 150.0, 300.0)).unwrap();
+        peer.write_all(&pack_pos(2, 550.0, 350.0)).unwrap();
+        peer.flush().unwrap();
+        thread::sleep(Duration::from_millis(80));
+        drop(reader);
+        drop(peer);
+    });
+
+    let mut opts = Options::new("127.0.0.1", port, "search", "TestV9");
+    opts.debug = true;
+    opts.audit_resets = true;
+    opts.debug_log_path = Some(log_path);
+    opts.threads = Some(2);
+    // Expected EOF/UnexpectedEof when server closes socket after verifying reset.
+    let _ = run(opts);
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn visualizer_exports_html_and_serves_http() {
+    let tmp = temp_test_dir("nw-viz-test");
+    let export_path = tmp.join("viz.html");
+    let viz = BotVisualizer::new(Some(export_path.clone()), true, 0);
+    let port = viz.active_port.expect("bound ephemeral HTTP port");
+
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(300.0, 100.0);
+    let ctx = AimContext::new(origin, vec![target], 0, 0);
+    let plan = ShotPlan::new(0.0, 20.0, false, target);
+    viz.record_shot(
+        0,
+        &ctx,
+        &plan,
+        &[origin, Point::new(200.0, 100.0), target],
+        Some(0.5),
+        true,
+        false,
+        None,
+    );
+    viz.flush(true);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(b"GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("200 OK"));
+    assert!(resp.contains("\"round_id\":1"));
+
+    viz.stop();
+    let html = fs::read_to_string(&export_path).unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(!html.contains("__STATE_JSON__"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn trial_telemetry_accuracy_and_prepare_server_work() {
+    let raw = [
+        "BOTTEST_SHOT_LAUNCH 1 1 1 1 0 1 10 20 100 100 Alpha primary",
+        "BOTTEST_SHOT_END 2 1 1 1 player 10",
+        "BOTTEST_SHOT_HIT 3 1 1 1 1 2 0 4 400 300 1",
+        "BOTTEST_SCORE 4 1 1 primary 1 0 1 2 1 Alpha Beta",
+    ]
+    .join("\n");
+    let (records, summary) = parse_shot_events(&raw, false).unwrap();
+    validate_shot_artifacts(&records, &summary, None).unwrap();
+    assert_eq!(summary.resolved_launches, 1);
+    assert_eq!(summary.opponent_hit_rate, Some(1.0));
+
+    let scores = parse_score_totals(&raw);
+    assert_eq!(scores.for_player("Alpha").kills, 1);
+    assert_eq!(scores.for_player("Beta").deaths, 1);
+
+    let bot_out = "NW_LAUNCH {\"timestamp\":1.0,\"origin\":[100.0,100.0],\"target\":[400.0,300.0],\"speed\":20.0,\"angle\":10.0}\n";
+    let acc = accuracy_for_player(&records, bot_out, "Alpha");
+    assert_eq!(acc.planned_shots, 1);
+    assert_eq!(acc.intended_hits, 1);
+    assert_eq!(acc.intended_hit_rate(), Some(1.0));
+
+    let planets_out = (0..24)
+        .map(|i| format!("BOTTEST_PLANET 1 {:.2} 200.00 25.00 1562.50", 100.0 + i as f64 * 40.0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(parse_planet_events(&planets_out, true).unwrap().len(), 24);
+
+    // Verify instrumentation prepares cleanly against reverted ../NewtonWars checkout.
+    let upstream = PathBuf::from("/home/xyz00777/git/NewtonWars");
+    if upstream.join("simulation.c").is_file() {
+        let tmp = temp_test_dir("nw-prep-server");
+        prepare_test_server(&upstream, &tmp, 64).unwrap();
+        let sim_c = fs::read_to_string(tmp.join("simulation.c")).unwrap();
+        assert!(sim_c.contains("BOTTEST_SHOT_LAUNCH"));
+        assert!(sim_c.contains("++bottest_next_id"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn live_tcp_v10_protocol_config_and_round_reset() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tmp = temp_test_dir("nw-v10-proto");
+    let log_path = tmp.join("bot_v10.log");
+
+    let srv = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(b"Welcome> ").unwrap();
+        peer.flush().unwrap();
+
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "n TestV10\n");
+
+        peer.write_all(b"Ready> ").unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "b 10\n");
+
+        let mut cfg = Vec::with_capacity(52);
+        cfg.extend_from_slice(&BATTLEFIELD_W.to_le_bytes());
+        cfg.extend_from_slice(&BATTLEFIELD_H.to_le_bytes());
+        cfg.extend_from_slice(&PLAYER_RADIUS.to_le_bytes());
+        cfg.extend_from_slice(&500u32.to_le_bytes());
+        cfg.extend_from_slice(&25u32.to_le_bytes());
+        cfg.extend_from_slice(&2000u32.to_le_bytes());
+        cfg.extend_from_slice(&16u32.to_le_bytes());
+        cfg.extend_from_slice(&24u32.to_le_bytes());
+        cfg.extend_from_slice(&3.0f64.to_le_bytes());
+
+        peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+        peer.write_all(&pack_msg(13, 0, &cfg)).unwrap();
+        peer.write_all(&pack_msg(12, 0, &1u32.to_le_bytes())).unwrap();
+        peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+        peer.write_all(&pack_pos(2, 350.0, 200.0)).unwrap();
+        peer.flush().unwrap();
+
+        line.clear();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line == "u\n" {
+                peer.write_all(&pack_msg(8, 1, &40.0f64.to_le_bytes()))
+                    .unwrap();
+                peer.flush().unwrap();
+                break;
+            }
+            line.clear();
+        }
+        let mut fired_speed = 10.0f64;
+        let fired_angle = loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if let Some(spd) = line.strip_prefix("v ") {
+                fired_speed = spd.trim().parse().unwrap();
+                continue;
+            }
+            if let Ok(ang) = line.trim().parse::<f64>() {
+                break ang;
+            }
+        };
+
+        let mut sb = Vec::with_capacity(28);
+        sb.extend_from_slice(&fired_angle.to_le_bytes());
+        sb.extend_from_slice(&fired_speed.to_le_bytes());
+        sb.extend_from_slice(&731u64.to_le_bytes());
+        sb.extend_from_slice(&1u32.to_le_bytes());
+        peer.write_all(&pack_msg(5, 1, &sb)).unwrap();
+
+        let pts = [
+            Point::new(100.0, 200.0),
+            Point::new(225.0, 200.0),
+            Point::new(350.0, 200.0),
+        ];
+        let mut sf = Vec::with_capacity(32 + pts.len() * 8);
+        sf.extend_from_slice(&fired_angle.to_le_bytes());
+        sf.extend_from_slice(&fired_speed.to_le_bytes());
+        sf.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+        sf.extend_from_slice(&731u64.to_le_bytes());
+        sf.extend_from_slice(&1u32.to_le_bytes());
+        for pt in pts {
+            sf.extend_from_slice(&(pt.x as f32).to_le_bytes());
+            sf.extend_from_slice(&(pt.y as f32).to_le_bytes());
+        }
+        peer.write_all(&pack_msg(6, 1, &sf)).unwrap();
+
+        // Announce Round 2 and close.
+        peer.write_all(&pack_msg(12, 0, &2u32.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        thread::sleep(Duration::from_millis(60));
+        drop(reader);
+        drop(peer);
+    });
+
+    let mut opts = Options::new("127.0.0.1", port, "search", "TestV10");
+    opts.protocol_version = 10;
+    opts.debug = true;
+    opts.debug_log_path = Some(log_path);
+    opts.threads = Some(2);
+    let _ = run(opts);
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}

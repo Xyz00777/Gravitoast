@@ -1,0 +1,2945 @@
+//! Online gravity-field learning, impact clustering, matched-filter discovery,
+//! Levenberg-Marquardt joint planet refinement, and residual field interpolation.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static NEXT_GRAVITY_FIELD_ID: AtomicU64 = AtomicU64::new(1);
+
+use crate::protocol::{Point, Planet, BATTLEFIELD_H, BATTLEFIELD_W};
+use crate::thread_pool::global_pool;
+use crate::trajectory_fit::{fit_planets_to_trajectories, PlanetFit, TrajectoryObservation};
+
+pub const CELL_SIZE: f64 = 100.0;
+pub const VOTE_BIN_SIZE: f64 = 60.0;
+pub const FREE_SPACE_BIN: f64 = 20.0;
+pub const MAX_ACCELERATION: f64 = 8.0;
+pub const MIN_SOURCE_ACCELERATION: f64 = 0.12;
+pub const PLANET_PLAYER_CLEARANCE: f64 = 4.0;
+pub const SPAWN_POTENTIAL_EPSILON: f64 = 1e-6;
+pub const SPAWN_POTENTIAL_BAND: f64 = 40.0;
+pub const RAW_SAMPLES_PER_CELL: usize = 96;
+pub const RESIDUAL_GRID: f64 = 20.0;
+
+pub fn spawn_potential(planets: &[(f64, f64, f64, f64)], point: Point) -> f64 {
+    let mut potential = 0.0;
+    for &(x, y, radius, mass) in planets {
+        let distance = (point.x - x).hypot(point.y - y);
+        if distance <= radius {
+            return 0.0;
+        }
+        potential += mass / distance.max(SPAWN_POTENTIAL_EPSILON);
+    }
+    potential
+}
+
+pub fn spawn_band_ok(
+    planets: &[(f64, f64, f64, f64)],
+    spawns: &[Point],
+    tolerance: f64,
+) -> bool {
+    if spawns.len() <= 1 {
+        return true;
+    }
+    let mut potentials = Vec::with_capacity(spawns.len());
+    for &spawn in spawns {
+        if planets.iter().any(|&(x, y, radius, _)| {
+            (spawn.x - x).hypot(spawn.y - y) < radius + PLANET_PLAYER_CLEARANCE
+        }) {
+            return false;
+        }
+        potentials.push(spawn_potential(planets, spawn));
+    }
+    let min_p = potentials.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_p = potentials.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    max_p - min_p <= SPAWN_POTENTIAL_BAND + tolerance
+}
+
+fn handout_spawn_filter_enabled() -> bool {
+    let mode_ok = matches!(
+        std::env::var("NW_HANDOUT_MODE").ok().as_deref(),
+        Some("handout") | Some("combined")
+    );
+    let spawn_ok = std::env::var("NW_HANDOUT_SPAWN").ok().as_deref() == Some("1");
+    mode_ok && spawn_ok
+}
+
+fn hidden_accuracy_enabled() -> bool {
+    std::env::var("NW_HIDDEN_ACCURACY").ok().as_deref() != Some("0")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanetRegion {
+    pub x: f64,
+    pub y: f64,
+    pub supporting_paths: usize,
+    pub ray_intersections: usize,
+    pub near_spawn: bool,
+    pub mass: f64,
+    pub radius: f64,
+    pub contacts: Vec<Point>,
+    pub hits: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImpactCluster {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub radius: f64,
+    pub mass: f64,
+    pub contacts: Vec<Point>,
+    pub pre_points: Vec<Point>,
+    pub normals: Vec<(f64, f64)>,
+    pub hits: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AccelerationCell {
+    pub count: usize,
+    pub x_total: f64,
+    pub y_total: f64,
+    pub path_ids: HashSet<usize>,
+    pub position_x_total: f64,
+    pub position_y_total: f64,
+    pub squared_acceleration_total: f64,
+    pub mean_ax: f64,
+    pub mean_ay: f64,
+    pub center_x: f64,
+    pub center_y: f64,
+    pub cached_consistency: f64,
+    pub raw: Vec<(f64, f64, f64, f64)>,
+}
+
+impl Default for AccelerationCell {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            x_total: 0.0,
+            y_total: 0.0,
+            path_ids: HashSet::new(),
+            position_x_total: 0.0,
+            position_y_total: 0.0,
+            squared_acceleration_total: 0.0,
+            mean_ax: 0.0,
+            mean_ay: 0.0,
+            center_x: 0.0,
+            center_y: 0.0,
+            cached_consistency: 1.0,
+            raw: Vec::new(),
+        }
+    }
+}
+
+impl AccelerationCell {
+    pub fn add(&mut self, position: Point, acceleration: Point) {
+        self.count += 1;
+        if self.raw.len() < RAW_SAMPLES_PER_CELL {
+            self.raw.push((position.x, position.y, acceleration.x, acceleration.y));
+        } else {
+            let idx = self.count % RAW_SAMPLES_PER_CELL;
+            let new_sq = acceleration.x * acceleration.x + acceleration.y * acceleration.y;
+            let old = self.raw[idx];
+            if new_sq >= old.2 * old.2 + old.3 * old.3 || new_sq >= 0.04 {
+                self.raw[idx] = (position.x, position.y, acceleration.x, acceleration.y);
+            } else {
+                let alt = (self.count * 7 + 3) % RAW_SAMPLES_PER_CELL;
+                let aold = self.raw[alt];
+                if aold.2 * aold.2 + aold.3 * aold.3 < 0.04 {
+                    self.raw[alt] = (position.x, position.y, acceleration.x, acceleration.y);
+                }
+            }
+        }
+        self.x_total += acceleration.x;
+        self.y_total += acceleration.y;
+        self.position_x_total += position.x;
+        self.position_y_total += position.y;
+        self.squared_acceleration_total += acceleration.x * acceleration.x + acceleration.y * acceleration.y;
+        let inv_count = 1.0 / (self.count as f64);
+        self.mean_ax = self.x_total * inv_count;
+        self.mean_ay = self.y_total * inv_count;
+        self.center_x = self.position_x_total * inv_count;
+        self.center_y = self.position_y_total * inv_count;
+        let magnitude_squared = self.mean_ax * self.mean_ax + self.mean_ay * self.mean_ay;
+        let variance = (self.squared_acceleration_total * inv_count - magnitude_squared).max(0.0);
+        self.cached_consistency = 1.0 / (1.0 + variance / (magnitude_squared + 0.01));
+    }
+
+    pub fn position(&self) -> Point {
+        Point::new(self.center_x, self.center_y)
+    }
+
+    pub fn consistency(&self) -> f64 {
+        self.cached_consistency
+    }
+}
+
+pub type CellResidualEntry = (f64, f64, f64, f64, f64, usize);
+
+#[derive(Debug)]
+pub struct GravityField {
+    pub id: u64,
+    pub cells: HashMap<(i32, i32), AccelerationCell>,
+    pub samples: usize,
+    pub paths_seen: usize,
+    pub dropped: usize,
+    pub acceleration_cache: HashMap<(i32, i32), (f64, f64, f64)>,
+    pub impact_clusters: Vec<ImpactCluster>,
+    pub free_space: HashMap<(i32, i32), Vec<(f64, f64)>>,
+    pub cached_planets: Option<Vec<PlanetRegion>>,
+    pub planet_version: usize,
+    cached_planet_tuple: Option<Vec<(f64, f64, f64, f64)>>,
+    planet_tuple_version: isize,
+    pub residual_cache: HashMap<(i32, i32), (f64, f64, f64)>,
+    residual_cells: HashMap<(i32, i32), (f64, f64, f64, usize)>,
+    residual_version: isize,
+    cached_residuals_list: Option<Vec<CellResidualEntry>>,
+    cached_residuals_samples: isize,
+    cached_residuals_version: isize,
+    trajectory_observations: Vec<TrajectoryObservation>,
+}
+
+impl Default for GravityField {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GravityField {
+    pub fn new() -> Self {
+        Self {
+            id: NEXT_GRAVITY_FIELD_ID.fetch_add(1, Ordering::Relaxed),
+            cells: HashMap::new(),
+            samples: 0,
+            paths_seen: 0,
+            dropped: 0,
+            acceleration_cache: HashMap::new(),
+            impact_clusters: Vec::new(),
+            free_space: HashMap::new(),
+            cached_planets: None,
+            planet_version: 0,
+            cached_planet_tuple: None,
+            planet_tuple_version: -1,
+            residual_cache: HashMap::new(),
+            residual_cells: HashMap::new(),
+            residual_version: -1,
+            cached_residuals_list: None,
+            cached_residuals_samples: -1,
+            cached_residuals_version: -1,
+            trajectory_observations: Vec::new(),
+        }
+    }
+
+    pub fn coverage(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn trajectory_observations(&self) -> &[TrajectoryObservation] {
+        &self.trajectory_observations
+    }
+
+    pub fn impact_points(&self) -> Vec<Point> {
+        self.impact_clusters
+            .iter()
+            .map(|c| Point::new(c.center_x, c.center_y))
+            .collect()
+    }
+
+    /// Return planet gravity tuples `(x, y, radius_sq, scaled_mass)`.
+    pub fn planet_tuple(&mut self) -> Vec<(f64, f64, f64, f64)> {
+        if self.cached_planet_tuple.is_none()
+            || self.planet_tuple_version != self.planet_version as isize
+        {
+            let regions = self.planet_regions(&[], &[]);
+            let acc_flag = hidden_accuracy_enabled();
+            let new_tuple: Vec<(f64, f64, f64, f64)> = regions
+                .iter()
+                .map(|r| {
+                    let mass = if acc_flag && r.hits == 0 {
+                        let scale = (r.supporting_paths as f64 / 4.0)
+                            .min(r.ray_intersections as f64 / 6.0)
+                            .min(1.0);
+                        r.mass * scale
+                    } else {
+                        r.mass
+                    };
+                    (r.x, r.y, r.radius * r.radius, mass)
+                })
+                .collect();
+            if self.cached_planet_tuple.as_ref() != Some(&new_tuple) {
+                self.cached_planet_tuple = Some(new_tuple);
+                self.residual_cells.clear();
+            }
+            self.planet_tuple_version = self.planet_version as isize;
+        }
+        self.cached_planet_tuple.clone().unwrap_or_default()
+    }
+
+    /// Return `(center_x, center_y, rx, ry, reliability, count)` on 50x50 sub-cells.
+    pub fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry> {
+        if let Some(ref cached) = self.cached_residuals_list {
+            if self.cached_residuals_samples == self.samples as isize
+                && self.cached_residuals_version == self.planet_version as isize
+            {
+                return cached.clone();
+            }
+        }
+        let planets = self.planet_tuple();
+        let mut keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
+        keys.sort_unstable();
+
+        let mut out = Vec::new();
+        for key in keys {
+            let sample = &self.cells[&key];
+            if sample.raw.is_empty() {
+                continue;
+            }
+            let mut quads: HashMap<(i32, i32), Vec<(f64, f64, f64, f64)>> = HashMap::new();
+            for &raw in &sample.raw {
+                let qkey = (
+                    (raw.0 / 50.0).floor() as i32,
+                    (raw.1 / 50.0).floor() as i32,
+                );
+                quads.entry(qkey).or_default().push(raw);
+            }
+            let mut qkeys: Vec<(i32, i32)> = quads.keys().copied().collect();
+            qkeys.sort_unstable();
+            for qk in qkeys {
+                let q_raw = &quads[&qk];
+                let cx = q_raw.iter().map(|r| r.0).sum::<f64>() / q_raw.len() as f64;
+                let cy = q_raw.iter().map(|r| r.1).sum::<f64>() / q_raw.len() as f64;
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                let mut valid = 0usize;
+                for &(px, py, ax, ay) in q_raw {
+                    let mut pax = 0.0;
+                    let mut pay = 0.0;
+                    let mut overlaps = false;
+                    for &(pcx, pcy, r2, pm) in &planets {
+                        let dx = pcx - px;
+                        let dy = pcy - py;
+                        let mut d2 = dx * dx + dy * dy;
+                        if d2 < r2 * 0.90 {
+                            overlaps = true;
+                            break;
+                        }
+                        if d2 < r2 {
+                            d2 = r2;
+                        }
+                        let f = pm / (d2 * d2.sqrt());
+                        pax += dx * f;
+                        pay += dy * f;
+                    }
+                    if overlaps {
+                        continue;
+                    }
+                    sx += ax - pax;
+                    sy += ay - pay;
+                    valid += 1;
+                }
+                if valid > 0 {
+                    let rel = (valid as f64 / 6.0).min(1.0) * sample.cached_consistency;
+                    if rel > 0.0 {
+                        out.push((
+                            cx,
+                            cy,
+                            sx / valid as f64,
+                            sy / valid as f64,
+                            rel,
+                            q_raw.len(),
+                        ));
+                    }
+                }
+            }
+        }
+        self.cached_residuals_list = Some(out.clone());
+        self.cached_residuals_samples = self.samples as isize;
+        self.cached_residuals_version = self.planet_version as isize;
+        out
+    }
+
+    pub fn analytic_at_xy(&mut self, px: f64, py: f64) -> (f64, f64) {
+        let planets = self.planet_tuple();
+        let mut ax = 0.0;
+        let mut ay = 0.0;
+        for &(cx, cy, r_sq, m) in &planets {
+            let dx = cx - px;
+            let dy = cy - py;
+            let d_sq = (dx * dx + dy * dy).max(r_sq);
+            let f = m / (d_sq * d_sq.sqrt());
+            ax += dx * f;
+            ay += dy * f;
+        }
+        (ax, ay)
+    }
+
+    fn cell_residual(&mut self, key: (i32, i32)) -> (f64, f64, f64) {
+        let planets = self.planet_tuple();
+        if self.residual_version != self.planet_version as isize {
+            self.residual_version = self.planet_version as isize;
+        }
+        let sample = match self.cells.get(&key) {
+            Some(s) => s,
+            None => return (0.0, 0.0, 0.0),
+        };
+        if let Some(&(rx, ry, w, cnt)) = self.residual_cells.get(&key) {
+            if cnt == sample.count {
+                return (rx, ry, w);
+            }
+        }
+        let mut residual_x = 0.0;
+        let mut residual_y = 0.0;
+        let mut residual_count = 0usize;
+        let mut far_planets = Vec::new();
+        let mut near_planets = Vec::new();
+        for &(cx, cy, r_sq, mass) in &planets {
+            let dx = cx - sample.center_x;
+            let dy = cy - sample.center_y;
+            if dx * dx + dy * dy > 440.0 * 440.0 {
+                far_planets.push((cx, cy, r_sq, mass));
+            } else {
+                near_planets.push((cx, cy, r_sq, mass));
+            }
+        }
+        let mut far_ax = 0.0;
+        let mut far_ay = 0.0;
+        for &(cx, cy, r_sq, mass) in &far_planets {
+            let dx = cx - sample.center_x;
+            let dy = cy - sample.center_y;
+            let d_sq = (dx * dx + dy * dy).max(r_sq);
+            let factor = mass / (d_sq * d_sq.sqrt());
+            far_ax += dx * factor;
+            far_ay += dy * factor;
+        }
+        for &(px, py, ax, ay) in &sample.raw {
+            let mut pax = far_ax;
+            let mut pay = far_ay;
+            let mut overlaps = false;
+            for &(cx, cy, r_sq, mass) in &near_planets {
+                let dx = cx - px;
+                let dy = cy - py;
+                let mut d_sq = dx * dx + dy * dy;
+                if d_sq < r_sq * 0.90 {
+                    overlaps = true;
+                    break;
+                }
+                d_sq = d_sq.max(r_sq);
+                let factor = mass / (d_sq * d_sq.sqrt());
+                pax += dx * factor;
+                pay += dy * factor;
+            }
+            if overlaps {
+                continue;
+            }
+            residual_x += ax - pax;
+            residual_y += ay - pay;
+            residual_count += 1;
+        }
+        let sample_count = sample.count;
+        let sample_consistency = sample.cached_consistency;
+        if residual_count == 0 {
+            self.residual_cells.insert(key, (0.0, 0.0, 0.0, sample_count));
+            return (0.0, 0.0, 0.0);
+        }
+        let rx = residual_x / residual_count as f64;
+        let ry = residual_y / residual_count as f64;
+        let weight = (residual_count as f64 / 6.0).min(1.0) * sample_consistency;
+        self.residual_cells.insert(key, (rx, ry, weight, sample_count));
+        (rx, ry, weight)
+    }
+
+    pub fn residual_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
+        let key = (
+            (px / RESIDUAL_GRID).floor() as i32,
+            (py / RESIDUAL_GRID).floor() as i32,
+        );
+        if let Some(&cached) = self.residual_cache.get(&key) {
+            return cached;
+        }
+        let qx = (key.0 as f64 + 0.5) * RESIDUAL_GRID;
+        let qy = (key.1 as f64 + 0.5) * RESIDUAL_GRID;
+        let cell_x = (qx / CELL_SIZE).floor() as i32;
+        let cell_y = (qy / CELL_SIZE).floor() as i32;
+        let inv_cell_sq = 1.0 / (CELL_SIZE * CELL_SIZE);
+        let mut wx = 0.0;
+        let mut wy = 0.0;
+        let mut wt = 0.0;
+        let mut cov = 0.0;
+        for xi in (cell_x - 2)..=(cell_x + 2) {
+            for yi in (cell_y - 2)..=(cell_y + 2) {
+                let (center_x, center_y, count) = match self.cells.get(&(xi, yi)) {
+                    Some(s) => (s.center_x, s.center_y, s.count),
+                    None => continue,
+                };
+                let (rx, ry, rel) = self.cell_residual((xi, yi));
+                let d_sq = (qx - center_x).powi(2) + (qy - center_y).powi(2);
+                let kernel = 1.0 / (1.0 + 2.0 * d_sq * inv_cell_sq);
+                let w = kernel * rel;
+                wx += rx * w;
+                wy += ry * w;
+                wt += kernel;
+                cov += kernel * (count as f64 / 8.0).min(1.0);
+            }
+        }
+        let result = if wt > 0.0 {
+            let shrink = wt + 0.6;
+            (wx / shrink, wy / shrink, (cov * 0.6).min(1.0))
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        self.residual_cache.insert(key, result);
+        result
+    }
+
+    fn record_free_point(&mut self, px: f64, py: f64) {
+        if px < -20.0 || px > 1905.0 || py < -20.0 || py > 1080.0 {
+            return;
+        }
+        let bkey = (
+            (px / FREE_SPACE_BIN).floor() as i32,
+            (py / FREE_SPACE_BIN).floor() as i32,
+        );
+        let bucket = self.free_space.entry(bkey).or_default();
+        for &(ex, ey) in bucket.iter() {
+            if (px - ex).powi(2) + (py - ey).powi(2) <= 16.0 {
+                return;
+            }
+        }
+        if bucket.len() < 24 {
+            bucket.push((px, py));
+        }
+    }
+
+    pub fn max_clear_radius(&self, x: f64, y: f64) -> f64 {
+        let bx = (x / FREE_SPACE_BIN).floor() as i32;
+        let by = (y / FREE_SPACE_BIN).floor() as i32;
+        let mut min_d_sq = 1681.0f64;
+        for ix in (bx - 2)..=(bx + 2) {
+            for iy in (by - 2)..=(by + 2) {
+                if let Some(bucket) = self.free_space.get(&(ix, iy)) {
+                    for &(fx, fy) in bucket {
+                        let d_sq = (x - fx).powi(2) + (y - fy).powi(2);
+                        if d_sq < min_d_sq {
+                            min_d_sq = d_sq;
+                        }
+                    }
+                }
+            }
+        }
+        min_d_sq.sqrt()
+    }
+
+    fn invalidate_cache_around(&mut self, x: f64, y: f64) {
+        if self.acceleration_cache.is_empty() && self.residual_cache.is_empty() {
+            return;
+        }
+        let cx = (x / CELL_SIZE).floor() as i32;
+        let cy = (y / CELL_SIZE).floor() as i32;
+        let ratio = CELL_SIZE / RESIDUAL_GRID;
+        let min_kx = ((cx - 2) as f64 * ratio).floor() as i32;
+        let max_kx = ((cx + 3) as f64 * ratio).ceil() as i32;
+        let min_ky = ((cy - 2) as f64 * ratio).floor() as i32;
+        let max_ky = ((cy + 3) as f64 * ratio).ceil() as i32;
+        for kx in min_kx..=max_kx {
+            for ky in min_ky..=max_ky {
+                self.acceleration_cache.remove(&(kx, ky));
+                self.residual_cache.remove(&(kx, ky));
+            }
+        }
+    }
+
+    pub fn observe_drop_acceleration(&mut self, origin: Point, acceleration: Point) {
+        let cell_key = (
+            (origin.x / CELL_SIZE).floor() as i32,
+            (origin.y / CELL_SIZE).floor() as i32,
+        );
+        self.cells
+            .entry(cell_key)
+            .or_default()
+            .add(origin, acceleration);
+        self.samples += 1;
+        self.residual_cells.remove(&cell_key);
+        self.invalidate_cache_around(origin.x, origin.y);
+    }
+
+    fn local_residual_samples(
+        &self,
+        cx: f64,
+        cy: f64,
+        exclude_ptrs: &[*const ImpactCluster],
+        max_dist: f64,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        let cell_x = (cx / CELL_SIZE).floor() as i32;
+        let cell_y = (cy / CELL_SIZE).floor() as i32;
+        let max_d_sq = max_dist * max_dist;
+        let limit_other_sq = (max_dist + 180.0).powi(2);
+        let others: Vec<&ImpactCluster> = self
+            .impact_clusters
+            .iter()
+            .filter(|o| {
+                let ptr = *o as *const ImpactCluster;
+                !exclude_ptrs.contains(&ptr)
+                    && {
+                        let d2 = (o.center_x - cx).powi(2) + (o.center_y - cy).powi(2);
+                        d2 > 144.0 && d2 <= limit_other_sq
+                    }
+            })
+            .collect();
+        let mut candidates: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        let cell_span = (max_dist / CELL_SIZE).ceil().max(1.0) as i32;
+        for xi in (cell_x - cell_span)..=(cell_x + cell_span) {
+            for yi in (cell_y - cell_span)..=(cell_y + cell_span) {
+                let cell = match self.cells.get(&(xi, yi)) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                for &(px, py, ax, ay) in &cell.raw {
+                    let d_sq = (cx - px).powi(2) + (cy - py).powi(2);
+                    if d_sq > max_d_sq || d_sq < 324.0 {
+                        continue;
+                    }
+                    let mut rax = ax;
+                    let mut ray = ay;
+                    let mut skip = false;
+                    for o in &others {
+                        let odx = o.center_x - px;
+                        let ody = o.center_y - py;
+                        let od_sq = odx * odx + ody * ody;
+                        if od_sq <= o.radius * o.radius * 0.90 {
+                            skip = true;
+                            break;
+                        }
+                        let od = od_sq.sqrt();
+                        let oa = o.mass / (od_sq * od);
+                        rax -= odx * oa;
+                        ray -= ody * oa;
+                    }
+                    if skip {
+                        continue;
+                    }
+                    let rmag_sq = rax * rax + ray * ray;
+                    if rmag_sq < 0.0049 {
+                        continue;
+                    }
+                    candidates.push((d_sq / (rmag_sq + 0.05), px, py, rax, ray));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        candidates
+            .into_iter()
+            .take(18)
+            .map(|(_, px, py, rax, ray)| (px, py, rax, ray))
+            .collect()
+    }
+
+    fn gravity_fit_loss(
+        &self,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        samples: &[(f64, f64, f64, f64)],
+    ) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let m = r.powi(3) / 10.0;
+        let r_in_sq = (r - 1.2).powi(2);
+        let mut total = 0.0;
+        for &(px, py, rax, ray) in samples {
+            let dx = cx - px;
+            let dy = cy - py;
+            let d_sq = dx * dx + dy * dy;
+            if d_sq < r_in_sq {
+                total += 0.40;
+                continue;
+            }
+            let d = d_sq.sqrt();
+            let f = m / (d_sq * d);
+            let err_sq = (rax - dx * f).powi(2) + (ray - dy * f).powi(2);
+            let norm = 0.08 + rax * rax + ray * ray;
+            total += (err_sq / norm).min(0.35);
+        }
+        total / samples.len() as f64
+    }
+
+    fn gravity_radius_estimates(
+        cx: f64,
+        cy: f64,
+        samples: &[(f64, f64, f64, f64)],
+    ) -> Vec<f64> {
+        let mut ests = Vec::new();
+        for &(px, py, rax, ray) in samples {
+            let dx = cx - px;
+            let dy = cy - py;
+            let d = (dx * dx + dy * dy).sqrt();
+            if !(19.0..=145.0).contains(&d) {
+                continue;
+            }
+            let amag = rax.hypot(ray);
+            if amag < 0.08 {
+                continue;
+            }
+            let dot = rax * dx + ray * dy;
+            if dot / (amag * d) >= 0.72 {
+                let m_est = dot * d;
+                if (650.0..=7000.0).contains(&m_est) {
+                    ests.push((10.0 * m_est).cbrt().clamp(20.0, 40.0));
+                }
+            }
+        }
+        ests.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        ests
+    }
+
+    fn local_free_points(&self, cx: f64, cy: f64, radius: f64) -> Vec<(f64, f64)> {
+        let bx = (cx / FREE_SPACE_BIN).floor() as i32;
+        let by = (cy / FREE_SPACE_BIN).floor() as i32;
+        let span = (radius / FREE_SPACE_BIN).ceil() as i32;
+        let r_sq = radius * radius;
+        let mut pts = Vec::new();
+        for ix in (bx - span)..=(bx + span) {
+            for iy in (by - span)..=(by + span) {
+                if let Some(bucket) = self.free_space.get(&(ix, iy)) {
+                    for &(fx, fy) in bucket {
+                        if (fx - cx).powi(2) + (fy - cy).powi(2) <= r_sq {
+                            pts.push((fx, fy));
+                        }
+                    }
+                }
+            }
+        }
+        pts
+    }
+
+    fn refit_cluster_with_exclude(
+        &self,
+        cluster: &mut ImpactCluster,
+        exclude_ptrs: &[*const ImpactCluster],
+        use_gravity: bool,
+    ) {
+        let c_start = cluster.contacts.len().saturating_sub(24);
+        let contacts = &cluster.contacts[c_start..];
+        let pre_points = &cluster.pre_points[cluster.pre_points.len().saturating_sub(24)..];
+        let normals = &cluster.normals[cluster.normals.len().saturating_sub(24)..];
+        let k = contacts.len();
+        let local_raw = if use_gravity {
+            self.local_residual_samples(cluster.center_x, cluster.center_y, exclude_ptrs, 155.0)
+        } else {
+            Vec::new()
+        };
+        let grav_weight = if local_raw.is_empty() {
+            0.0
+        } else if local_raw.len() >= 4 {
+            14.0
+        } else {
+            8.0
+        };
+        let local_free = self.local_free_points(cluster.center_x, cluster.center_y, 65.0);
+
+        let fast_clear_r = |cx: f64, cy: f64| -> f64 {
+            let mut min_sq = 1681.0f64;
+            for &(fx, fy) in &local_free {
+                let dx = cx - fx;
+                if dx > -41.0 && dx < 41.0 {
+                    let dy = cy - fy;
+                    if dy > -41.0 && dy < 41.0 {
+                        let d_sq = dx * dx + dy * dy;
+                        if d_sq < min_sq {
+                            min_sq = d_sq;
+                        }
+                    }
+                }
+            }
+            min_sq.sqrt()
+        };
+
+        if k == 0 {
+            if local_raw.len() < 2 {
+                return;
+            }
+            let mut best_cx = cluster.center_x;
+            let mut best_cy = cluster.center_y;
+            let r_ests = Self::gravity_radius_estimates(best_cx, best_cy, &local_raw);
+            let mut best_r = if !r_ests.is_empty() {
+                r_ests[r_ests.len() / 2]
+            } else {
+                cluster.radius.clamp(20.0, 40.0)
+            };
+            let score_flyby = |cx: f64, cy: f64, r: f64| -> f64 {
+                let mut loss = grav_weight * self.gravity_fit_loss(cx, cy, r, &local_raw);
+                let clear_r = fast_clear_r(cx, cy);
+                if clear_r < r - 0.5 {
+                    loss += 60.0 * (r - 0.5 - clear_r).powi(2);
+                }
+                loss
+            };
+            let mut best_loss = score_flyby(best_cx, best_cy, best_r);
+            for step in [3.0, 0.8] {
+                for _ in 0..6 {
+                    let mut improved = false;
+                    let bx = best_cx;
+                    let by = best_cy;
+                    for dx in [-step, 0.0, step] {
+                        for dy in [-step, 0.0, step] {
+                            if dx == 0.0 && dy == 0.0 {
+                                continue;
+                            }
+                            let nx_c = bx + dx;
+                            let ny_c = by + dy;
+                            let r_cand_list = Self::gravity_radius_estimates(nx_c, ny_c, &local_raw);
+                            let nr = if !r_cand_list.is_empty() {
+                                r_cand_list[r_cand_list.len() / 2]
+                            } else {
+                                best_r
+                            };
+                            let l = score_flyby(nx_c, ny_c, nr);
+                            if l + 1e-4 < best_loss {
+                                best_loss = l;
+                                best_cx = nx_c;
+                                best_cy = ny_c;
+                                best_r = nr;
+                                improved = true;
+                            }
+                        }
+                    }
+                    if !improved {
+                        break;
+                    }
+                }
+            }
+            for r_step in [1.5, 0.4] {
+                for dr in [-r_step, r_step] {
+                    let nr = (best_r + dr).clamp(20.0, 40.0);
+                    let l = score_flyby(best_cx, best_cy, nr);
+                    if l + 1e-4 < best_loss {
+                        best_loss = l;
+                        best_r = nr;
+                    }
+                }
+            }
+            cluster.center_x = best_cx;
+            cluster.center_y = best_cy;
+            cluster.radius = best_r;
+            cluster.mass = best_r.powi(3) / 10.0;
+            return;
+        }
+
+        if k == 1 {
+            let p = contacts[0];
+            let q = pre_points[0];
+            let (nx, ny) = normals[0];
+            let base_angle = ny.atan2(nx);
+            let r0 = cluster.radius.clamp(20.0, 40.0);
+            let r_cands = [20.0, 24.0, 28.0, 32.0, 36.0, 40.0];
+            let mut best_loss = f64::INFINITY;
+            let mut best_cx = cluster.center_x;
+            let mut best_cy = cluster.center_y;
+            let mut best_r = r0;
+            for deg_off in [0.0f64, -10.0, 10.0, -22.0, 22.0] {
+                let ang = base_angle + deg_off.to_radians();
+                let ux = ang.cos();
+                let uy = ang.sin();
+                for r in r_cands {
+                    let cx = p.x + r * ux;
+                    let cy = p.y + r * uy;
+                    let dq = (q.x - cx).hypot(q.y - cy);
+                    let clear_r = fast_clear_r(cx, cy);
+                    let mut loss = (if local_raw.is_empty() {
+                        (r - r0).abs() * 0.05
+                    } else {
+                        0.0
+                    }) + deg_off.abs() * 0.06;
+                    if dq <= r + 0.3 {
+                        loss += 60.0 * (r + 0.8 - dq).powi(2);
+                    }
+                    if clear_r < r - 0.8 {
+                        loss += 80.0 * (r - 0.8 - clear_r).powi(2);
+                    }
+                    if !local_raw.is_empty() {
+                        loss += grav_weight * self.gravity_fit_loss(cx, cy, r, &local_raw);
+                    }
+                    if loss < best_loss {
+                        best_loss = loss;
+                        best_cx = cx;
+                        best_cy = cy;
+                        best_r = r;
+                    }
+                }
+            }
+            if !local_raw.is_empty() {
+                for r_step in [1.5, 0.4] {
+                    for _ in 0..3 {
+                        let mut changed = false;
+                        for dr in [-r_step, r_step] {
+                            let nr = (best_r + dr).clamp(20.0, 40.0);
+                            let mag = (best_cx - p.x).hypot(best_cy - p.y) + 1e-6;
+                            let ux = (best_cx - p.x) / mag;
+                            let uy = (best_cy - p.y) / mag;
+                            let nx_c = p.x + nr * ux;
+                            let ny_c = p.y + nr * uy;
+                            let clear_r = fast_clear_r(nx_c, ny_c);
+                            let mut l = grav_weight * self.gravity_fit_loss(nx_c, ny_c, nr, &local_raw);
+                            if clear_r < nr - 0.8 {
+                                l += 80.0 * (nr - 0.8 - clear_r).powi(2);
+                            }
+                            if l + 1e-4 < best_loss {
+                                best_loss = l;
+                                best_cx = nx_c;
+                                best_cy = ny_c;
+                                best_r = nr;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                }
+            }
+            cluster.center_x = best_cx;
+            cluster.center_y = best_cy;
+            cluster.radius = best_r.clamp(20.0, 40.0);
+            cluster.mass = cluster.radius.powi(3) / 10.0;
+            return;
+        }
+
+        let cluster_radius = cluster.radius;
+        let score_state = |cx: f64,
+                           cy: f64,
+                           r_override: Option<f64>,
+                           with_grav: bool,
+                           with_clear: bool|
+         -> (f64, f64) {
+            let mut dists = Vec::with_capacity(k);
+            let mut sum_d = 0.0;
+            for p in contacts {
+                let d = (p.x - cx).hypot(p.y - cy);
+                dists.push(d);
+                sum_d += d;
+            }
+            let mean_d = sum_d / k as f64;
+            let r = r_override.unwrap_or(mean_d).clamp(20.0, 40.0);
+            let mut loss = dists.iter().map(|d| (d - r).powi(2)).sum::<f64>() / k as f64;
+            if k <= 2 {
+                let radius_prior = if !local_raw.is_empty() { 0.03 } else { 0.12 };
+                loss = 0.15 * loss + radius_prior * (r - cluster_radius).powi(2);
+            }
+            if r_override.is_none() && !(20.0..=40.0).contains(&mean_d) {
+                loss += 4.0 * (mean_d - r).powi(2);
+            }
+            let mut normal_term = 0.0;
+            for (((p, q), &(nx, ny)), &d) in contacts
+                .iter()
+                .zip(pre_points.iter())
+                .zip(normals.iter())
+                .zip(dists.iter())
+            {
+                let dq = (q.x - cx).hypot(q.y - cy);
+                if dq <= r + 0.3 {
+                    loss += 60.0 * (r + 0.8 - dq).powi(2) / k as f64;
+                }
+                let cos_n = ((cx - p.x) * nx + (cy - p.y) * ny) / (d + 1e-6);
+                if cos_n < 0.0 {
+                    normal_term += 40.0 * (0.2 - cos_n).powi(2);
+                } else if k == 2 {
+                    normal_term -= 0.4 * cos_n;
+                }
+            }
+            loss += normal_term / k as f64;
+            if with_clear {
+                let clear_r = fast_clear_r(cx, cy);
+                if k <= 2 && clear_r < r - 0.8 {
+                    loss += 80.0 * (r - 0.8 - clear_r).powi(2);
+                } else if k >= 3 && clear_r < r - 1.5 {
+                    loss += 40.0 * (r - 1.5 - clear_r).powi(2);
+                }
+            }
+            if with_grav && !local_raw.is_empty() {
+                loss += grav_weight * self.gravity_fit_loss(cx, cy, r, &local_raw);
+            }
+            (loss, r)
+        };
+
+        let mut seeds: Vec<(f64, f64)> = vec![(cluster.center_x, cluster.center_y)];
+        let tail_start = contacts.len().saturating_sub(6);
+        let recent_pts = &contacts[tail_start..];
+        let recent_norms = &normals[normals.len().saturating_sub(recent_pts.len())..];
+        for (p, &(nx, ny)) in recent_pts.iter().zip(recent_norms.iter()) {
+            for r in [22.0, 28.0, 35.0] {
+                seeds.push((p.x + r * nx, p.y + r * ny));
+            }
+        }
+        for i in 0..recent_pts.len() {
+            let p1 = recent_pts[i];
+            for j in (i + 1)..recent_pts.len() {
+                let p2 = recent_pts[j];
+                let chord_x = p2.x - p1.x;
+                let chord_y = p2.y - p1.y;
+                let chord = chord_x.hypot(chord_y);
+                if !(3.0..=78.0).contains(&chord) {
+                    continue;
+                }
+                let mx = 0.5 * (p1.x + p2.x);
+                let my = 0.5 * (p1.y + p2.y);
+                let px = -chord_y / chord;
+                let py = chord_x / chord;
+                for r in [23.0, 29.0, 36.0] {
+                    if chord <= 2.0 * r {
+                        let h = (r * r - 0.25 * chord * chord).max(0.0).sqrt();
+                        seeds.push((mx + h * px, my + h * py));
+                        seeds.push((mx - h * px, my - h * py));
+                    }
+                }
+                for p3 in &recent_pts[(j + 1)..] {
+                    let denom = 2.0
+                        * (p1.x * (p2.y - p3.y) + p2.x * (p3.y - p1.y) + p3.x * (p1.y - p2.y));
+                    if denom.abs() > 25.0 {
+                        let s1 = p1.x * p1.x + p1.y * p1.y;
+                        let s2 = p2.x * p2.x + p2.y * p2.y;
+                        let s3 = p3.x * p3.x + p3.y * p3.y;
+                        let ux_c = (s1 * (p2.y - p3.y)
+                            + s2 * (p3.y - p1.y)
+                            + s3 * (p1.y - p2.y))
+                            / denom;
+                        let uy_c = (s1 * (p3.x - p2.x)
+                            + s2 * (p1.x - p3.x)
+                            + s3 * (p2.x - p1.x))
+                            / denom;
+                        let cr = (p1.x - ux_c).hypot(p1.y - uy_c);
+                        if (19.0..=41.0).contains(&cr) {
+                            seeds.push((ux_c, uy_c));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut coarse_ranked: Vec<(f64, f64, f64)> = seeds
+            .iter()
+            .map(|&(sx, sy)| (score_state(sx, sy, None, false, false).0, sx, sy))
+            .collect();
+        coarse_ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        coarse_ranked.truncate(24);
+
+        let mut geom_ranked: Vec<(f64, f64, f64)> = coarse_ranked
+            .iter()
+            .map(|&(_, sx, sy)| (score_state(sx, sy, None, false, true).0, sx, sy))
+            .collect();
+        geom_ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        geom_ranked.truncate(8);
+
+        let mut best_cx = cluster.center_x;
+        let mut best_cy = cluster.center_y;
+        let (mut best_loss, mut best_r) = score_state(best_cx, best_cy, None, true, true);
+        for &(_, sx, sy) in &geom_ranked {
+            let (loss, r) = score_state(sx, sy, None, true, true);
+            if loss < best_loss {
+                best_loss = loss;
+                best_r = r;
+                best_cx = sx;
+                best_cy = sy;
+            }
+            if !local_raw.is_empty() {
+                let r_ests = Self::gravity_radius_estimates(sx, sy, &local_raw);
+                if !r_ests.is_empty() {
+                    let gr = r_ests[r_ests.len() / 2];
+                    let (l2, r2) = score_state(sx, sy, Some(gr), true, true);
+                    if l2 < best_loss {
+                        best_loss = l2;
+                        best_r = r2;
+                        best_cx = sx;
+                        best_cy = sy;
+                    }
+                }
+            }
+        }
+
+        let steps: &[f64] = if use_gravity { &[2.0, 0.5] } else { &[2.0] };
+        for &step in steps {
+            for _ in 0..4 {
+                let mut improved = false;
+                let base_x = best_cx;
+                let base_y = best_cy;
+                for dx in [-step, 0.0, step] {
+                    for dy in [-step, 0.0, step] {
+                        if dx == 0.0 && dy == 0.0 {
+                            continue;
+                        }
+                        let (loss, r) = score_state(base_x + dx, base_y + dy, None, true, true);
+                        if loss + 1e-4 < best_loss {
+                            best_loss = loss;
+                            best_r = r;
+                            best_cx = base_x + dx;
+                            best_cy = base_y + dy;
+                            improved = true;
+                        }
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+        if !local_raw.is_empty() || k <= 2 {
+            for r_step in [1.5, 0.4] {
+                for _ in 0..2 {
+                    let mut improved = false;
+                    for dr in [-r_step, r_step] {
+                        let nr = (best_r + dr).clamp(20.0, 40.0);
+                        let (loss, r) = score_state(best_cx, best_cy, Some(nr), true, true);
+                        if loss + 1e-4 < best_loss {
+                            best_loss = loss;
+                            best_r = r;
+                            improved = true;
+                        }
+                    }
+                    if !improved {
+                        break;
+                    }
+                }
+            }
+        }
+        let clear_r = fast_clear_r(best_cx, best_cy);
+        let final_r = if k <= 2 {
+            best_r.min(clear_r.max(20.0)).clamp(20.0, 40.0)
+        } else {
+            best_r.min((clear_r + 0.5).max(20.0)).clamp(20.0, 40.0)
+        };
+        cluster.center_x = best_cx;
+        cluster.center_y = best_cy;
+        cluster.radius = final_r;
+        cluster.mass = final_r.powi(3) / 10.0;
+    }
+
+    fn cluster_fit_valid(cluster: &ImpactCluster) -> bool {
+        let contacts = &cluster.contacts[cluster.contacts.len().saturating_sub(24)..];
+        let pre_points = &cluster.pre_points[cluster.pre_points.len().saturating_sub(24)..];
+        let k = contacts.len();
+        if k <= 1 {
+            return true;
+        }
+        for (idx, p1) in contacts.iter().enumerate() {
+            for p2 in &contacts[(idx + 1)..] {
+                if (p1.x - p2.x).powi(2) + (p1.y - p2.y).powi(2) > 6642.0 {
+                    return false;
+                }
+            }
+        }
+        let cx = cluster.center_x;
+        let cy = cluster.center_y;
+        let r = cluster.radius;
+        let dists: Vec<f64> = contacts.iter().map(|p| (p.x - cx).hypot(p.y - cy)).collect();
+        let rms = (dists.iter().map(|d| (d - r).powi(2)).sum::<f64>() / k as f64).sqrt();
+        if rms > 3.8 || dists.iter().any(|d| (d - r).abs() > 6.5) {
+            return false;
+        }
+        for (q, &d) in pre_points.iter().zip(dists.iter()) {
+            let dq = (q.x - cx).hypot(q.y - cy);
+            if dq < d - 1.5 || dq < r - 3.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn merge_overlapping_clusters(&mut self) {
+        let mut i = 0usize;
+        while i < self.impact_clusters.len() {
+            let mut merged = false;
+            for j in (i + 1)..self.impact_clusters.len() {
+                let c1 = &self.impact_clusters[i];
+                let c2 = &self.impact_clusters[j];
+                let dist = (c1.center_x - c2.center_x).hypot(c1.center_y - c2.center_y);
+                let contact_on_surface = (c2.contacts.len() == 1
+                    && c1.contacts.len() >= 2
+                    && ((c2.contacts[0].x - c1.center_x).hypot(c2.contacts[0].y - c1.center_y)
+                        - c1.radius)
+                        .abs()
+                        <= 5.5)
+                    || (c1.contacts.len() == 1
+                        && c2.contacts.len() >= 2
+                        && ((c1.contacts[0].x - c2.center_x)
+                            .hypot(c1.contacts[0].y - c2.center_y)
+                            - c2.radius)
+                            .abs()
+                            <= 5.5);
+                if dist < (c1.radius + c2.radius - 1.5) || contact_on_surface {
+                    let c1_tail = &c1.contacts[c1.contacts.len().saturating_sub(12)..];
+                    let c2_tail = &c2.contacts[c2.contacts.len().saturating_sub(12)..];
+                    let mut span_ok = true;
+                    'span: for p1 in c1_tail {
+                        for p2 in c2_tail {
+                            if (p1.x - p2.x).powi(2) + (p1.y - p2.y).powi(2) > 6642.0 {
+                                span_ok = false;
+                                break 'span;
+                            }
+                        }
+                    }
+                    if span_ok {
+                        let mut combined_contacts = c1.contacts.clone();
+                        combined_contacts.extend_from_slice(&c2.contacts);
+                        let mut combined_pre = c1.pre_points.clone();
+                        combined_pre.extend_from_slice(&c2.pre_points);
+                        let mut combined_normals = c1.normals.clone();
+                        combined_normals.extend_from_slice(&c2.normals);
+                        let mut trial = ImpactCluster {
+                            center_x: 0.5 * (c1.center_x + c2.center_x),
+                            center_y: 0.5 * (c1.center_y + c2.center_y),
+                            radius: 0.5 * (c1.radius + c2.radius),
+                            mass: c1.mass,
+                            contacts: combined_contacts,
+                            pre_points: combined_pre,
+                            normals: combined_normals,
+                            hits: c1.hits + c2.hits,
+                        };
+                        let excl = [
+                            c1 as *const ImpactCluster,
+                            c2 as *const ImpactCluster,
+                        ];
+                        self.refit_cluster_with_exclude(&mut trial, &excl, false);
+                        if Self::cluster_fit_valid(&trial) {
+                            self.impact_clusters[i] = trial;
+                            self.impact_clusters.remove(j);
+                            let mut refitted = self.impact_clusters[i].clone();
+                            let excl_i = [&self.impact_clusters[i] as *const ImpactCluster];
+                            self.refit_cluster_with_exclude(&mut refitted, &excl_i, true);
+                            self.impact_clusters[i] = refitted;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if dist >= 40.0 {
+                        let c1_len = self.impact_clusters[i].contacts.len();
+                        let c2_len = self.impact_clusters[j].contacts.len();
+                        if c1_len >= c2_len && c1_len >= 3 {
+                            let r1 = self.impact_clusters[i].radius;
+                            let new_r2 = self.impact_clusters[j].radius.min(dist - r1).max(20.0);
+                            self.impact_clusters[j].radius = new_r2;
+                            self.impact_clusters[j].mass = new_r2.powi(3) / 10.0;
+                        } else if c2_len > c1_len && c2_len >= 3 {
+                            let r2 = self.impact_clusters[j].radius;
+                            let new_r1 = self.impact_clusters[i].radius.min(dist - r2).max(20.0);
+                            self.impact_clusters[i].radius = new_r1;
+                            self.impact_clusters[i].mass = new_r1.powi(3) / 10.0;
+                        }
+                    }
+                }
+            }
+            if !merged {
+                i += 1;
+            }
+        }
+    }
+
+    fn joint_optimize_clusters(&mut self, exclusions: &[Point]) -> bool {
+        if self.impact_clusters.is_empty() || self.samples < 8 {
+            return false;
+        }
+        let mut keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
+        keys.sort_unstable();
+        let mut raw_samples: Vec<(f64, f64, f64, f64)> = Vec::new();
+        'collect: for k in keys {
+            let raw = &self.cells[&k].raw;
+            if raw.is_empty() {
+                continue;
+            }
+            let step = (raw.len() / 6).max(1);
+            for item in raw.iter().step_by(step) {
+                raw_samples.push(*item);
+                if raw_samples.len() >= 2048 {
+                    break 'collect;
+                }
+            }
+        }
+        if raw_samples.len() < 6 {
+            return false;
+        }
+        let n_planets = self.impact_clusters.len();
+        let n_samples = raw_samples.len();
+        let mut px: Vec<f64> = self.impact_clusters.iter().map(|c| c.center_x).collect();
+        let mut py: Vec<f64> = self.impact_clusters.iter().map(|c| c.center_y).collect();
+        let mut pr: Vec<f64> = self.impact_clusters.iter().map(|c| c.radius).collect();
+        let old_sig: Vec<(i64, i64, i64)> = self
+            .impact_clusters
+            .iter()
+            .map(|c| {
+                (
+                    (c.center_x * 100.0).round() as i64,
+                    (c.center_y * 100.0).round() as i64,
+                    (c.radius * 100.0).round() as i64,
+                )
+            })
+            .collect();
+
+        let mut contacts: Vec<(f64, f64)> = Vec::new();
+        let mut pre_pts: Vec<(f64, f64)> = Vec::new();
+        let mut c_offsets: Vec<usize> = vec![0];
+        for cl in &self.impact_clusters {
+            let tc = &cl.contacts[cl.contacts.len().saturating_sub(24)..];
+            let tp = &cl.pre_points[cl.pre_points.len().saturating_sub(24)..];
+            for (pt, pre) in tc.iter().zip(tp.iter()) {
+                contacts.push((pt.x, pt.y));
+                pre_pts.push((pre.x, pre.y));
+            }
+            c_offsets.push(contacts.len());
+        }
+        let mut free_pts: Vec<(f64, f64)> = Vec::new();
+        for bucket in self.free_space.values() {
+            for &pt in bucket.iter().take(4) {
+                free_pts.push(pt);
+            }
+        }
+
+        let mut tot_ax = vec![0.0; n_samples];
+        let mut tot_ay = vec![0.0; n_samples];
+        for (s, &(sx, sy, _, _)) in raw_samples.iter().enumerate() {
+            let mut ax = 0.0;
+            let mut ay = 0.0;
+            for p in 0..n_planets {
+                let dx = px[p] - sx;
+                let dy = py[p] - sy;
+                let r2 = pr[p] * pr[p];
+                let d2 = (dx * dx + dy * dy).max(r2);
+                let f = (pr[p] * pr[p] * pr[p] * 0.1) / (d2 * d2.sqrt());
+                ax += dx * f;
+                ay += dy * f;
+            }
+            tot_ax[s] = ax;
+            tot_ay[s] = ay;
+        }
+        let mut other_ax = vec![0.0; n_samples];
+        let mut other_ay = vec![0.0; n_samples];
+
+        for _sweep in 0..3 {
+            for p in 0..n_planets {
+                let mut cx = px[p];
+                let mut cy = py[p];
+                let mut r = pr[p];
+                let m = r * r * r * 0.1;
+                let r2 = r * r;
+                for (s, &(sx, sy, _, _)) in raw_samples.iter().enumerate() {
+                    let dx = cx - sx;
+                    let dy = cy - sy;
+                    let d2 = (dx * dx + dy * dy).max(r2);
+                    let f = m / (d2 * d2.sqrt());
+                    other_ax[s] = tot_ax[s] - dx * f;
+                    other_ay[s] = tot_ay[s] - dy * f;
+                }
+                let c_start = c_offsets[p];
+                let c_end = c_offsets[p + 1];
+                let mut cur_obj = eval_planet_obj(
+                    p,
+                    cx,
+                    cy,
+                    r,
+                    &px,
+                    &py,
+                    &pr,
+                    &raw_samples,
+                    &other_ax,
+                    &other_ay,
+                    &contacts[c_start..c_end],
+                    &pre_pts[c_start..c_end],
+                    &free_pts,
+                    exclusions,
+                );
+                if cur_obj >= 1e29 {
+                    continue;
+                }
+                for _iter in 0..3 {
+                    let mut h = [0.0f64; 9];
+                    let mut g = [0.0f64; 3];
+                    let m_cur = r * r * r * 0.1;
+                    let r_min_sq = (r - 0.5).powi(2);
+                    let g_cnt = raw_samples
+                        .iter()
+                        .filter(|&&(sx, sy, _, _)| {
+                            let d2 = (cx - sx).powi(2) + (cy - sy).powi(2);
+                            d2 <= 210.0 * 210.0 && d2 >= r_min_sq
+                        })
+                        .count();
+                    let gw = if g_cnt > 0 {
+                        (if g_cnt >= 6 { 16.0 } else { 10.0 }) / g_cnt as f64
+                    } else {
+                        0.0
+                    };
+                    for (s, &(sx, sy, sax, say)) in raw_samples.iter().enumerate() {
+                        let dx = cx - sx;
+                        let dy = cy - sy;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > 210.0 * 210.0 || d2 < r_min_sq {
+                            continue;
+                        }
+                        let d = d2.sqrt();
+                        let inv_d3 = 1.0 / (d2 * d);
+                        let inv_d5 = inv_d3 / d2;
+                        let ax_p = m_cur * dx * inv_d3;
+                        let ay_p = m_cur * dy * inv_d3;
+                        let rax = sax - other_ax[s];
+                        let ray = say - other_ay[s];
+                        let ex = ax_p - rax;
+                        let ey = ay_p - ray;
+                        let norm = 0.06 + rax * rax + ray * ray;
+                        let ratio = (ex * ex + ey * ey) / norm;
+                        let w = gw / (norm * (1.0 + 4.0 * ratio));
+                        let jx = [
+                            m_cur * (inv_d3 - 3.0 * dx * dx * inv_d5),
+                            -3.0 * m_cur * dx * dy * inv_d5,
+                            (3.0 / r) * ax_p,
+                        ];
+                        let jy = [
+                            jx[1],
+                            m_cur * (inv_d3 - 3.0 * dy * dy * inv_d5),
+                            (3.0 / r) * ay_p,
+                        ];
+                        for a in 0..3 {
+                            g[a] -= w * (jx[a] * ex + jy[a] * ey);
+                            for b in 0..3 {
+                                h[3 * a + b] += w * (jx[a] * jx[b] + jy[a] * jy[b]);
+                            }
+                        }
+                    }
+                    let n_c = c_end - c_start;
+                    if n_c > 0 {
+                        let cw = 3.5 / n_c as f64;
+                        for &(kx, ky) in &contacts[c_start..c_end] {
+                            let dx = cx - kx;
+                            let dy = cy - ky;
+                            let d = dx.hypot(dy);
+                            if d < 1e-6 {
+                                continue;
+                            }
+                            let err = d - r;
+                            let j = [dx / d, dy / d, -1.0];
+                            for a in 0..3 {
+                                g[a] -= cw * j[a] * err;
+                                for b in 0..3 {
+                                    h[3 * a + b] += cw * j[a] * j[b];
+                                }
+                            }
+                        }
+                    }
+                    h[0] += 0.25;
+                    h[4] += 0.25;
+                    h[8] += 0.50;
+                    let mut delta = match solve_3x3(&h, &g) {
+                        Some(d) => d,
+                        None => break,
+                    };
+                    let step_pos = delta[0].hypot(delta[1]);
+                    if step_pos > 4.0 {
+                        let sc = 4.0 / step_pos;
+                        delta[0] *= sc;
+                        delta[1] *= sc;
+                    }
+                    delta[2] = delta[2].clamp(-2.5, 2.5);
+                    let mut accepted = false;
+                    for alpha in [1.0, 0.5, 0.25, 0.125] {
+                        let ncx = cx + alpha * delta[0];
+                        let ncy = cy + alpha * delta[1];
+                        let nr = (r + alpha * delta[2]).clamp(20.0, 40.0);
+                        let nobj = eval_planet_obj(
+                            p,
+                            ncx,
+                            ncy,
+                            nr,
+                            &px,
+                            &py,
+                            &pr,
+                            &raw_samples,
+                            &other_ax,
+                            &other_ay,
+                            &contacts[c_start..c_end],
+                            &pre_pts[c_start..c_end],
+                            &free_pts,
+                            exclusions,
+                        );
+                        if nobj + 1e-5 < cur_obj {
+                            cx = ncx;
+                            cy = ncy;
+                            r = nr;
+                            cur_obj = nobj;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    if !accepted {
+                        break;
+                    }
+                }
+                px[p] = cx;
+                py[p] = cy;
+                pr[p] = r;
+                let nm = r * r * r * 0.1;
+                let nr2 = r * r;
+                for (s, &(sx, sy, _, _)) in raw_samples.iter().enumerate() {
+                    let dx = cx - sx;
+                    let dy = cy - sy;
+                    let d2 = (dx * dx + dy * dy).max(nr2);
+                    let f = nm / (d2 * d2.sqrt());
+                    tot_ax[s] = other_ax[s] + dx * f;
+                    tot_ay[s] = other_ay[s] + dy * f;
+                }
+            }
+        }
+
+        let mut changed = false;
+        for (i, cl) in self.impact_clusters.iter_mut().enumerate() {
+            let nx = px[i];
+            let ny = py[i];
+            let nr = pr[i].clamp(20.0, 40.0);
+            if nx.is_finite() && ny.is_finite() && nr.is_finite() {
+                cl.center_x = nx;
+                cl.center_y = ny;
+                cl.radius = nr;
+                cl.mass = nr.powi(3) / 10.0;
+                let new_sig = (
+                    (nx * 100.0).round() as i64,
+                    (ny * 100.0).round() as i64,
+                    (nr * 100.0).round() as i64,
+                );
+                if new_sig != old_sig[i] {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn discover_matched_filter_planets(&mut self, exclusions: &[Point]) -> bool {
+        if self.impact_clusters.len() >= 24 || self.samples < 12 {
+            return false;
+        }
+        let mut keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
+        keys.sort_unstable();
+        let mut res_samples = Vec::new();
+        for k in keys {
+            let cell = &self.cells[&k];
+            if cell.count < 2 || cell.cached_consistency < 0.55 {
+                continue;
+            }
+            let sx = cell.center_x;
+            let sy = cell.center_y;
+            let mut rax = cell.mean_ax;
+            let mut ray = cell.mean_ay;
+            let mut inside = false;
+            for cl in &self.impact_clusters {
+                let dx = cl.center_x - sx;
+                let dy = cl.center_y - sy;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= cl.radius * cl.radius * 0.90 {
+                    inside = true;
+                    break;
+                }
+                let d = d2.max(cl.radius * cl.radius).sqrt();
+                let f = cl.mass / (d * d * d);
+                rax -= dx * f;
+                ray -= dy * f;
+            }
+            if inside {
+                continue;
+            }
+            if rax * rax + ray * ray >= 0.0064 {
+                res_samples.push((sx, sy, rax, ray));
+            }
+        }
+        if res_samples.len() < 4 {
+            return false;
+        }
+
+        let known: Vec<(f64, f64, f64)> = self
+            .impact_clusters
+            .iter()
+            .map(|c| (c.center_x, c.center_y, c.radius))
+            .collect();
+        let mut free_pts: Vec<(f64, f64)> = Vec::new();
+        for bucket in self.free_space.values() {
+            for &pt in bucket.iter().take(4) {
+                free_pts.push(pt);
+            }
+        }
+        let mut cy_vals = Vec::new();
+        let mut cy = 30.0;
+        while cy <= BATTLEFIELD_H - 30.0 {
+            cy_vals.push(cy);
+            cy += 24.0;
+        }
+
+        struct ScanCtx {
+            cy_vals: Vec<f64>,
+            res_samples: Vec<(f64, f64, f64, f64)>,
+            known: Vec<(f64, f64, f64)>,
+            free_pts: Vec<(f64, f64)>,
+            exclusions: Vec<Point>,
+        }
+        let ctx = Arc::new(ScanCtx {
+            cy_vals: cy_vals.clone(),
+            res_samples,
+            known,
+            free_pts,
+            exclusions: exclusions.to_vec(),
+        });
+
+        let row_hits = global_pool().par_map(cy_vals.len(), 4, ctx, |ctx, row_idx| {
+            let cy = ctx.cy_vals[row_idx];
+            let mut row_cands: Vec<(f64, f64, f64, f64)> = Vec::new();
+            let mut cx = 30.0;
+            while cx <= BATTLEFIELD_W - 30.0 {
+                let blocked_known = ctx.known.iter().any(|&(kx, ky, kr)| {
+                    let md = kr + 24.0;
+                    (cx - kx).powi(2) + (cy - ky).powi(2) < md * md
+                });
+                if blocked_known {
+                    cx += 24.0;
+                    continue;
+                }
+                let blocked_excl = ctx
+                    .exclusions
+                    .iter()
+                    .any(|p| (cx - p.x).powi(2) + (cy - p.y).powi(2) < 25.0 * 25.0);
+                if blocked_excl {
+                    cx += 24.0;
+                    continue;
+                }
+                let mut num = 0.0;
+                let mut den = 0.0;
+                let mut null_e = 0.0;
+                let mut inward = 0usize;
+                let mut outward = 0usize;
+                for &(sx, sy, ax, ay) in &ctx.res_samples {
+                    let dx = cx - sx;
+                    if dx.abs() > 145.0 {
+                        continue;
+                    }
+                    let dy = cy - sy;
+                    if dy.abs() > 145.0 {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > 145.0 * 145.0 || d2 < 21.0 * 21.0 {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    let a2 = ax * ax + ay * ay;
+                    let amag = a2.sqrt();
+                    let dot = ax * dx + ay * dy;
+                    let cos_a = if amag > 1e-6 { dot / (amag * d) } else { 0.0 };
+                    if amag >= 0.10 {
+                        if cos_a >= 0.68 {
+                            inward += 1;
+                        } else if cos_a <= -0.20 {
+                            outward += 1;
+                        }
+                    }
+                    let inv_d3 = 1.0 / (d2 * d);
+                    num += dot * inv_d3;
+                    den += 1.0 / (d2 * d2);
+                    null_e += a2;
+                }
+                if inward < 4 || inward <= outward * 2 || den <= 1e-12 || null_e < 0.08 {
+                    cx += 24.0;
+                    continue;
+                }
+                let m_est = num / den;
+                if !(720.0..=6700.0).contains(&m_est) {
+                    cx += 24.0;
+                    continue;
+                }
+                let r_est = (10.0 * m_est).cbrt().clamp(20.0, 40.0);
+                let mut clear_sq = 42.0 * 42.0;
+                for &(fx, fy) in &ctx.free_pts {
+                    let dx = cx - fx;
+                    if dx.abs() > 42.0 {
+                        continue;
+                    }
+                    let dy = cy - fy;
+                    if dy.abs() > 42.0 {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < clear_sq {
+                        clear_sq = d2;
+                    }
+                }
+                if clear_sq < (r_est - 0.5).powi(2) {
+                    cx += 24.0;
+                    continue;
+                }
+                let excl_hit = ctx.exclusions.iter().any(|p| {
+                    let md = r_est + 4.0;
+                    (cx - p.x).powi(2) + (cy - p.y).powi(2) < md * md
+                });
+                if excl_hit {
+                    cx += 24.0;
+                    continue;
+                }
+                let m_fit = r_est.powi(3) * 0.1;
+                let mut fit_e = 0.0;
+                for &(sx, sy, ax, ay) in &ctx.res_samples {
+                    let dx = cx - sx;
+                    if dx.abs() > 145.0 {
+                        continue;
+                    }
+                    let dy = cy - sy;
+                    if dy.abs() > 145.0 {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > 145.0 * 145.0 || d2 < 21.0 * 21.0 {
+                        continue;
+                    }
+                    let f = m_fit / (d2 * d2.sqrt());
+                    let ex = ax - dx * f;
+                    let ey = ay - dy * f;
+                    fit_e += ex * ex + ey * ey;
+                }
+                let reduction = (null_e - fit_e) / null_e;
+                if reduction >= 0.58 && (null_e - fit_e) >= 0.08 {
+                    let score = (null_e - fit_e) * reduction;
+                    row_cands.push((score, cx, cy, r_est));
+                }
+                cx += 24.0;
+            }
+            row_cands
+        });
+
+        let mut best: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for cands in row_hits {
+            for (score, cx, cy, r_est) in cands {
+                let mut replaced = false;
+                for item in &mut best {
+                    if (cx - item.1).powi(2) + (cy - item.2).powi(2) < 75.0 * 75.0 {
+                        if score > item.0 {
+                            *item = (score, cx, cy, r_est);
+                        }
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    if best.len() < 4 {
+                        best.push((score, cx, cy, r_est));
+                    } else if let Some((w_idx, w_val)) = best
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        if score > w_val.0 {
+                            best[w_idx] = (score, cx, cy, r_est);
+                        }
+                    }
+                }
+            }
+        }
+        best.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut added = false;
+        for (_, cx, cy, est_r) in best {
+            if self.impact_clusters.len() >= 24 {
+                break;
+            }
+            let est_r = est_r.clamp(20.0, 40.0);
+            if self.impact_clusters.iter().any(|cl| {
+                (cx - cl.center_x).hypot(cy - cl.center_y) < cl.radius + est_r - 1.0
+            }) {
+                continue;
+            }
+            let mut cand = ImpactCluster {
+                center_x: cx,
+                center_y: cy,
+                radius: est_r,
+                mass: est_r.powi(3) / 10.0,
+                contacts: Vec::new(),
+                pre_points: Vec::new(),
+                normals: Vec::new(),
+                hits: 1,
+            };
+            self.refit_cluster_with_exclude(&mut cand, &[], true);
+            if self.max_clear_radius(cand.center_x, cand.center_y) < cand.radius - 1.0 {
+                continue;
+            }
+            if exclusions.iter().any(|p| {
+                (cand.center_x - p.x).hypot(cand.center_y - p.y)
+                    < cand.radius + PLANET_PLAYER_CLEARANCE
+            }) {
+                continue;
+            }
+            let local = self.local_residual_samples(cand.center_x, cand.center_y, &[], 155.0);
+            if local.len() < 3 {
+                continue;
+            }
+            let null_loss = local
+                .iter()
+                .map(|&(_, _, rax, ray)| {
+                    let r2 = rax * rax + ray * ray;
+                    (r2 / (0.08 + r2)).min(0.35)
+                })
+                .sum::<f64>()
+                / local.len() as f64;
+            let fit_loss = self.gravity_fit_loss(cand.center_x, cand.center_y, cand.radius, &local);
+            if fit_loss < null_loss * 0.65 {
+                let cx_i = cand.center_x;
+                let cy_i = cand.center_y;
+                self.impact_clusters.push(cand);
+                self.invalidate_cache_around(cx_i, cy_i);
+                added = true;
+            }
+        }
+        added
+    }
+
+    pub fn observe_path(
+        &mut self,
+        path: &[Point],
+        player_positions: &[Point],
+        angle: Option<f64>,
+        speed: Option<f64>,
+        possible_player_hit: bool,
+    ) -> usize {
+        let before = self.samples;
+        let path_id = self.paths_seen;
+        self.paths_seen += 1;
+
+        if let (Some(ang), Some(spd)) = (angle, speed) {
+            if path.len() >= 2 && path.len() < 1999 {
+                self.trajectory_observations.push(TrajectoryObservation {
+                    path: path.to_vec(),
+                    angle: ang,
+                    speed: spd,
+                    terminal_sample: true,
+                });
+                if self.trajectory_observations.len() > 32 {
+                    let excess = self.trajectory_observations.len() - 32;
+                    self.trajectory_observations.drain(0..excess);
+                }
+            }
+        }
+
+        if path.len() >= 2 {
+            for pt in &path[..path.len() - 1] {
+                self.record_free_point(pt.x, pt.y);
+            }
+        }
+
+        let mut touched_cells = HashSet::new();
+        if angle.is_some() && speed.is_some() && path.len() == 2 {
+            self.dropped += 1;
+        } else if let (Some(ang), Some(spd)) = (angle, speed) {
+            if path.len() >= 3 {
+                let rad = ang.to_radians();
+                let vx0 = spd * rad.cos();
+                let vy0 = -spd * rad.sin();
+                let ax0 = 2.0 * (path[1].x - path[0].x - vx0);
+                let ay0 = 2.0 * (path[1].y - path[0].y - vy0);
+                if ax0.hypot(ay0) <= MAX_ACCELERATION {
+                    let cell_key = (
+                        (path[0].x / CELL_SIZE).floor() as i32,
+                        (path[0].y / CELL_SIZE).floor() as i32,
+                    );
+                    let cell = self.cells.entry(cell_key).or_default();
+                    cell.add(path[0], Point::new(ax0, ay0));
+                    cell.path_ids.insert(path_id);
+                    self.samples += 1;
+                    touched_cells.insert(cell_key);
+                } else {
+                    self.dropped += 1;
+                }
+            }
+        }
+
+        if path.len() >= 4 {
+            for i in 1..(path.len() - 2) {
+                let previous = path[i - 1];
+                let current = path[i];
+                let following = path[i + 1];
+                let ax = following.x - 2.0 * current.x + previous.x;
+                let ay = following.y - 2.0 * current.y + previous.y;
+                if ax.hypot(ay) > MAX_ACCELERATION {
+                    self.dropped += 1;
+                    continue;
+                }
+                let cell_key = (
+                    (current.x / CELL_SIZE).floor() as i32,
+                    (current.y / CELL_SIZE).floor() as i32,
+                );
+                let cell = self.cells.entry(cell_key).or_default();
+                cell.add(current, Point::new(ax, ay));
+                cell.path_ids.insert(path_id);
+                self.samples += 1;
+                touched_cells.insert(cell_key);
+            }
+        }
+
+        let mut cluster_changed = false;
+        if !possible_player_hit
+            && (path.len() >= 3 || (path.len() == 2 && angle.is_some() && speed.is_some()))
+            && path.len() < 1999
+        {
+            let end = path[path.len() - 1];
+            if (0.0..=BATTLEFIELD_W).contains(&end.x) && (0.0..=BATTLEFIELD_H).contains(&end.y) {
+                let far_from_players = player_positions
+                    .iter()
+                    .all(|p| (end.x - p.x).hypot(end.y - p.y) > 8.0);
+                if far_from_players {
+                    let mut pre = path[path.len() - 2];
+                    if (end.x - pre.x).hypot(end.y - pre.y) < 0.5 && path.len() >= 3 {
+                        pre = path[path.len() - 3];
+                    }
+                    let dx = end.x - pre.x;
+                    let dy = end.y - pre.y;
+                    let dmag = dx.hypot(dy);
+                    let (vux, vuy) = if dmag > 1e-6 {
+                        (dx / dmag, dy / dmag)
+                    } else if let (Some(ang), Some(_)) = (angle, speed) {
+                        let r = ang.to_radians();
+                        (r.cos(), -r.sin())
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let mut ux = vux;
+                    let mut uy = vuy;
+                    let mut est_r = 28.0;
+                    let mut est_cx = end.x + est_r * ux;
+                    let mut est_cy = end.y + est_r * uy;
+                    if path.len() >= 4 {
+                        let p0 = path[path.len() - 4];
+                        let p1 = path[path.len() - 3];
+                        let p2 = path[path.len() - 2];
+                        let mut ax = p2.x - 2.0 * p1.x + p0.x;
+                        let mut ay = p2.y - 2.0 * p1.y + p0.y;
+                        for other_c in &self.impact_clusters {
+                            if (end.x - other_c.center_x).hypot(end.y - other_c.center_y)
+                                > other_c.radius + 35.0
+                            {
+                                let odx = other_c.center_x - p1.x;
+                                let ody = other_c.center_y - p1.y;
+                                let od_sq = odx * odx + ody * ody;
+                                if od_sq > other_c.radius * other_c.radius {
+                                    let od = od_sq.sqrt();
+                                    let oa = other_c.mass / (od_sq * od);
+                                    ax -= odx * oa;
+                                    ay -= ody * oa;
+                                }
+                            }
+                        }
+                        let amag = ax.hypot(ay);
+                        if amag > 0.06 && amag <= MAX_ACCELERATION {
+                            let uax = ax / amag;
+                            let uay = ay / amag;
+                            let mut best_ray_loss = f64::INFINITY;
+                            let mut solved: Option<(f64, f64, f64)> = None;
+                            for s_int in (18..95).step_by(2) {
+                                let s = s_int as f64;
+                                let cx = p1.x + s * uax;
+                                let cy = p1.y + s * uay;
+                                let r = (cx - end.x).hypot(cy - end.y);
+                                if !(18.0..=42.0).contains(&r) {
+                                    continue;
+                                }
+                                if (cx - p2.x).hypot(cy - p2.y) <= r - 0.5 {
+                                    continue;
+                                }
+                                let r_c = r.clamp(20.0, 40.0);
+                                let a_pred = r_c.powi(3) / (10.0 * s * s);
+                                let clear_r = self.max_clear_radius(cx, cy);
+                                let mut loss = (a_pred - amag).abs() / amag;
+                                if clear_r < r_c - 1.0 {
+                                    loss += 5.0 * (r_c - 1.0 - clear_r);
+                                }
+                                if loss < best_ray_loss {
+                                    best_ray_loss = loss;
+                                    solved = Some((cx, cy, r_c));
+                                }
+                            }
+                            if let Some((cx, cy, r_c)) = solved {
+                                est_cx = cx;
+                                est_cy = cy;
+                                est_r = r_c;
+                                let ndx = est_cx - end.x;
+                                let ndy = est_cy - end.y;
+                                let nmag = ndx.hypot(ndy);
+                                if nmag > 1e-6 {
+                                    ux = ndx / nmag;
+                                    uy = ndy / nmag;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut matched_idx: Option<usize> = None;
+                    let mut best_match_dist = f64::INFINITY;
+                    for (idx, cluster) in self.impact_clusters.iter().enumerate() {
+                        let dist_to_center =
+                            (est_cx - cluster.center_x).hypot(est_cy - cluster.center_y);
+                        let dist_from_contact =
+                            (end.x - cluster.center_x).hypot(end.y - cluster.center_y);
+                        let dist_pre = (pre.x - cluster.center_x).hypot(pre.y - cluster.center_y);
+                        if dist_pre < dist_from_contact - 1.5 {
+                            continue;
+                        }
+                        if (cluster.center_x - end.x) * vux + (cluster.center_y - end.y) * vuy
+                            < -4.0
+                        {
+                            continue;
+                        }
+                        let tail = &cluster.contacts[cluster.contacts.len().saturating_sub(16)..];
+                        if tail
+                            .iter()
+                            .any(|c_pt| (end.x - c_pt.x).powi(2) + (end.y - c_pt.y).powi(2) > 6642.0)
+                        {
+                            continue;
+                        }
+                        let cand_match = if cluster.contacts.len() >= 3 {
+                            ((dist_from_contact - cluster.radius).abs() <= 6.5
+                                && (cluster.center_x - end.x) * ux
+                                    + (cluster.center_y - end.y) * uy
+                                    >= 0.25 * dist_from_contact)
+                                || ((dist_from_contact - cluster.radius).abs() <= 8.5
+                                    && dist_to_center <= 36.0)
+                        } else {
+                            dist_to_center <= 38.0
+                                || (dist_from_contact <= cluster.radius + 12.0
+                                    && dist_to_center <= 48.0)
+                        };
+                        if cand_match && dist_to_center < best_match_dist {
+                            if cluster.contacts.len() >= 8
+                                && (dist_from_contact - cluster.radius).abs() <= 3.0
+                            {
+                                best_match_dist = dist_to_center;
+                                matched_idx = Some(idx);
+                            } else {
+                                let mut trial = cluster.clone();
+                                trial.contacts.push(end);
+                                trial.pre_points.push(pre);
+                                trial.normals.push((ux, uy));
+                                trial.hits += 1;
+                                let excl = [cluster as *const ImpactCluster];
+                                self.refit_cluster_with_exclude(&mut trial, &excl, false);
+                                if Self::cluster_fit_valid(&trial) {
+                                    best_match_dist = dist_to_center;
+                                    matched_idx = Some(idx);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(m_idx) = matched_idx {
+                        let cl = &mut self.impact_clusters[m_idx];
+                        cl.hits += 1;
+                        cl.contacts.push(end);
+                        cl.pre_points.push(pre);
+                        cl.normals.push((ux, uy));
+                        let need_refit = cl.contacts.len() <= 10 || cl.hits.is_multiple_of(4);
+                        let cl_x = cl.center_x;
+                        let cl_y = cl.center_y;
+                        if need_refit {
+                            let mut clone_cl = self.impact_clusters[m_idx].clone();
+                            let excl = [&self.impact_clusters[m_idx] as *const ImpactCluster];
+                            self.refit_cluster_with_exclude(&mut clone_cl, &excl, true);
+                            let cx_new = clone_cl.center_x;
+                            let cy_new = clone_cl.center_y;
+                            self.impact_clusters[m_idx] = clone_cl;
+                            self.merge_overlapping_clusters();
+                            self.invalidate_cache_around(cx_new, cy_new);
+                        } else {
+                            self.invalidate_cache_around(cl_x, cl_y);
+                        }
+                        cluster_changed = true;
+                    } else {
+                        let mut new_cluster = ImpactCluster {
+                            center_x: est_cx,
+                            center_y: est_cy,
+                            radius: est_r,
+                            mass: est_r.powi(3) / 10.0,
+                            contacts: vec![end],
+                            pre_points: vec![pre],
+                            normals: vec![(ux, uy)],
+                            hits: 1,
+                        };
+                        self.refit_cluster_with_exclude(&mut new_cluster, &[], true);
+                        let ncx = new_cluster.center_x;
+                        let ncy = new_cluster.center_y;
+                        self.impact_clusters.push(new_cluster);
+                        self.merge_overlapping_clusters();
+                        if self.impact_clusters.len() > 32 {
+                            if let Some((weak_idx, _)) =
+                                self.impact_clusters.iter().enumerate().min_by_key(|(_, c)| {
+                                    (c.hits > 0, c.hits, c.contacts.len())
+                                })
+                            {
+                                self.impact_clusters.remove(weak_idx);
+                            }
+                        }
+                        self.invalidate_cache_around(ncx, ncy);
+                        cluster_changed = true;
+                    }
+                }
+            }
+        }
+
+        // 4. Triangulate non-impacted planets from high-curvature slingshot periapsis peaks
+        if path.len() >= 8 && self.impact_clusters.len() < 24 {
+            let mut res_accs: Vec<(f64, f64, f64, f64, f64)> =
+                Vec::with_capacity(path.len().saturating_sub(3));
+            for i in 1..(path.len() - 2) {
+                let previous = path[i - 1];
+                let current = path[i];
+                let following = path[i + 1];
+                let mut rax = following.x - 2.0 * current.x + previous.x;
+                let mut ray = following.y - 2.0 * current.y + previous.y;
+                if rax.abs() > MAX_ACCELERATION || ray.abs() > MAX_ACCELERATION {
+                    res_accs.push((current.x, current.y, 0.0, 0.0, 0.0));
+                    continue;
+                }
+                for cl in &self.impact_clusters {
+                    let cdx = cl.center_x - current.x;
+                    let cdy = cl.center_y - current.y;
+                    let cd_sq = cdx * cdx + cdy * cdy;
+                    if cd_sq > cl.radius * cl.radius {
+                        let cd = cd_sq.sqrt();
+                        let ca = cl.mass / (cd_sq * cd);
+                        rax -= cdx * ca;
+                        ray -= cdy * ca;
+                    }
+                }
+                let rmag = rax.hypot(ray);
+                res_accs.push((current.x, current.y, rax, ray, rmag));
+            }
+            if res_accs.len() >= 5 {
+                for idx in 2..(res_accs.len() - 2) {
+                    let (x0, y0, ax0, ay0, m0) = res_accs[idx];
+                    if m0 < 0.18 || m0 < res_accs[idx - 1].4 || m0 < res_accs[idx + 1].4 {
+                        continue;
+                    }
+                    for k in [2usize, 3, 1, 4] {
+                        if idx < k || idx + k >= res_accs.len() {
+                            continue;
+                        }
+                        let (x1, y1, ax1, ay1, m1) = res_accs[idx - k];
+                        let (x2, y2, ax2, ay2, m2) = res_accs[idx + k];
+                        if m1 < 0.08 || m2 < 0.08 {
+                            continue;
+                        }
+                        let u1x = ax1 / m1;
+                        let u1y = ay1 / m1;
+                        let u2x = ax2 / m2;
+                        let u2y = ay2 / m2;
+                        let denom = u1x * u2y - u1y * u2x;
+                        if denom.abs() < 0.16 {
+                            continue;
+                        }
+                        let ox_d = x2 - x1;
+                        let oy_d = y2 - y1;
+                        let s1 = (ox_d * u2y - oy_d * u2x) / denom;
+                        let s2 = (ox_d * u1y - oy_d * u1x) / denom;
+                        if !((18.0..=150.0).contains(&s1) && (18.0..=150.0).contains(&s2)) {
+                            continue;
+                        }
+                        let cx = x1 + s1 * u1x;
+                        let cy = y1 + s1 * u1y;
+                        if !((20.0..=1865.0).contains(&cx) && (20.0..=1040.0).contains(&cy)) {
+                            continue;
+                        }
+                        let pdx = cx - x0;
+                        let pdy = cy - y0;
+                        let d_peak = pdx.hypot(pdy);
+                        if !(18.0..=140.0).contains(&d_peak) {
+                            continue;
+                        }
+                        if (pdx * ax0 + pdy * ay0) / (d_peak * m0) < 0.88 {
+                            continue;
+                        }
+                        let est_m = m0 * d_peak * d_peak;
+                        if !(600.0..=7200.0).contains(&est_m) {
+                            continue;
+                        }
+                        let est_r = (10.0 * est_m).cbrt().clamp(20.0, 40.0);
+                        let clear_r = self.max_clear_radius(cx, cy);
+                        if clear_r < 20.0 || est_r > d_peak - 1.5 {
+                            continue;
+                        }
+                        if player_positions.iter().any(|p| {
+                            (cx - p.x).hypot(cy - p.y) < est_r + PLANET_PLAYER_CLEARANCE
+                        }) {
+                            continue;
+                        }
+                        let mut flyby_matched = false;
+                        for cl in &mut self.impact_clusters {
+                            let dist_cl = (cx - cl.center_x).hypot(cy - cl.center_y);
+                            if dist_cl < cl.radius + est_r - 2.0 {
+                                flyby_matched = true;
+                                if cl.contacts.is_empty() && dist_cl <= 28.0 {
+                                    let w = 1.0 / (cl.hits as f64 + 1.0);
+                                    cl.center_x = (1.0 - w) * cl.center_x + w * cx;
+                                    cl.center_y = (1.0 - w) * cl.center_y + w * cy;
+                                    cl.radius =
+                                        ((1.0 - w) * cl.radius + w * est_r).clamp(20.0, 40.0);
+                                    cl.mass = cl.radius.powi(3) / 10.0;
+                                    cl.hits += 1;
+                                    cluster_changed = true;
+                                }
+                                break;
+                            }
+                        }
+                        if !flyby_matched && self.impact_clusters.len() < 28 {
+                            let mut flyby_cl = ImpactCluster {
+                                center_x: cx,
+                                center_y: cy,
+                                radius: est_r,
+                                mass: est_r.powi(3) / 10.0,
+                                contacts: Vec::new(),
+                                pre_points: Vec::new(),
+                                normals: Vec::new(),
+                                hits: 1,
+                            };
+                            self.refit_cluster_with_exclude(&mut flyby_cl, &[], true);
+                            let fcx = flyby_cl.center_x;
+                            let fcy = flyby_cl.center_y;
+                            self.impact_clusters.push(flyby_cl);
+                            self.invalidate_cache_around(fcx, fcy);
+                            cluster_changed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !self.impact_clusters.is_empty() {
+            let before_len = self.impact_clusters.len();
+            let drained = std::mem::take(&mut self.impact_clusters);
+            let mut kept = Vec::with_capacity(before_len);
+            for cl in drained {
+                if !cl.contacts.is_empty() || self.max_clear_radius(cl.center_x, cl.center_y) >= 19.5
+                {
+                    kept.push(cl);
+                }
+            }
+            self.impact_clusters = kept;
+            if self.impact_clusters.len() != before_len {
+                cluster_changed = true;
+            }
+            if !self.impact_clusters.is_empty() {
+                let rr_idx = self.paths_seen % self.impact_clusters.len();
+                let old_sig = (
+                    (self.impact_clusters[rr_idx].center_x * 10.0).round() as i64,
+                    (self.impact_clusters[rr_idx].center_y * 10.0).round() as i64,
+                    (self.impact_clusters[rr_idx].radius * 10.0).round() as i64,
+                );
+                let mut rr_cl = self.impact_clusters[rr_idx].clone();
+                let excl = [&self.impact_clusters[rr_idx] as *const ImpactCluster];
+                self.refit_cluster_with_exclude(&mut rr_cl, &excl, true);
+                let mut popped = false;
+                if rr_cl.contacts.is_empty() {
+                    let local = self.local_residual_samples(
+                        rr_cl.center_x,
+                        rr_cl.center_y,
+                        &excl,
+                        155.0,
+                    );
+                    if local.len() >= 2 {
+                        let null_loss = local
+                            .iter()
+                            .map(|&(_, _, rax, ray)| {
+                                let r2 = rax * rax + ray * ray;
+                                (r2 / (0.08 + r2)).min(0.35)
+                            })
+                            .sum::<f64>()
+                            / local.len() as f64;
+                        let fit_loss =
+                            self.gravity_fit_loss(rr_cl.center_x, rr_cl.center_y, rr_cl.radius, &local);
+                        if fit_loss >= null_loss * 0.78 {
+                            self.impact_clusters.remove(rr_idx);
+                            cluster_changed = true;
+                            popped = true;
+                        }
+                    }
+                }
+                if !popped {
+                    let new_sig = (
+                        (rr_cl.center_x * 10.0).round() as i64,
+                        (rr_cl.center_y * 10.0).round() as i64,
+                        (rr_cl.radius * 10.0).round() as i64,
+                    );
+                    self.impact_clusters[rr_idx] = rr_cl;
+                    if new_sig != old_sig {
+                        cluster_changed = true;
+                    }
+                }
+                if cluster_changed {
+                    self.merge_overlapping_clusters();
+                }
+            }
+        }
+
+        if self.paths_seen >= 6
+            && self.paths_seen.is_multiple_of(6)
+            && self.impact_clusters.len() < 24
+            && self.discover_matched_filter_planets(player_positions)
+        {
+            self.merge_overlapping_clusters();
+            cluster_changed = true;
+        }
+
+        if !self.impact_clusters.is_empty()
+            && ((cluster_changed && (self.paths_seen <= 20 || self.paths_seen.is_multiple_of(3)))
+                || self.paths_seen.is_multiple_of(8))
+            && self.joint_optimize_clusters(player_positions)
+        {
+            self.merge_overlapping_clusters();
+            cluster_changed = true;
+        }
+
+        if self.paths_seen % 8 == 4
+            && !self.impact_clusters.is_empty()
+            && self.trajectory_observations.len() >= 4
+        {
+            let initial: Vec<PlanetFit> = self
+                .impact_clusters
+                .iter()
+                .map(|c| PlanetFit {
+                    x: c.center_x,
+                    y: c.center_y,
+                    radius: c.radius,
+                    mass: c.mass,
+                })
+                .collect();
+            let fitted = fit_planets_to_trajectories(&self.trajectory_observations, &initial);
+            if fitted.final_loss < fitted.initial_loss {
+                for (cluster, planet) in self.impact_clusters.iter_mut().zip(fitted.planets.iter())
+                {
+                    cluster.center_x = planet.x;
+                    cluster.center_y = planet.y;
+                    cluster.radius = planet.radius;
+                    cluster.mass = planet.mass;
+                }
+                self.acceleration_cache.clear();
+                self.residual_cache.clear();
+                cluster_changed = true;
+            }
+        }
+
+        if cluster_changed || self.paths_seen <= 16 || self.paths_seen.is_multiple_of(4) {
+            self.cached_planets = None;
+            self.planet_version += 1;
+        }
+        if !touched_cells.is_empty()
+            && (!self.acceleration_cache.is_empty()
+                || !self.residual_cache.is_empty()
+                || !self.residual_cells.is_empty())
+        {
+            let ratio = CELL_SIZE / RESIDUAL_GRID;
+            for (cx, cy) in touched_cells {
+                self.residual_cells.remove(&(cx, cy));
+                let min_kx = ((cx - 2) as f64 * ratio).floor() as i32;
+                let max_kx = ((cx + 3) as f64 * ratio).ceil() as i32;
+                let min_ky = ((cy - 2) as f64 * ratio).floor() as i32;
+                let max_ky = ((cy + 3) as f64 * ratio).ceil() as i32;
+                for kx in min_kx..=max_kx {
+                    for ky in min_ky..=max_ky {
+                        self.acceleration_cache.remove(&(kx, ky));
+                        self.residual_cache.remove(&(kx, ky));
+                    }
+                }
+            }
+        }
+
+        self.samples - before
+    }
+
+    pub fn clear(&mut self) {
+        self.cells.clear();
+        self.samples = 0;
+        self.paths_seen = 0;
+        self.dropped = 0;
+        self.acceleration_cache.clear();
+        self.residual_cache.clear();
+        self.residual_cells.clear();
+        self.impact_clusters.clear();
+        self.free_space.clear();
+        self.cached_planets = None;
+        self.cached_planet_tuple = None;
+        self.cached_residuals_list = None;
+        self.cached_residuals_samples = -1;
+        self.cached_residuals_version = -1;
+        self.trajectory_observations.clear();
+        self.planet_version += 1;
+    }
+
+    pub fn seed_known_planets(&mut self, planets: &[Planet]) {
+        self.cached_planets = Some(
+            planets
+                .iter()
+                .map(|p| PlanetRegion {
+                    x: p.x,
+                    y: p.y,
+                    supporting_paths: 4,
+                    ray_intersections: 6,
+                    near_spawn: false,
+                    mass: p.mass,
+                    radius: p.radius,
+                    contacts: Vec::new(),
+                    hits: 2,
+                })
+                .collect(),
+        );
+        self.cached_planet_tuple = None;
+        self.residual_cells.clear();
+        self.acceleration_cache.clear();
+        self.residual_cache.clear();
+        self.planet_version += 1;
+    }
+
+    pub fn obstacles(
+        &mut self,
+        player_positions: &[Point],
+        spawn_points: &[Point],
+    ) -> Vec<(f64, f64, f64)> {
+        let exclusions = dedup_points(player_positions, spawn_points);
+        let regions = self.planet_regions(player_positions, spawn_points);
+        let acc_flag = hidden_accuracy_enabled();
+        let mut result = Vec::new();
+        for region in regions {
+            let mut confidence = 1.0;
+            if acc_flag && region.hits == 0 {
+                confidence = (region.supporting_paths as f64 / 4.0)
+                    .min(region.ray_intersections as f64 / 6.0)
+                    .min(1.0);
+                if confidence < 0.25 {
+                    continue;
+                }
+            }
+            let margin = if region.hits <= 1 {
+                5.5
+            } else if region.hits == 2 {
+                3.5
+            } else {
+                2.2
+            };
+            let mut r_obs = (region.radius + margin) * confidence;
+            let min_p_dist = exclusions
+                .iter()
+                .map(|p| (region.x - p.x).hypot(region.y - p.y))
+                .fold(f64::INFINITY, f64::min);
+            if min_p_dist < region.radius + PLANET_PLAYER_CLEARANCE {
+                continue;
+            }
+            if min_p_dist < r_obs + 2.0 {
+                r_obs = (region.radius * confidence).max(min_p_dist - 2.0);
+            }
+            result.push((region.x, region.y, r_obs));
+        }
+        result
+    }
+
+    pub fn planet_regions(
+        &mut self,
+        player_positions: &[Point],
+        spawn_points: &[Point],
+    ) -> Vec<PlanetRegion> {
+        let exclusions = dedup_points(player_positions, spawn_points);
+        if let Some(ref cached) = self.cached_planets {
+            let regions: Vec<PlanetRegion> = if exclusions.is_empty() {
+                cached.clone()
+            } else {
+                cached
+                    .iter()
+                    .filter(|r| {
+                        exclusions.iter().all(|p| {
+                            (r.x - p.x).hypot(r.y - p.y) >= r.radius + PLANET_PLAYER_CLEARANCE
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            };
+            return Self::filter_handout_spawn_regions(regions, spawn_points);
+        }
+
+        let mut final_regions: Vec<PlanetRegion> = Vec::new();
+        let mut cell_keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
+        cell_keys.sort_unstable();
+
+        let n_clusters = self.impact_clusters.len();
+        for c_idx in 0..n_clusters {
+            let cl_x = self.impact_clusters[c_idx].center_x;
+            let cl_y = self.impact_clusters[c_idx].center_y;
+            let mut cl_r = self.impact_clusters[c_idx].radius.clamp(20.0, 40.0);
+            let cl_hits = self.impact_clusters[c_idx].hits;
+            let cl_contacts = self.impact_clusters[c_idx].contacts.clone();
+
+            if exclusions.iter().any(|player| {
+                (cl_x - player.x).hypot(cl_y - player.y) < cl_r + PLANET_PLAYER_CLEARANCE
+            }) {
+                continue;
+            }
+            let mut cell_masses: Vec<f64> = Vec::new();
+            let mut supporting_paths: HashSet<usize> = HashSet::new();
+            if cl_contacts.len() < 3 {
+                for &ck in &cell_keys {
+                    let sample = &self.cells[&ck];
+                    let dx = cl_x - sample.center_x;
+                    let dy = cl_y - sample.center_y;
+                    let d = dx.hypot(dy);
+                    if d > cl_r + 5.0 && d < 180.0 {
+                        let mut sax = sample.mean_ax;
+                        let mut say = sample.mean_ay;
+                        for (o_idx, other) in self.impact_clusters.iter().enumerate() {
+                            if o_idx == c_idx {
+                                continue;
+                            }
+                            let odx = other.center_x - sample.center_x;
+                            let ody = other.center_y - sample.center_y;
+                            let od_sq = odx * odx + ody * ody;
+                            if od_sq > other.radius * other.radius {
+                                let od = od_sq.sqrt();
+                                let oa = other.mass / (od_sq * od);
+                                sax -= odx * oa;
+                                say -= ody * oa;
+                            }
+                        }
+                        let amag = sax.hypot(say);
+                        if amag >= 0.08 {
+                            let cos_align = (sax * dx + say * dy) / (amag * d);
+                            if cos_align >= 0.65 {
+                                let m = amag * (d * d);
+                                if (600.0..=7000.0).contains(&m) {
+                                    cell_masses.push(m);
+                                    supporting_paths.extend(sample.path_ids.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cl_contacts.is_empty() && self.max_clear_radius(cl_x, cl_y) < 19.5 {
+                continue;
+            }
+            cl_r = cl_r.clamp(20.0, 40.0);
+            let est_m = cl_r.powi(3) / 10.0;
+            self.impact_clusters[c_idx].radius = cl_r;
+            self.impact_clusters[c_idx].mass = est_m;
+            let near_spawn = exclusions.iter().any(|p| {
+                (cl_x - p.x).hypot(cl_y - p.y) <= cl_r + PLANET_PLAYER_CLEARANCE + 20.0
+            });
+            final_regions.push(PlanetRegion {
+                x: cl_x,
+                y: cl_y,
+                supporting_paths: cl_hits.max(supporting_paths.len()),
+                ray_intersections: cl_hits * 2 + cell_masses.len(),
+                near_spawn,
+                mass: est_m,
+                radius: cl_r,
+                contacts: cl_contacts,
+                hits: cl_hits,
+            });
+        }
+
+        if final_regions.len() > 24 {
+            final_regions.sort_by(|a, b| {
+                (b.hits >= 2, b.hits, b.supporting_paths).cmp(&(
+                    a.hits >= 2,
+                    a.hits,
+                    a.supporting_paths,
+                ))
+            });
+            final_regions.truncate(24);
+        }
+
+        if final_regions.len() >= 24 {
+            self.cached_planets = Some(final_regions.clone());
+            return Self::filter_handout_spawn_regions(final_regions, spawn_points);
+        }
+
+        let mut sources: Vec<(Point, f64, f64, f64, &HashSet<usize>)> = Vec::new();
+        for &ck in &cell_keys {
+            let sample = &self.cells[&ck];
+            if sample.cached_consistency < 0.60 {
+                continue;
+            }
+            let mut rax = sample.mean_ax;
+            let mut ray = sample.mean_ay;
+            for cluster in &self.impact_clusters {
+                let cdx = cluster.center_x - sample.center_x;
+                let cdy = cluster.center_y - sample.center_y;
+                let cd_sq = cdx * cdx + cdy * cdy;
+                if cd_sq > cluster.radius * cluster.radius {
+                    let cd = cd_sq.sqrt();
+                    let ca = cluster.mass / (cd_sq * cd);
+                    rax -= cdx * ca;
+                    ray -= cdy * ca;
+                }
+            }
+            let magnitude = rax.hypot(ray);
+            if magnitude < 0.16 {
+                continue;
+            }
+            sources.push((
+                sample.position(),
+                rax / magnitude,
+                ray / magnitude,
+                magnitude,
+                &sample.path_ids,
+            ));
+        }
+
+        let mut votes: HashMap<(i32, i32), (HashSet<usize>, HashSet<(usize, usize)>, f64, f64)> =
+            HashMap::new();
+        for (source_index, &(point, dx, dy, _, path_ids)) in sources.iter().enumerate() {
+            for &(other, ox, oy, _, other_paths) in &sources[(source_index + 1)..] {
+                let union_len = path_ids.union(other_paths).count();
+                if union_len < 2 {
+                    continue;
+                }
+                let denominator = dx * oy - dy * ox;
+                if denominator.abs() < 0.18 {
+                    continue;
+                }
+                let offset_x = other.x - point.x;
+                let offset_y = other.y - point.y;
+                let distance = (offset_x * oy - offset_y * ox) / denominator;
+                let other_distance = (offset_x * dy - offset_y * dx) / denominator;
+                if !(distance > 15.0 && distance <= 190.0 && other_distance > 15.0 && other_distance <= 190.0) {
+                    continue;
+                }
+                let x = point.x + distance * dx;
+                let y = point.y + distance * dy;
+                if !(20.0..=1865.0).contains(&x) || !(20.0..=1040.0).contains(&y) {
+                    continue;
+                }
+                if self.max_clear_radius(x, y) < 22.0 {
+                    continue;
+                }
+                if final_regions
+                    .iter()
+                    .any(|ex| (x - ex.x).hypot(y - ex.y) < ex.radius + 28.0)
+                {
+                    continue;
+                }
+                if exclusions.iter().any(|p| (x - p.x).hypot(y - p.y) < 24.0) {
+                    continue;
+                }
+                let region_key = (
+                    (x / VOTE_BIN_SIZE).floor() as i32,
+                    (y / VOTE_BIN_SIZE).floor() as i32,
+                );
+                let entry = votes.entry(region_key).or_default();
+                entry.0.extend(path_ids.iter().copied());
+                entry.0.extend(other_paths.iter().copied());
+                let mut added_pair = false;
+                for &pa in path_ids {
+                    for &pb in other_paths {
+                        if pa != pb {
+                            let pair = (pa.min(pb), pa.max(pb));
+                            if entry.1.insert(pair) {
+                                added_pair = true;
+                            }
+                        }
+                    }
+                }
+                if added_pair {
+                    entry.2 += x;
+                    entry.3 += y;
+                }
+            }
+        }
+
+        let mut candidates: Vec<PlanetRegion> = Vec::new();
+        let mut vote_keys: Vec<(i32, i32)> = votes.keys().copied().collect();
+        vote_keys.sort_unstable();
+        for vk in vote_keys {
+            let (paths, path_pairs, x_total, y_total) = &votes[&vk];
+            let intersections = path_pairs.len();
+            if paths.len() < 2 || intersections < 3 {
+                continue;
+            }
+            let xc = x_total / intersections as f64;
+            let yc = y_total / intersections as f64;
+            let clear_r = self.max_clear_radius(xc, yc);
+            if clear_r < 20.0 {
+                continue;
+            }
+            let mut inward_masses = Vec::new();
+            let mut outward_count = 0usize;
+            for &(center, ux, uy, mag, _) in &sources {
+                let dx = xc - center.x;
+                let dy = yc - center.y;
+                let d = dx.hypot(dy);
+                if d > 20.0 && d < 170.0 {
+                    let cos_align = (ux * dx + uy * dy) / d;
+                    if cos_align >= 0.60 {
+                        let m = mag * (d * d);
+                        if (800.0..=6000.0).contains(&m) {
+                            inward_masses.push(m);
+                        }
+                    } else if cos_align < -0.15 {
+                        outward_count += 1;
+                    }
+                }
+            }
+            if inward_masses.len() < 2 || inward_masses.len() <= outward_count * 2 {
+                continue;
+            }
+            inward_masses.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let est_m = inward_masses[inward_masses.len() / 2].clamp(800.0, 6000.0);
+            let est_r = (10.0 * est_m).cbrt().clamp(20.0, 40.0);
+            let est_m = est_r.powi(3) / 10.0;
+            let near_spawn = exclusions.iter().any(|p| {
+                (xc - p.x).hypot(yc - p.y) <= est_r + PLANET_PLAYER_CLEARANCE + 20.0
+            });
+            if exclusions
+                .iter()
+                .any(|p| (xc - p.x).hypot(yc - p.y) < est_r + PLANET_PLAYER_CLEARANCE)
+            {
+                continue;
+            }
+            candidates.push(PlanetRegion {
+                x: xc,
+                y: yc,
+                supporting_paths: paths.len(),
+                ray_intersections: intersections,
+                near_spawn,
+                mass: est_m,
+                radius: est_r,
+                contacts: Vec::new(),
+                hits: 0,
+            });
+        }
+
+        candidates.sort_by(|a, b| {
+            (b.supporting_paths, b.ray_intersections)
+                .cmp(&(a.supporting_paths, a.ray_intersections))
+        });
+        for cand in candidates {
+            if final_regions.iter().all(|existing| {
+                (cand.x - existing.x).hypot(cand.y - existing.y)
+                    >= cand.radius + existing.radius + if existing.hits >= 2 { 12.0 } else { 0.0 }
+            }) {
+                final_regions.push(cand);
+                if final_regions.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        self.cached_planets = Some(final_regions.clone());
+        Self::filter_handout_spawn_regions(final_regions, spawn_points)
+    }
+
+    fn filter_handout_spawn_regions(
+        regions: Vec<PlanetRegion>,
+        spawn_points: &[Point],
+    ) -> Vec<PlanetRegion> {
+        if !handout_spawn_filter_enabled() {
+            return regions;
+        }
+        regions
+            .into_iter()
+            .filter(|region| {
+                spawn_points.iter().all(|spawn| {
+                    (region.x - spawn.x).hypot(region.y - spawn.y)
+                        >= region.radius + PLANET_PLAYER_CLEARANCE
+                })
+            })
+            .collect()
+    }
+
+    pub fn acceleration_at(&mut self, point: Point) -> (f64, f64, f64) {
+        self.acceleration_at_xy(point.x, point.y)
+    }
+
+    pub fn acceleration_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
+        let key = ((px * 0.05).floor() as i32, (py * 0.05).floor() as i32);
+        if let Some(&cached) = self.acceleration_cache.get(&key) {
+            return cached;
+        }
+        let val = self.estimate_at_xy((key.0 as f64 + 0.5) * 20.0, (key.1 as f64 + 0.5) * 20.0);
+        self.acceleration_cache.insert(key, val);
+        val
+    }
+
+    pub fn estimate_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
+        let planets = self.planet_tuple();
+        let mut pax = 0.0;
+        let mut pay = 0.0;
+        for &(cx, cy, r_sq, m) in &planets {
+            let dx = cx - px;
+            let dy = cy - py;
+            let d_sq = (dx * dx + dy * dy).max(r_sq);
+            let f = m / (d_sq * d_sq.sqrt());
+            pax += dx * f;
+            pay += dy * f;
+        }
+        let (rax, ray, cov) = self.residual_at_xy(px, py);
+        let base_conf = (0.024 * planets.len() as f64).min(0.55);
+        let confidence = (base_conf + (1.0 - base_conf) * cov).min(1.0);
+        (pax + rax, pay + ray, confidence)
+    }
+}
+
+fn dedup_points(a: &[Point], b: &[Point]) -> Vec<Point> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for &p in a.iter().chain(b.iter()) {
+        if seen.insert(p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn solve_3x3(a: &[f64; 9], b: &[f64; 3]) -> Option<[f64; 3]> {
+    let mut m = [
+        [a[0], a[1], a[2], b[0]],
+        [a[3], a[4], a[5], b[1]],
+        [a[6], a[7], a[8], b[2]],
+    ];
+    for col in 0..3 {
+        let mut piv = col;
+        let mut best = m[col][col].abs();
+        for (r, row) in m.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if best < 1e-12 {
+            return None;
+        }
+        if piv != col {
+            m.swap(col, piv);
+        }
+        let inv = 1.0 / m[col][col];
+        for r in (col + 1)..3 {
+            let f = m[r][col] * inv;
+            for c in (col + 1)..4 {
+                m[r][c] -= f * m[col][c];
+            }
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for r in (0..3).rev() {
+        let mut sum = m[r][3];
+        for c in (r + 1)..3 {
+            sum -= m[r][c] * x[c];
+        }
+        x[r] = sum / m[r][r];
+    }
+    if x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_planet_obj(
+    idx: usize,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    px: &[f64],
+    py: &[f64],
+    pr: &[f64],
+    samples: &[(f64, f64, f64, f64)],
+    other_ax: &[f64],
+    other_ay: &[f64],
+    contacts: &[(f64, f64)],
+    pre_pts: &[(f64, f64)],
+    free_pts: &[(f64, f64)],
+    exclusions: &[Point],
+) -> f64 {
+    if !(20.0..=40.0).contains(&r) {
+        return 1e30;
+    }
+    if cx < r - 1.0
+        || cx > BATTLEFIELD_W - r + 1.0
+        || cy < r - 1.0
+        || cy > BATTLEFIELD_H - r + 1.0
+    {
+        return 1e30;
+    }
+    for j in 0..px.len() {
+        if j == idx {
+            continue;
+        }
+        let min_d = r + pr[j] - 0.5;
+        if (cx - px[j]).powi(2) + (cy - py[j]).powi(2) < min_d * min_d {
+            return 1e30;
+        }
+    }
+    for ep in exclusions {
+        let min_d = r + 4.0;
+        if (cx - ep.x).powi(2) + (cy - ep.y).powi(2) < min_d * min_d {
+            return 1e30;
+        }
+    }
+    let mut loss = 0.0;
+    let m = r * r * r * 0.1;
+    let r_in_sq = (r - 1.0).powi(2);
+    let n_c = contacts.len();
+    if n_c > 0 {
+        let cw = 3.5 / n_c as f64;
+        for (&(kx, ky), &(qx, qy)) in contacts.iter().zip(pre_pts.iter()) {
+            let d = (kx - cx).hypot(ky - cy);
+            let err = d - r;
+            loss += cw * err * err;
+            let dq = (qx - cx).hypot(qy - cy);
+            if dq <= r + 0.3 {
+                let pen = r + 0.8 - dq;
+                loss += (50.0 / n_c as f64) * pen * pen;
+            }
+        }
+    }
+    let mut min_free_sq = (r + 1.0).powi(2);
+    for &(fx, fy) in free_pts {
+        let dx = fx - cx;
+        if dx.abs() > 42.0 {
+            continue;
+        }
+        let dy = fy - cy;
+        if dy.abs() > 42.0 {
+            continue;
+        }
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_free_sq {
+            min_free_sq = d2;
+        }
+    }
+    let clear_r = min_free_sq.sqrt();
+    let clear_margin = if n_c >= 3 { r - 1.2 } else { r - 0.6 };
+    if clear_r < clear_margin {
+        let pen = clear_margin - clear_r;
+        loss += 70.0 * pen * pen;
+    }
+    let mut g_sum = 0.0;
+    let mut g_cnt = 0usize;
+    for (s, &(sx, sy, sax, say)) in samples.iter().enumerate() {
+        let dx = cx - sx;
+        let dy = cy - sy;
+        let d2 = dx * dx + dy * dy;
+        if d2 > 210.0 * 210.0 {
+            continue;
+        }
+        if d2 < r_in_sq {
+            g_sum += 0.45;
+            g_cnt += 1;
+            continue;
+        }
+        let d = d2.sqrt();
+        let f = m / (d2 * d);
+        let rax = sax - other_ax[s];
+        let ray = say - other_ay[s];
+        let rx = rax - dx * f;
+        let ry = ray - dy * f;
+        let norm = 0.06 + rax * rax + ray * ray;
+        let ratio = (rx * rx + ry * ry) / norm;
+        g_sum += 0.25 * (ratio * 4.0).ln_1p();
+        g_cnt += 1;
+    }
+    if g_cnt > 0 {
+        let gw = if g_cnt >= 6 { 16.0 } else { 10.0 };
+        loss += gw * (g_sum / g_cnt as f64);
+    }
+    loss
+}
