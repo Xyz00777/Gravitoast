@@ -31,6 +31,7 @@ from typing import Callable, Final, assert_never
 
 from aim_feedback import AimFeedback, ShotKey, evaluate_miss
 from bot_protocol import BOT_CONFIG_V10, PROTOCOL_VERSION, ROUND_V10, SHOT_BEGIN_V10, SHOT_FIN_V10, ServerConfig
+from flight_tracking import Flight, FlightTracker, ShotSignal, TargetLock
 from gravity import GravityField, Point
 from handout_methods import (
     ExternalArc,
@@ -445,7 +446,6 @@ def run(options: Options) -> None:
         own_ring_slots: list[tuple[float, float, float] | None] = [None] * 16
         own_ring_cursor = 0
         last_known_energy = 20.0
-        recent_external_launches: deque[tuple[int, Point, float, float, float]] = deque()
         last_shot_sent_at = 0.0
         loopback = name_animation_interval(options.host, options.port) == NAME_ANIMATION_INTERVAL_LOCAL
         min_shot_interval = options.min_shot_interval if options.min_shot_interval is not None else (0.0 if loopback else 0.5)
@@ -460,7 +460,7 @@ def run(options: Options) -> None:
         waiting_for_energy = False
         energy_retry_at = 0.0
         position_changes: dict[int, Point] = {}
-        external_shots: dict[int, deque[tuple[float, float, int | None, float]]] = {}
+        external_shots = FlightTracker()
         move_generations: dict[int, int] = {}
         awaiting_respawn: dict[int, float] = {}
         player_alive_since: dict[int, float] = {}
@@ -479,8 +479,7 @@ def run(options: Options) -> None:
         spawn_points: set[Point] = set()
         traces_seen = 0
         launches_seen = 0
-        external_arcs: dict[tuple[int, float, float], ExternalArc] = {}
-        pending_external_arcs: dict[tuple[int, float, float], tuple[Point, float]] = {}
+        external_arcs: dict[Flight, ExternalArc] = {}
         probed_origins: set[Point] = set()
         pending_drop_probe: tuple[Point, float] | None = None
         visualizer = (
@@ -497,7 +496,6 @@ def run(options: Options) -> None:
             now = time.monotonic()
             if handout_enabled:
                 external_arcs = {key: arc for key, arc in external_arcs.items() if arc.expires_at > now}
-                pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if value[1] > now}
             if hidden_pipeline:
                 expired_launches = tuple(
                     key for key, sent_at in launch_times.items() if now - sent_at > 12.0
@@ -528,9 +526,7 @@ def run(options: Options) -> None:
                 ds_gen = ds["generation"]
                 ds_use_planets = ds["use_planets"]
                 now_d = time.monotonic()
-                doomed_now = {
-                    v for q in external_shots.values() for (_, _, v, exp) in q if v is not None and exp > now_d
-                }
+                doomed_now = {lock.player_id for lock in external_shots.locks(now_d)}
                 still_valid = (
                     not intermission_suspected
                     and ds_epoch == round_epoch
@@ -658,12 +654,13 @@ def run(options: Options) -> None:
                 case 1:
                     own_id = player_id
                 case 2:
-                    players.pop(player_id, None)
+                    departed = players.pop(player_id, None)
+                    if departed is not None:
+                        external_shots.player_moved(player_id, departed, time.monotonic())
                     player_alive_since.pop(player_id, None)
                     player_energy_est.pop(player_id, None)
                     if handout_enabled:
                         external_arcs = {key: arc for key, arc in external_arcs.items() if arc.shooter_pid != player_id}
-                        pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if key[0] != player_id}
                     if visualizer is not None:
                         visualizer.update_players(players, own_id)
                 case 3:
@@ -679,7 +676,6 @@ def run(options: Options) -> None:
                         player_energy_est[player_id] = 20.0
                         if handout_enabled:
                             external_arcs = {key: arc for key, arc in external_arcs.items() if arc.shooter_pid != player_id}
-                            pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if key[0] != player_id}
                             if player_id == own_id:
                                 pending_drop_probe = None
                         position_changes[player_id] = position
@@ -702,11 +698,7 @@ def run(options: Options) -> None:
                             in_flight_targets.pop(player_id, None)
                         if pending_context is not None and player_id != own_id:
                             pending_context = None
-                        for shooter_pid, shots in tuple(external_shots.items()):
-                            external_shots[shooter_pid] = deque(
-                                (angle, speed, None if victim_pid == player_id else victim_pid, expires_at)
-                                for angle, speed, victim_pid, expires_at in shots
-                            )
+                        external_shots.player_moved(player_id, previous, time.monotonic())
                         if player_id == own_id:
                             last_known_energy = 20.0
                             # Respawning does not terminate already-launched missiles or reset currentShot.
@@ -724,7 +716,6 @@ def run(options: Options) -> None:
                             dbg(f"own bot respawned at ({x:.1f}, {y:.1f}); cleared active shot state")
                         if handout_enabled:
                             external_arcs.clear()
-                            pending_external_arcs.clear()
                             probed_origins.clear()
                             pending_drop_probe = None
                         if visualizer is not None:
@@ -749,7 +740,6 @@ def run(options: Options) -> None:
                         pending_launch_acks.clear(); launch_times.clear()
                         external_shots.clear()
                         external_arcs.clear()
-                        pending_external_arcs.clear()
                         probed_origins.clear()
                         pending_drop_probe = None
                         active_shot = None
@@ -774,7 +764,6 @@ def run(options: Options) -> None:
                         position_reset_done = True
                         own_ring_slots = [None] * 16
                         own_ring_cursor = 0
-                        recent_external_launches.clear()
                         last_known_energy = 20.0
                         print("multiple players repositioned; reset learned planet map for the new round", flush=True)
                         dbg(f"layout reset trigger: {sorted((pid, (point.x, point.y)) for pid, point in position_changes.items())}")
@@ -783,15 +772,21 @@ def run(options: Options) -> None:
                     if (moved_or_respawned and player_id != own_id and informed and options.mode != "search"
                         and planets and simulate_live_shot is not None):
                         now_respawn = time.monotonic()
-                        recent_external_launches = deque((item for item in recent_external_launches if item[4] > now_respawn), maxlen=128)
-                        possible_shots = [(record.attempt[0].origin, record.attempt[1].angle, record.attempt[1].speed)
-                                          for record in shot_history]
-                        possible_shots.extend((origin, angle, speed) for _, origin, angle, speed, expiry in recent_external_launches if expiry > now_respawn)
-                        for shot_origin, shot_angle, shot_speed in possible_shots:
-                            _idx, hit_miss, hit_ff = simulate_live_shot(shot_origin.x, shot_origin.y, shot_angle, shot_speed, planets, (position,))
-                            if _idx == 0 and hit_miss <= PLAYER_RADIUS + 0.25:
-                                in_flight_targets[player_id] = (move_generations.get(player_id, 0), now_respawn + min(15.0, max(2.5, hit_ff / 8.0 + 1.5)))
-                                break
+                        hz = sorted(sim_hz_samples)[len(sim_hz_samples) // 2] if len(sim_hz_samples) >= 2 else 20.0
+                        for flight in reversed(external_shots.active(now_respawn)[-8:]):
+                            if flight.signal.shooter == player_id:
+                                continue
+                            elapsed = flight.elapsed_frames(now_respawn, hz)
+                            if elapsed >= 1999.0:
+                                continue
+                            victims = tuple(pid for pid in players if pid != flight.signal.shooter)
+                            hit_index, _, hit_frame = simulate_live_shot(
+                                flight.origin.x, flight.origin.y, flight.signal.angle, flight.signal.speed,
+                                planets, tuple(players[pid] for pid in victims), after_frames=elapsed,
+                            )
+                            if hit_index >= 0 and victims[hit_index] == player_id:
+                                delay = max(0.0, hit_frame / hz - (now_respawn - flight.started))
+                                external_shots.lock(flight, TargetLock(player_id, now_respawn + delay + 0.75))
                     awaiting_respawn.pop(player_id, None)
                     spawn_points.add(position)
                     if visualizer is not None:
@@ -806,6 +801,10 @@ def run(options: Options) -> None:
                         server_shot_id = None
                         shot_round_id = None
                     now_b = time.monotonic()
+                    flight = None
+                    if speed > 0.0 and server_shot_id != 0 and player_id in players:
+                        flight = Flight(ShotSignal(player_id, angle, speed, server_shot_id, shot_round_id), players[player_id], now_b)
+                        external_shots.launch(flight)
                     if speed > 0.0:
                         sim_key = (player_id, round(angle, 2), round(speed, 4))
                         q_sim = sim_launches.setdefault(sim_key, deque(maxlen=4))
@@ -841,10 +840,6 @@ def run(options: Options) -> None:
                         own_ring_slots[own_ring_cursor] = (
                             (angle, speed, now_b + 2000.0 / sim_hz_est + 5.0) if speed >= 5.0 else None
                         )
-                    elif speed > 0.0 and player_id in players and server_shot_id != 0:
-                        recent_external_launches.append((player_id, players[player_id], angle, speed, now_b + 8.0))
-                        while len(recent_external_launches) > 128:
-                            recent_external_launches.popleft()
                     if effective_byte_rate > 0.0 and speed >= 5.0:
                         cadence_key = (player_id, round(angle, 2), round(speed, 4))
                         cadence_launches.setdefault(cadence_key, deque()).append(now_b)
@@ -852,8 +847,6 @@ def run(options: Options) -> None:
                     dbg(f"player {player_id} shot begin: speed={speed:.1f}, angle={angle:.2f}°")
                     if player_id != own_id and speed >= 5.0 and player_id in player_energy_est:
                         player_energy_est[player_id] = max(0.0, player_energy_est[player_id] - speed)
-                    if handout_enabled and player_id != own_id and player_id in players and server_shot_id != 0:
-                        pending_external_arcs[(player_id, angle, speed)] = (players[player_id], now_b + 25.0)
                     if player_id == own_id and speed >= 5.0:
                         live_own_shots += 1
                         print(f"shot accepted: speed={speed:.1f}, angle={angle:.2f}°", flush=True)
@@ -865,10 +858,8 @@ def run(options: Options) -> None:
                             started = False
                             awaiting_launch_ack = False
                     elif (
-                        server_shot_id != 0
-                        and
-                        player_id != own_id and speed > 0.0 and informed and options.mode != "search"
-                        and player_id in players and planets and simulate_live_shot is not None
+                        flight is not None and player_id != own_id
+                        and informed and options.mode != "search" and planets and simulate_live_shot is not None
                     ):
                         pids = list(players) if speed < 5.0 else [pid for pid in players if pid != player_id]
                         pts = [players[pid] for pid in pids]
@@ -880,10 +871,9 @@ def run(options: Options) -> None:
                             candidate_pid = pids[target_index]
                             if candidate_pid != own_id:
                                 victim_pid = candidate_pid
-                        if victim_pid is not None or speed >= 5.0:
-                            external_shots.setdefault(player_id, deque()).append(
-                                (angle, speed, victim_pid, now_b + min(15.0, max(2.5, flight_frames / 8.0 + 1.5)))
-                            )
+                        if victim_pid is not None:
+                            hz = sorted(sim_hz_samples)[len(sim_hz_samples) // 2] if len(sim_hz_samples) >= 2 else 20.0
+                            external_shots.lock(flight, TargetLock(victim_pid, now_b + flight_frames / hz + 0.75))
                 case 6:
                     if protocol_version >= 10:
                         angle, speed, count, server_shot_id, shot_round_id = SHOT_FIN_V10.unpack(
@@ -902,6 +892,11 @@ def run(options: Options) -> None:
                         and shot_round_id != server_round_id
                     )
                     now_f = time.monotonic()
+                    player_snapshot = tuple(players.values())
+                    finished_flight = (
+                        external_shots.finish(ShotSignal(player_id, angle, speed, server_shot_id, shot_round_id))
+                        if not is_debris and not stale_round else None
+                    )
                     if player_id == own_id:
                         for slot_index in ((own_ring_cursor + 1 + offset) % 16 for offset in range(16)):
                             slot = own_ring_slots[slot_index]
@@ -924,12 +919,9 @@ def run(options: Options) -> None:
                     if handout_enabled and not is_debris and not stale_round:
                         arc_now = time.monotonic()
                         external_arcs = {key: arc for key, arc in external_arcs.items() if arc.expires_at > arc_now}
-                        pending_external_arcs = {key: value for key, value in pending_external_arcs.items() if value[1] > arc_now}
                         if player_id != own_id:
-                            arc_key = (player_id, angle, speed)
-                            pending_arc = pending_external_arcs.pop(arc_key, None)
-                            if pending_arc is not None and path:
-                                external_arcs[arc_key] = ExternalArc(player_id, pending_arc[0], angle, speed, path, pending_arc[1])
+                            if finished_flight is not None and path and arc_now < finished_flight.started + 25.0 and player_id in players:
+                                external_arcs[finished_flight] = ExternalArc(player_id, finished_flight.origin, angle, speed, path, finished_flight.started + 25.0)
                         elif speed == 0.0 and pending_drop_probe is not None:
                             probe_origin, _probe_started = pending_drop_probe
                             acceleration = drop_acceleration(probe_origin, path)
@@ -975,7 +967,9 @@ def run(options: Options) -> None:
                     hidden_layout = not informed or options.mode == "search"
                     if not is_debris and not stale_round and not (informed and options.mode != "search"):
                         # Keep trajectory learning even when target movement gates target-specific correction below.
-                        learned = gravity.observe_path(path, tuple(players.values()), angle, speed)
+                        contact_positions = external_shots.contact_positions(player_snapshot, now_f)
+                        possible_hit = bool(path) and any(math.hypot(path[-1].x - p.x, path[-1].y - p.y) <= 8.0 for p in contact_positions)
+                        learned = gravity.observe_path(path, player_snapshot, angle, speed, possible_player_hit=possible_hit)
                     else:
                         learned = 0
                     traces_seen += 1
@@ -1022,20 +1016,6 @@ def run(options: Options) -> None:
                             launch_times.pop((matched_record.angle, matched_record.speed, matched_record.origin), None)
                             target_pid = matched_record.target_pid
                             target_generation = matched_record.target_generation
-                    elif not is_debris and player_id != own_id and speed > 0.0 and player_id in external_shots and external_shots[player_id]:
-                        shots = external_shots[player_id]
-                        match_index = next(
-                            (idx for idx, (shot_angle, shot_speed, _, _) in enumerate(shots)
-                             if math.isclose(speed, shot_speed, abs_tol=1e-4)
-                             and math.isclose(angle, shot_angle, abs_tol=1e-2)),
-                            None,
-                        )
-                        if match_index is not None:
-                            del shots[match_index]
-                        elif any(expires_at <= time.monotonic() for _, _, _, expires_at in shots):
-                            shots.popleft()
-                        if not shots:
-                            external_shots.pop(player_id, None)
                     if player_id == own_id and matched_attempt is not None:
                         is_hit = False
                         is_crashed = False
@@ -1179,7 +1159,7 @@ def run(options: Options) -> None:
                         now_m = time.monotonic()
                         in_flight_targets = {pid: lock for pid, lock in in_flight_targets.items() if lock[1] > now_m and pid in players}
                         awaiting_respawn = {pid: expiry for pid, expiry in awaiting_respawn.items() if expiry > now_m}
-                        doomed_by_external = {victim for queue in external_shots.values() for _, _, victim, expiry in queue if victim is not None and expiry > now_m}
+                        doomed_by_external = {lock.player_id for lock in external_shots.locks(now_m)}
                         live_informed = informed and options.mode != "search"
                         current_enemies = tuple(
                             (pid, point) for pid, point in players.items()
@@ -1613,7 +1593,6 @@ def run(options: Options) -> None:
                     if informed and planets != new_planets and protocol_version < 10:
                         own_ring_slots = [None] * 16
                         own_ring_cursor = 0
-                        recent_external_launches.clear()
                         last_known_energy = 20.0
                         gravity.clear()
                         last_sent_speed = None
@@ -1669,8 +1648,6 @@ def run(options: Options) -> None:
                     launch_times.clear()
                     external_shots.clear()
                     external_arcs.clear()
-                    pending_external_arcs.clear()
-                    recent_external_launches.clear()
                     move_generations.clear()
                     reported_regions.clear()
                     spawn_points.clear()
@@ -1749,12 +1726,8 @@ def run(options: Options) -> None:
             in_flight_targets = {pid: lock for pid, lock in in_flight_targets.items() if lock[1] > now_m and pid in players}
             shot_history = deque(record for record in shot_history if record.safety_expires_at > now_m)
             awaiting_respawn = {pid: expiry for pid, expiry in awaiting_respawn.items() if expiry > now_m}
-            external_shots = {
-                pid: deque(shot for shot in shots if shot[3] > now_m)
-                for pid, shots in external_shots.items()
-                if any(shot[3] > now_m for shot in shots)
-            }
-            doomed_by_external = {v for q in external_shots.values() for (_, _, v, exp) in q if v is not None and exp > now_m}
+            flight_locks = external_shots.locks(now_m)
+            doomed_by_external = {lock.player_id for lock in flight_locks}
             live_informed = informed and options.mode != "search"
             unengaged = tuple(point for pid, point in players.items() if pid != own_id and not (pid in in_flight_targets and in_flight_targets[pid][0] == move_generations.get(pid, 0)) and pid not in awaiting_respawn and (not live_informed or pid not in doomed_by_external))
             if not unengaged:
@@ -1764,7 +1737,7 @@ def run(options: Options) -> None:
                 lock_expiries = tuple(
                     expiry for pid, (_, expiry) in in_flight_targets.items()
                     if pid in players and pid != own_id
-                )
+                ) + tuple(lock.expires for lock in flight_locks if live_informed and lock.player_id in players)
                 if lock_expiries:
                     timeout = max(0.0, min(lock_expiries) - time.monotonic())
                     readable, _, _ = select.select((connection,), (), (), timeout)

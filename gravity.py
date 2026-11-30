@@ -1590,6 +1590,8 @@ class GravityField:
         player_positions: tuple[Point, ...] = (),
         angle: float | None = None,
         speed: float | None = None,
+        *,
+        possible_player_hit: bool = False,
     ) -> int:
         """Estimate frame-level acceleration using full-step central differences and fit planet impact circles."""
         before = self.samples
@@ -1640,7 +1642,7 @@ class GravityField:
 
         # 3. Correlate terminal planet impact with pre-impact trajectory and free space
         cluster_changed = False
-        if (len(path) >= 3 or (len(path) == 2 and angle is not None and speed is not None)) and len(path) < 1999:
+        if not possible_player_hit and (len(path) >= 3 or (len(path) == 2 and angle is not None and speed is not None)) and len(path) < 1999:
             end = path[-1]
             if 0.0 <= end.x <= BATTLEFIELD_W and 0.0 <= end.y <= BATTLEFIELD_H:
                 if all(math.hypot(end.x - p.x, end.y - p.y) > 8.0 for p in player_positions):
