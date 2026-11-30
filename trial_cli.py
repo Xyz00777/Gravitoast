@@ -18,6 +18,7 @@ def main() -> int:
     parser.add_argument("server_source", type=Path, help="NewtonWars source checkout")
     parser.add_argument("--variant", choices=("both", "hidden", "informed"), default="both")
     parser.add_argument("--bots", type=int, default=8, choices=range(2, 13))
+    parser.add_argument("--active-bots", type=int, help="number of bots that plan and fire; remaining peers are passive dummies")
     parser.add_argument("--duration", type=float, default=30.0, help="seconds to run each variant")
     parser.add_argument("--round-time", type=int, default=30, help="accelerated round length in game seconds")
     parser.add_argument("--rate", type=float, default=100.0, help="server CLI rate is 0.1..10.0; 100 uses the NewtonWars default")
@@ -32,6 +33,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.duration <= 0.0 or args.round_time <= 0 or args.throttle_ms < 0 or args.bonus_frames <= 0 or args.min_slingshots < 0:
         parser.error("duration and round/bonus frames must be positive; throttle-ms and min-slingshots cannot be negative")
+    if args.active_bots is not None and not 1 <= args.active_bots <= args.bots:
+        parser.error("active-bots must be between 1 and bots")
     if not (args.rate == 100.0 or 0.1 <= args.rate <= 10.0):
         parser.error("rate must be within the server CLI limit 0.1..10.0, or 100 for the NewtonWars default")
     if not 10.0 <= args.limit <= 10000.0:
@@ -55,6 +58,7 @@ def main() -> int:
                     test_server, bot_script, variant, args.bots, args.duration, args.round_time,
                     args.throttle_ms, args.bonus_frames, args.seed, output_directory,
                     args.min_slingshots, args.rate, args.limit,
+                    args.active_bots,
                 ),
                 test_server,
             )
@@ -63,14 +67,13 @@ def main() -> int:
     failed = False
     for result in outcomes:
         print(f"{result.variant.value}: {len(result.bots)} isolated bots; observed {result.planet_layouts} layouts")
-        print("  bot             points  kills deaths  aims  speed-range  angle-range  traces  regions  errors resets shots adjusts")
+        print("  bot             points  kills deaths shots  intended/resolved rate  aims  errors resets")
         for bot in result.bots:
-            speed_range = f"{bot.speed_min:.0f}-{bot.speed_max:.0f}" if bot.aims else "-"
-            angle_range = f"{bot.angle_min:.0f}-{bot.angle_max:.0f}" if bot.aims else "-"
+            intended_rate = "-" if bot.intended_hit_rate is None else f"{bot.intended_hit_rate:.1%}"
             print(
-                f"  {bot.name:<15} {bot.points:>6} {bot.kills:>6} {bot.deaths:>6} {bot.aims:>5} "
-                f"{speed_range:>12} {angle_range:>12} {bot.paths:>7} "
-                f"{bot.planet_regions:>8} {bot.failures:>7} {bot.resets:>6} {bot.accepted_shots:>5} {bot.feedback_corrections:>7}"
+                f"  {bot.name:<15} {bot.points:>6} {bot.kills:>6} {bot.deaths:>6} {bot.planned_shots:>5} "
+                f"{bot.intended_hits:>3}/{bot.resolved_target_shots:<3} {intended_rate:>8} {bot.aims:>5} "
+                f"{bot.failures:>7} {bot.resets:>6}"
             )
         print(
             f"  telemetry launches={result.shots.server_launches} resolved={result.shots.resolved_launches} "
@@ -87,7 +90,8 @@ def main() -> int:
         shot_report = variant_report.pop("shots")
         variant_report.update(shot_report)
         variants.append(variant_report)
-    report = {"seed": args.seed, "duration": args.duration, "round_time": args.round_time, "rate": args.rate,
+    report = {"seed": args.seed, "duration": args.duration, "active_bots": args.active_bots,
+              "round_time": args.round_time, "rate": args.rate,
               "energy_limit": args.limit, "throttle_ms": args.throttle_ms, "bonus_frames": args.bonus_frames,
               "bot_script": str(bot_script), "passed": not failed, "variants": variants}
     (output_directory / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ from shot_telemetry import ShotArtifactError
 from trial_errors import TestServerAnchorError
 
 ROOT = Path(__file__).resolve().parents[1]
+SERVER_SOURCE = Path(os.environ.get("NW_SERVER_SOURCE", ROOT.parent / "NewtonWars"))
 
 
 def lifecycle() -> str:
@@ -187,7 +189,7 @@ class ShotArtifactTests(unittest.TestCase):
             trials.parse_shot_events(f"{next_launch}\n{launch}", trace_enabled=False)
 
     def test_prepare_adds_telemetry_only_to_disposable_copy(self) -> None:
-        source = ROOT.parent / "NewtonWars"
+        source = SERVER_SOURCE
         original = (source / "simulation.c").read_bytes()
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "NewtonWars"
@@ -203,7 +205,7 @@ class ShotArtifactTests(unittest.TestCase):
         self.assertEqual((source / "simulation.c").read_bytes(), original)
 
     def test_prepare_clears_primary_identity_when_respawn_reuses_slot_for_debris(self) -> None:
-        source = ROOT.parent / "NewtonWars"
+        source = SERVER_SOURCE
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "NewtonWars"
             trials.prepare_test_server(source, destination, 64)

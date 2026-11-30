@@ -28,6 +28,7 @@ class TrialConfig:
     min_slingshots: int = 0
     rate: float = 100.0
     energy_limit: float = 200.0
+    active_bot_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,11 @@ class BotOutcome:
     resets: int
     accepted_shots: int
     feedback_corrections: int
+    planned_shots: int
+    resolved_target_shots: int
+    intended_hits: int
+    other_opponent_hits: int
+    intended_hit_rate: float | None
     kills_per_shot: float | None
     kills_per_minute: float
     mean_planning_ms: float | None
