@@ -30,8 +30,8 @@ use crate::protocol::{
     PROTOCOL_VERSION,
 };
 use crate::strategy::{
-    choose_hidden_shot, choose_informed_shot, exploration_shot, simulate_live_shot, AimContext,
-    ShotPlan,
+    choose_hidden_shot, choose_informed_shot, exploration_shot, gravity_acc_at, simulate_live_shot,
+    simulate_live_shot_with_acc, AimContext, ShotPlan,
 };
 use crate::thread_pool::set_global_thread_count;
 use crate::visible_refinement::affordable_speed_tiers;
@@ -773,6 +773,207 @@ fn print_launch_telemetry(
     let _ = io::stdout().flush();
 }
 
+/// Return true if a tracked incoming shot is predicted to hit `own_id` within ~0.42s.
+fn own_death_imminent(
+    now_s: f64,
+    incoming: &[(ShotSignal, f64, f64)],
+    samples: &VecDeque<f64>,
+) -> bool {
+    if incoming.is_empty() {
+        return false;
+    }
+    let hz = if samples.len() >= 2 {
+        let mut sorted: Vec<f64> = samples.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted[sorted.len() / 2].clamp(15.0, 60.0)
+    } else {
+        25.0
+    };
+    let conservative_hz = (hz * 0.55).clamp(10.0, 22.0);
+    incoming.iter().any(|(_, started_s, hit_frames)| {
+        let elapsed_s = (now_s - *started_s).max(0.0);
+        let est_total_s = *hit_frames / hz;
+        let max_expiry_s = *hit_frames / conservative_hz + 1.2;
+        elapsed_s <= max_expiry_s && (est_total_s - elapsed_s) <= 0.42
+    })
+}
+
+/// Return true if a planned shot faces an imminent enemy respawn that could intercept the trajectory.
+fn enemy_respawn_imminent(
+    now_s: f64,
+    incoming: &[(ShotSignal, u32, f64, f64)],
+    samples: &VecDeque<f64>,
+    min_slingshots: usize,
+    planned_ff: f64,
+) -> bool {
+    if incoming.is_empty()
+        || min_slingshots == 2
+        || (min_slingshots == 0 && planned_ff < 62.0)
+        || (min_slingshots == 1 && planned_ff < 68.0)
+    {
+        return false;
+    }
+    let hz = if samples.len() >= 2 {
+        let mut sorted: Vec<f64> = samples.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted[sorted.len() / 2].clamp(15.0, 60.0)
+    } else {
+        25.0
+    };
+    let mut first_pid: Option<u32> = None;
+    for &(_, pid, started_s, hit_frames) in incoming {
+        let elapsed_s = (now_s - started_s).max(0.0);
+        let est_total_s = hit_frames / hz;
+        let rem_s = est_total_s - elapsed_s;
+        if min_slingshots == 1 && (-0.08..=0.25).contains(&rem_s) {
+            return true;
+        }
+        if min_slingshots != 1 && (-0.12..=0.75).contains(&rem_s) {
+            if let Some(p0) = first_pid {
+                if p0 != pid {
+                    return true;
+                }
+            } else {
+                first_pid = Some(pid);
+            }
+        }
+    }
+    false
+}
+
+/// Re-verify in informed mode that the planned wire shot still hits `target_pid` first on current positions.
+fn live_shot_still_hits_target(
+    origin: Point,
+    wire_angle: f64,
+    wire_speed: f64,
+    target_pid: Option<u32>,
+    own_id: Option<u32>,
+    planets: &[Planet],
+    players: &HashMap<u32, Point>,
+) -> bool {
+    if planets.is_empty() {
+        return true;
+    }
+    let other_pids: Vec<u32> = players
+        .keys()
+        .copied()
+        .filter(|&pid| Some(pid) != own_id)
+        .collect();
+    if other_pids.is_empty() {
+        return false;
+    }
+    let other_pts: Vec<Point> = other_pids.iter().map(|pid| players[pid]).collect();
+    let (hit_idx, hit_miss, _) = simulate_live_shot(
+        origin.x,
+        origin.y,
+        wire_angle,
+        wire_speed,
+        planets,
+        &other_pts,
+        None,
+        None,
+    );
+    hit_idx >= 0
+        && hit_miss <= PLAYER_RADIUS + 0.35
+        && target_pid.is_none_or(|tpid| other_pids[hit_idx as usize] == tpid)
+}
+
+/// Rank idle contender bots deterministically and pair multiple contenders with distinct targets.
+fn compute_contender_deconfliction(
+    own_id: u32,
+    players: &HashMap<u32, Point>,
+    awaiting_respawn: &HashMap<u32, f64>,
+    enemies: &[(u32, Point)],
+    active_flights: &[Flight],
+    min_slingshots: usize,
+) -> (usize, Option<u32>, HashSet<u32>) {
+    if enemies.is_empty() {
+        return (0, None, HashSet::new());
+    }
+    let busy_shooters: HashSet<u32> = active_flights
+        .iter()
+        .filter(|f| f.signal.speed >= 5.0)
+        .map(|f| f.signal.shooter)
+        .collect();
+    let mut idle_shooters: Vec<u32> = players
+        .keys()
+        .copied()
+        .filter(|&pid| {
+            pid == own_id
+                || (!awaiting_respawn.contains_key(&pid) && !busy_shooters.contains(&pid))
+        })
+        .collect();
+    idle_shooters.sort_unstable();
+
+    if enemies.len() == 1 {
+        let (t_pid, t_pt) = enemies[0];
+        let mut contenders: Vec<u32> = idle_shooters
+            .into_iter()
+            .filter(|&s_pid| s_pid != t_pid)
+            .collect();
+        contenders.sort_by_key(|&s_pid| {
+            let sp = players[&s_pid];
+            let dist_q = ((sp.x - t_pt.x).hypot(sp.y - t_pt.y) * 100.0).round() as i64;
+            (dist_q, (s_pid + t_pid) % 16, s_pid)
+        });
+        let rank = contenders.iter().position(|&pid| pid == own_id).unwrap_or(0);
+        if rank == 0 {
+            return (rank, Some(t_pid), HashSet::new());
+        }
+        return (rank, None, HashSet::from([t_pid]));
+    }
+
+    let mut rem_shooters = idle_shooters;
+    let mut rem_targets: Vec<(u32, Point)> = enemies.to_vec();
+    let mut order: Vec<u32> = Vec::new();
+    let mut own_assigned: Option<u32> = None;
+    let mut peer_assigned: HashSet<u32> = HashSet::new();
+
+    while !rem_shooters.is_empty() && !rem_targets.is_empty() {
+        let mut best: Option<((i64, u32, u32, u32), usize, usize)> = None;
+        for (si, &s_pid) in rem_shooters.iter().enumerate() {
+            let sp = players[&s_pid];
+            for (ti, &(t_pid, t_pt)) in rem_targets.iter().enumerate() {
+                if s_pid == t_pid {
+                    continue;
+                }
+                let raw_dist = (sp.x - t_pt.x).hypot(sp.y - t_pt.y);
+                let eff_dist = if min_slingshots >= 2 {
+                    (raw_dist - 380.0 * min_slingshots as f64).abs()
+                } else {
+                    raw_dist
+                };
+                let dist_q = (eff_dist * 100.0).round() as i64;
+                let key = (dist_q, (s_pid + t_pid) % 16, s_pid, t_pid);
+                if best.is_none_or(|(bk, _, _)| key < bk) {
+                    best = Some((key, si, ti));
+                }
+            }
+        }
+        let Some((_, best_si, best_ti)) = best else {
+            break;
+        };
+        let s_pid = rem_shooters.remove(best_si);
+        let (t_pid, _) = rem_targets.remove(best_ti);
+        order.push(s_pid);
+        if s_pid == own_id {
+            own_assigned = Some(t_pid);
+        } else {
+            peer_assigned.insert(t_pid);
+        }
+    }
+
+    let rank = order.iter().position(|&pid| pid == own_id).unwrap_or_else(|| {
+        rem_shooters.sort_unstable();
+        order.len()
+            + rem_shooters
+                .iter()
+                .position(|&pid| pid == own_id)
+                .unwrap_or(0)
+    });
+    (rank, own_assigned, peer_assigned)
+}
+
 pub fn run(options: Options) -> io::Result<()> {
     if let Some(threads) = options.threads {
         set_global_thread_count(threads);
@@ -944,6 +1145,9 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut probed_origins: HashSet<Point> = HashSet::new();
     let mut pending_drop_probe: Option<(Point, Instant)> = None;
     let mut reset_audit_count: usize = 0;
+    let mut was_idle_or_unengaged = true;
+    let mut incoming_to_own: Vec<(ShotSignal, f64, f64)> = Vec::new();
+    let mut incoming_to_enemies: Vec<(ShotSignal, u32, f64, f64)> = Vec::new();
 
     let visualizer = if options.visualize || options.export_viz.is_some() {
         Some(BotVisualizer::new(
@@ -1030,6 +1234,9 @@ pub fn run(options: Options) -> io::Result<()> {
                         .position(|r| r.angle == ang && r.speed == spd && r.origin == orig)
                     {
                         let timed_out = shot_history.remove(pos).unwrap();
+                        live_own_shots = live_own_shots.saturating_sub(1);
+                        awaiting_launch_ack = false;
+                        started = false;
                         if let Some(tpid) = timed_out.target_pid {
                             if !shot_history.iter().any(|r| r.target_pid == Some(tpid)) {
                                 in_flight_targets.remove(&tpid);
@@ -1063,13 +1270,72 @@ pub fn run(options: Options) -> io::Result<()> {
                 .into_iter()
                 .map(|l| l.player_id)
                 .collect();
+            let stolen_by_peer = if ds.use_planets {
+                if let Some(oid) = own_id {
+                    let mut uneng_pairs: Vec<(u32, Point)> = players
+                        .iter()
+                        .filter(|&(&pid, _)| {
+                            pid != oid
+                                && !in_flight_targets.get(&pid).is_some_and(|l| {
+                                    l.0 == move_generations.get(&pid).copied().unwrap_or(0)
+                                })
+                                && !awaiting_respawn.contains_key(&pid)
+                                && !doomed_now.contains(&pid)
+                        })
+                        .map(|(&pid, &pt)| (pid, pt))
+                        .collect();
+                    uneng_pairs.sort_by_key(|(pid, _)| *pid);
+                    let active_d = external_shots.active(now_d);
+                    let (_, oa_d, pa_d) = compute_contender_deconfliction(
+                        oid,
+                        &players,
+                        &awaiting_respawn,
+                        &uneng_pairs,
+                        &active_d,
+                        options.min_slingshots,
+                    );
+                    oa_d.is_none()
+                        || ds.target_pid.is_some_and(|tpid| {
+                            pa_d.contains(&tpid) && oa_d != Some(tpid)
+                        })
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let own_imminent_now =
+                ds.use_planets && own_death_imminent(now_d, &incoming_to_own, &sim_hz_samples);
+            let enemy_respawn_now = ds.use_planets
+                && enemy_respawn_imminent(
+                    now_d,
+                    &incoming_to_enemies,
+                    &sim_hz_samples,
+                    options.min_slingshots,
+                    ds.plan.flight_frames,
+                );
+            let live_path_valid = !ds.use_planets
+                || live_shot_still_hits_target(
+                    ds.context.origin,
+                    ds.wire_angle,
+                    ds.wire_speed,
+                    ds.target_pid,
+                    own_id,
+                    &planets,
+                    &players,
+                );
             let still_valid = !intermission_suspected
+                && !stolen_by_peer
+                && !own_imminent_now
+                && !enemy_respawn_now
+                && live_path_valid
                 && ds.epoch == round_epoch
                 && own_id.is_some_and(|oid| players.get(&oid) == Some(&ds.origin))
                 && ds.target_pid.is_none_or(|tpid| {
                     players.contains_key(&tpid)
                         && move_generations.get(&tpid).copied().unwrap_or(0) == ds.generation
                         && !awaiting_respawn.contains_key(&tpid)
+                        && !in_flight_targets.contains_key(&tpid)
                         && !(ds.use_planets && doomed_now.contains(&tpid))
                 });
             if still_valid {
@@ -1102,7 +1368,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 if let Some(tpid) = ds.target_pid {
                     in_flight_targets.insert(tpid, (ds.generation, lock_expiry));
                 }
-                if ds.use_planets && !planets.is_empty() {
+                if ds.target_pid.is_none() && ds.use_planets && !planets.is_empty() {
                     let other_pids: Vec<u32> = players
                         .keys()
                         .copied()
@@ -1180,6 +1446,8 @@ pub fn run(options: Options) -> io::Result<()> {
                 active_shot = Some((ds.plan.angle, ds.plan.speed));
                 pending_context = None;
                 waiting_for_energy = false;
+                energy_retry_at = None;
+                was_idle_or_unengaged = false;
                 println!(
                     "aiming with {} at speed={:.1}, angle={:.2}° (energy={:.1}, target={:.1},{:.1}, slingshots={}, planning_ms={:.2}, total_aim_ms={:.2})",
                     ds.aiming_mode,
@@ -1197,7 +1465,15 @@ pub fn run(options: Options) -> io::Result<()> {
                 pending_context = None;
                 energy_request_pending = false;
                 waiting_for_energy = true;
-                energy_retry_at = Some(Instant::now());
+                was_idle_or_unengaged = true;
+                energy_retry_at = Some(
+                    Instant::now()
+                        + if own_imminent_now || enemy_respawn_now {
+                            Duration::from_secs_f64(0.10)
+                        } else {
+                            Duration::ZERO
+                        },
+                );
             }
         }
 
@@ -1243,6 +1519,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 }
                 player_alive_since.remove(&pid);
                 player_energy_est.remove(&pid);
+                incoming_to_enemies.retain(|(_, epid, _, _)| *epid != pid);
                 if handout_enabled {
                     external_arcs.retain(|(_, arc)| arc.shooter_pid != pid);
                 }
@@ -1300,6 +1577,7 @@ pub fn run(options: Options) -> io::Result<()> {
                             pending_context = None;
                         }
                         external_shots.player_moved(player_id, prev, now_p);
+                        incoming_to_enemies.retain(|(_, epid, _, _)| *epid != player_id);
                         if Some(player_id) == own_id {
                             _last_known_energy = 20.0;
                             started = false;
@@ -1313,6 +1591,8 @@ pub fn run(options: Options) -> io::Result<()> {
                             intermission_suspected = false;
                             deferred_send = None;
                             live_own_shots = 0;
+                            was_idle_or_unengaged = true;
+                            incoming_to_own.clear();
                             logger.log(&format!(
                                 "own bot respawned at ({:.1}, {:.1}); cleared active shot state",
                                 position.x, position.y
@@ -1393,6 +1673,9 @@ pub fn run(options: Options) -> io::Result<()> {
                     energy_request_pending = false;
                     waiting_for_energy = false;
                     energy_retry_at = None;
+                    was_idle_or_unengaged = true;
+                    incoming_to_own.clear();
+                    incoming_to_enemies.clear();
                     traces_seen = 0;
                     launches_seen = 0;
                     position_reset_done = true;
@@ -1447,7 +1730,6 @@ pub fn run(options: Options) -> io::Result<()> {
 
                 players.insert(player_id, position);
                 if moved_or_respawned
-                    && Some(player_id) != own_id
                     && informed
                     && options.mode != "search"
                     && !planets.is_empty()
@@ -1462,22 +1744,24 @@ pub fn run(options: Options) -> io::Result<()> {
                         20.0
                     };
                     let active_flights = external_shots.active(now_respawn);
-                    let start_idx = active_flights.len().saturating_sub(8);
+                    let start_idx = active_flights.len().saturating_sub(64);
                     for flight in active_flights[start_idx..].iter().rev() {
-                        if flight.signal.shooter == player_id {
+                        if flight.signal.speed >= 4.5 && flight.signal.shooter == player_id {
                             continue;
                         }
+                        let is_debris_flight = flight.signal.speed < 4.5;
                         let elapsed = flight.elapsed_frames(now_respawn, hz);
                         if elapsed >= 1999.0 {
                             continue;
                         }
+                        let check_after = (elapsed - 6.0).max(0.0);
                         let victims: Vec<u32> = players
                             .keys()
                             .copied()
-                            .filter(|&pid| pid != flight.signal.shooter)
+                            .filter(|&pid| is_debris_flight || pid != flight.signal.shooter)
                             .collect();
                         let victim_pts: Vec<Point> = victims.iter().map(|pid| players[pid]).collect();
-                        let (hit_index, _, hit_frame) = simulate_live_shot(
+                        let (hit_index, _, hit_frame) = simulate_live_shot_with_acc(
                             flight.origin.x,
                             flight.origin.y,
                             flight.signal.angle,
@@ -1485,17 +1769,53 @@ pub fn run(options: Options) -> io::Result<()> {
                             &planets,
                             &victim_pts,
                             None,
-                            Some(elapsed),
+                            Some(check_after),
+                            flight.initial_acc,
                         );
-                        if hit_index >= 0 && victims[hit_index as usize] == player_id {
-                            let delay = (hit_frame / hz - (now_respawn - flight.started)).max(0.0);
-                            external_shots.lock(
-                                *flight,
-                                TargetLock {
-                                    player_id,
-                                    expires: now_respawn + delay + 0.75,
-                                },
-                            );
+                        if hit_index >= 0 {
+                            let vpid = victims[hit_index as usize];
+                            if Some(vpid) == own_id {
+                                if !options.hidden_planner
+                                    && (!is_debris_flight || hit_frame <= 160.0)
+                                    && !incoming_to_own.iter().any(|(s, _, _)| *s == flight.signal)
+                                {
+                                    incoming_to_own.push((
+                                        flight.signal,
+                                        flight.started,
+                                        hit_frame,
+                                    ));
+                                }
+                            } else {
+                                let eff_hz = if is_debris_flight {
+                                    hz.max(20.0)
+                                } else {
+                                    (hz * 0.55).clamp(10.0, 22.0)
+                                };
+                                let elapsed_now = ((now_respawn - flight.started) * hz).max(0.0);
+                                let rem_frames = (hit_frame - elapsed_now).max(0.0);
+                                let delay = rem_frames / eff_hz;
+                                let pad = if is_debris_flight { 0.6 } else { 1.8 };
+                                if !options.hidden_planner
+                                    && !is_debris_flight
+                                    && !incoming_to_enemies
+                                        .iter()
+                                        .any(|(s, pid, _, _)| *s == flight.signal && *pid == vpid)
+                                {
+                                    incoming_to_enemies.push((
+                                        flight.signal,
+                                        vpid,
+                                        flight.started,
+                                        hit_frame,
+                                    ));
+                                }
+                                external_shots.lock(
+                                    *flight,
+                                    TargetLock {
+                                        player_id: vpid,
+                                        expires: now_respawn + delay + pad,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -1518,20 +1838,28 @@ pub fn run(options: Options) -> io::Result<()> {
                 let now_b_inst = Instant::now();
                 let now_b = mono_secs(now_b_inst);
                 let mut flight: Option<Flight> = None;
-                if !is_debris && speed > 0.0 {
+                let live_informed_cfg = informed && options.mode != "search";
+                if speed > 0.0 && (!is_debris || live_informed_cfg) {
                     if let Some(&orig) = players.get(&player_id) {
-                        let f = Flight::new(
-                            ShotSignal {
-                                shooter: player_id,
-                                angle,
-                                speed,
-                                shot_id,
-                                round_id,
-                            },
-                            orig,
-                            now_b,
+                        let launch_acc = if !is_debris && !planets.is_empty() {
+                            Some(gravity_acc_at(orig, &planets))
+                        } else {
+                            None
+                        };
+                        let f = external_shots.launch_with_acc(
+                            Flight::new(
+                                ShotSignal {
+                                    shooter: player_id,
+                                    angle,
+                                    speed,
+                                    shot_id,
+                                    round_id,
+                                },
+                                orig,
+                                now_b,
+                            ),
+                            launch_acc,
                         );
-                        external_shots.launch(f.clone());
                         flight = Some(f);
                     }
                 }
@@ -1587,6 +1915,27 @@ pub fn run(options: Options) -> io::Result<()> {
                         }
                     }
                     own_ring_cursor = (own_ring_cursor + 1) % 16;
+                    if let Some((ev_ang, ev_spd, _)) = own_ring_slots[own_ring_cursor].take() {
+                        if let Some(ev_idx) = shot_history.iter().position(|r| {
+                            (r.angle - ev_ang).abs() <= 1e-2 && (r.speed - ev_spd).abs() <= 1e-4
+                        }) {
+                            let evicted = shot_history.remove(ev_idx).unwrap();
+                            launch_times
+                                .remove(&launch_key(evicted.angle, evicted.speed, evicted.origin));
+                            if let Some(pos) = pending_launch_acks.iter().position(|&p| {
+                                (p.0 - evicted.angle).abs() <= 1e-2
+                                    && (p.1 - evicted.speed).abs() <= 1e-4
+                            }) {
+                                pending_launch_acks.remove(pos);
+                            }
+                            if let Some(tpid) = evicted.target_pid {
+                                if !shot_history.iter().any(|r| r.target_pid == Some(tpid)) {
+                                    in_flight_targets.remove(&tpid);
+                                }
+                            }
+                            live_own_shots = live_own_shots.saturating_sub(1);
+                        }
+                    }
                     let sim_hz_est = if sim_hz_samples.len() >= 2 {
                         let mut sorted: Vec<f64> = sim_hz_samples.iter().copied().collect();
                         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -1627,35 +1976,45 @@ pub fn run(options: Options) -> io::Result<()> {
                         started = false;
                         awaiting_launch_ack = false;
                     }
-                } else if let Some(ref f) = flight {
-                    if Some(player_id) != own_id
-                        && informed
-                        && options.mode != "search"
+                }
+                if let Some(ref f) = flight {
+                    if (Some(player_id) != own_id || is_debris)
+                        && live_informed_cfg
                         && !planets.is_empty()
                     {
-                        if let Some(&orig) = players.get(&player_id) {
-                            let pids: Vec<u32> = players
-                                .keys()
-                                .copied()
-                                .filter(|&pid| speed < 5.0 || pid != player_id)
-                                .collect();
-                            let pts: Vec<Point> = pids.iter().map(|pid| players[pid]).collect();
-                            let (target_index, miss_dist, flight_frames) = simulate_live_shot(
-                                orig.x, orig.y, angle, speed, &planets, &pts, None, None,
-                            );
-                            let victim_pid = if target_index >= 0
-                                && miss_dist <= PLAYER_RADIUS + 0.35
-                            {
-                                let cand = pids[target_index as usize];
-                                if Some(cand) != own_id {
-                                    Some(cand)
-                                } else {
-                                    None
+                        let pids: Vec<u32> = players
+                            .keys()
+                            .copied()
+                            .filter(|&pid| pid != player_id)
+                            .collect();
+                        let pts: Vec<Point> = pids.iter().map(|pid| players[pid]).collect();
+                        let (target_index, miss_dist, flight_frames) = simulate_live_shot_with_acc(
+                            f.origin.x,
+                            f.origin.y,
+                            angle,
+                            speed,
+                            &planets,
+                            &pts,
+                            None,
+                            None,
+                            f.initial_acc,
+                        );
+                        let max_lock_miss = if is_debris {
+                            if f.initial_acc.is_some() {
+                                PLAYER_RADIUS + 0.65
+                            } else {
+                                PLAYER_RADIUS + 1.5
+                            }
+                        } else {
+                            PLAYER_RADIUS + 0.45
+                        };
+                        if target_index >= 0 && miss_dist <= max_lock_miss {
+                            let cand = pids[target_index as usize];
+                            if Some(cand) == own_id {
+                                if !options.hidden_planner && (!is_debris || flight_frames <= 160.0) {
+                                    incoming_to_own.push((f.signal, now_b, flight_frames));
                                 }
                             } else {
-                                None
-                            };
-                            if let Some(vpid) = victim_pid {
                                 let hz = if sim_hz_samples.len() >= 2 {
                                     let mut sorted: Vec<f64> = sim_hz_samples.iter().copied().collect();
                                     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -1663,11 +2022,20 @@ pub fn run(options: Options) -> io::Result<()> {
                                 } else {
                                     20.0
                                 };
+                                let expires = if is_debris {
+                                    now_b + flight_frames / hz.max(20.0) + 0.6
+                                } else {
+                                    let conservative_hz = (hz * 0.55).clamp(10.0, 22.0);
+                                    now_b + flight_frames / conservative_hz + 2.5
+                                };
+                                if !options.hidden_planner && !is_debris {
+                                    incoming_to_enemies.push((f.signal, cand, now_b, flight_frames));
+                                }
                                 external_shots.lock(
                                     *f,
                                     TargetLock {
-                                        player_id: vpid,
-                                        expires: now_b + flight_frames / hz + 0.75,
+                                        player_id: cand,
+                                        expires,
                                     },
                                 );
                             }
@@ -1691,17 +2059,60 @@ pub fn run(options: Options) -> io::Result<()> {
                 let now_f_inst = Instant::now();
                 let now_f = mono_secs(now_f_inst);
                 let player_snapshot: Vec<Point> = players.values().copied().collect();
-                let finished_flight = if !is_debris && !stale_round {
-                    external_shots.finish(ShotSignal {
-                        shooter: player_id,
-                        angle,
-                        speed,
-                        shot_id,
-                        round_id,
-                    })
+                let live_informed_cfg = informed && options.mode != "search";
+                let finished_flight = if !stale_round && (!is_debris || live_informed_cfg) {
+                    let end_acc = if !planets.is_empty() {
+                        path.last().map(|&pt| gravity_acc_at(pt, &planets))
+                    } else {
+                        None
+                    };
+                    external_shots.finish_with_acc(
+                        ShotSignal {
+                            shooter: player_id,
+                            angle,
+                            speed,
+                            shot_id,
+                            round_id,
+                        },
+                        end_acc,
+                    )
                 } else {
                     None
                 };
+                if !stale_round && !incoming_to_own.is_empty() {
+                    if let Some(ref ff) = finished_flight {
+                        if let Some(idx) =
+                            incoming_to_own.iter().position(|(sig, _, _)| *sig == ff.signal)
+                        {
+                            incoming_to_own.remove(idx);
+                        }
+                    } else if let Some(idx) = incoming_to_own.iter().position(|(sig, _, _)| {
+                        sig.shooter == player_id
+                            && ((!is_debris
+                                && shot_id.is_some()
+                                && sig.shot_id == shot_id
+                                && sig.round_id == round_id)
+                                || ((sig.angle - angle).abs() <= 1e-2
+                                    && (sig.speed - speed).abs() <= 1e-4))
+                    }) {
+                        incoming_to_own.remove(idx);
+                    }
+                }
+                if !stale_round && !incoming_to_enemies.is_empty() {
+                    if let Some(ref ff) = finished_flight {
+                        incoming_to_enemies.retain(|(sig, _, _, _)| *sig != ff.signal);
+                    } else {
+                        incoming_to_enemies.retain(|(sig, _, _, _)| {
+                            !(sig.shooter == player_id
+                                && ((!is_debris
+                                    && shot_id.is_some()
+                                    && sig.shot_id == shot_id
+                                    && sig.round_id == round_id)
+                                    || ((sig.angle - angle).abs() <= 1e-2
+                                        && (sig.speed - speed).abs() <= 1e-4)))
+                        });
+                    }
+                }
                 if Some(player_id) == own_id {
                     for offset in 0..16 {
                         let slot_idx = (own_ring_cursor + 1 + offset) % 16;
@@ -1715,8 +2126,30 @@ pub fn run(options: Options) -> io::Result<()> {
                 }
                 last_shotfin_at = now_f_inst;
                 intermission_suspected = false;
-                if Some(player_id) == own_id && speed >= 5.0 && live_own_shots > 0 {
-                    live_own_shots -= 1;
+                if Some(player_id) == own_id && speed >= 5.0 {
+                    if !is_debris && !stale_round {
+                        was_idle_or_unengaged = true;
+                    }
+                    if live_own_shots > 0 {
+                        let matches_current = !(live_informed_cfg && !options.hidden_planner)
+                            || if shot_id.is_some() {
+                                shot_history.iter().any(|r| {
+                                    r.server_shot_id == shot_id && r.server_round_id == round_id
+                                })
+                            } else {
+                                !path.is_empty()
+                                    && matching_shot_index(
+                                        shot_history.make_contiguous(),
+                                        angle,
+                                        speed,
+                                        path[0],
+                                    )
+                                    .is_some()
+                            };
+                        if matches_current {
+                            live_own_shots -= 1;
+                        }
+                    }
                 }
                 if !is_debris && !stale_round && speed > 0.0 && path.len() >= 10 {
                     let s_key = round_key(player_id, angle, speed);
@@ -2180,6 +2613,40 @@ pub fn run(options: Options) -> io::Result<()> {
                 {
                     energy_request_pending = false;
                     let now_m = mono_secs(Instant::now());
+                    let live_informed_cfg =
+                        informed && options.mode != "search" && !options.hidden_planner;
+                    if live_informed_cfg
+                        && (!shot_history.is_empty() || live_own_shots > 0 || awaiting_launch_ack)
+                    {
+                        waiting_for_energy = false;
+                        pending_context = None;
+                        continue;
+                    }
+                    if live_informed_cfg
+                        && own_death_imminent(now_m, &incoming_to_own, &sim_hz_samples)
+                    {
+                        waiting_for_energy = true;
+                        pending_context = None;
+                        energy_retry_at =
+                            Some(Instant::now() + Duration::from_secs_f64(0.10));
+                        continue;
+                    }
+                    if live_informed_cfg
+                        && options.min_slingshots >= 3
+                        && enemy_respawn_imminent(
+                            now_m,
+                            &incoming_to_enemies,
+                            &sim_hz_samples,
+                            options.min_slingshots,
+                            0.0,
+                        )
+                    {
+                        waiting_for_energy = true;
+                        pending_context = None;
+                        energy_retry_at =
+                            Some(Instant::now() + Duration::from_secs_f64(0.08));
+                        continue;
+                    }
                     in_flight_targets.retain(|pid, lock| lock.1 > now_m && players.contains_key(pid));
                     awaiting_respawn.retain(|_, exp| *exp > now_m);
                     let doomed_by_external: HashSet<u32> = external_shots
@@ -2214,13 +2681,41 @@ pub fn run(options: Options) -> io::Result<()> {
                         pending_context = None;
                     } else {
                         let own_pt = players[&own_id.unwrap()];
+                        let (own_assigned, peer_assigned) = if live_informed_cfg {
+                            let active_now = external_shots.active(now_m);
+                            let (_, oa, pa) = compute_contender_deconfliction(
+                                own_id.unwrap(),
+                                &players,
+                                &awaiting_respawn,
+                                &current_enemies,
+                                &active_now,
+                                options.min_slingshots,
+                            );
+                            (oa, pa)
+                        } else {
+                            (None, HashSet::new())
+                        };
+                        if live_informed_cfg && own_assigned.is_none() {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_retry_at =
+                                Some(Instant::now() + Duration::from_secs_f64(0.08));
+                            continue;
+                        }
                         let enemy_weights: Vec<f64> = current_enemies
                             .iter()
                             .map(|(pid, _)| {
                                 let alive_s =
                                     (now_m - player_alive_since.get(pid).copied().unwrap_or(now_m)).max(0.0);
                                 let est_e = player_energy_est.get(pid).copied().unwrap_or(20.0);
-                                (alive_s * 0.25).min(5.0) + (est_e * 0.02).min(2.0)
+                                let peer_adj = if own_assigned == Some(*pid) {
+                                    60.0
+                                } else if peer_assigned.contains(pid) {
+                                    -60.0
+                                } else {
+                                    0.0
+                                };
+                                (alive_s * 0.25).min(5.0) + (est_e * 0.02).min(2.0) + peer_adj
                             })
                             .collect();
                         let mut ctx = AimContext::new(
@@ -2619,6 +3114,60 @@ pub fn run(options: Options) -> io::Result<()> {
                         final_plan.exact_planets = chosen_plan.exact_planets;
                         final_plan.exact_collision_radii = chosen_plan.exact_collision_radii;
 
+                        let mut target_pid = target_pid;
+                        if use_planets && !planets.is_empty() {
+                            let other_pids: Vec<u32> = players
+                                .keys()
+                                .copied()
+                                .filter(|&pid| Some(pid) != own_id)
+                                .collect();
+                            let other_pts: Vec<Point> =
+                                other_pids.iter().map(|pid| players[pid]).collect();
+                            let (hit_idx, hit_miss, hit_ff) = simulate_live_shot(
+                                ctx.origin.x,
+                                ctx.origin.y,
+                                wire_ang,
+                                wire_spd,
+                                &planets,
+                                &other_pts,
+                                None,
+                                None,
+                            );
+                            let hit_pid = if hit_idx >= 0 && hit_miss <= PLAYER_RADIUS {
+                                Some(other_pids[hit_idx as usize])
+                            } else {
+                                None
+                            };
+                            if !hit_pid.is_some_and(|pid| current_enemy_pids.contains(&pid)) {
+                                logger.log("deferring informed shot whose wire trajectory misses or hits a locked enemy");
+                                pending_context = None;
+                                waiting_for_energy = true;
+                                energy_retry_at =
+                                    Some(Instant::now() + Duration::from_secs_f64(0.15));
+                                continue;
+                            }
+                            let max_ff_low_e = if ctx.min_slingshots == 0 {
+                                95.0
+                            } else {
+                                120.0 + 30.0 * ctx.min_slingshots as f64
+                            };
+                            if energy < 14.5 && hit_ff > max_ff_low_e {
+                                logger.log(&format!(
+                                    "deferring slow informed shot (ff={hit_ff:.1}, energy={energy:.1}) to wait for faster energy"
+                                ));
+                                pending_context = None;
+                                waiting_for_energy = true;
+                                energy_retry_at =
+                                    Some(Instant::now() + Duration::from_secs_f64(0.25));
+                                continue;
+                            }
+                            target_pid = hit_pid;
+                            final_plan.flight_frames = hit_ff;
+                            if let Some(pid) = hit_pid {
+                                final_plan.target = players[&pid];
+                            }
+                        }
+
                         if hidden_pipeline {
                             if let Some(tpid) = target_pid {
                                 if in_flight_targets.get(&tpid).is_some_and(|l| {
@@ -2665,10 +3214,33 @@ pub fn run(options: Options) -> io::Result<()> {
                                 min_shot_interval - prev.elapsed().as_secs_f64()
                             })
                             .unwrap_or(0.0);
-                        let needed_wait =
+                        let mut needed_wait =
                             remaining_interval.max(limiter.wait_time_for_bytes(payload.len(), CRITICAL_RESERVE));
+                        if use_planets {
+                            let now_chk = mono_secs(Instant::now());
+                            let active_chk = external_shots.active(now_chk);
+                            let (rank_chk, oa_chk, pa_chk) = compute_contender_deconfliction(
+                                own_id.unwrap(),
+                                &players,
+                                &awaiting_respawn,
+                                &current_enemies,
+                                &active_chk,
+                                options.min_slingshots,
+                            );
+                            if target_pid
+                                .is_some_and(|tpid| pa_chk.contains(&tpid) && oa_chk != Some(tpid))
+                                || oa_chk.is_none()
+                            {
+                                needed_wait =
+                                    needed_wait.max(0.065 + rank_chk as f64 * 0.065);
+                            } else if rank_chk > 0 {
+                                needed_wait = needed_wait.max(rank_chk as f64 * 0.020);
+                            }
+                        }
                         if needed_wait > 0.0 {
-                            if wait_readable_or_timeout(&connection, Duration::from_secs_f64(needed_wait))? {
+                            let became_readable =
+                                wait_readable_or_timeout(&connection, Duration::from_secs_f64(needed_wait))?;
+                            if became_readable && !use_planets {
                                 pending_context = None;
                                 energy_request_pending = false;
                                 waiting_for_energy = true;
@@ -2703,6 +3275,55 @@ pub fn run(options: Options) -> io::Result<()> {
                             waiting_for_energy = false;
                             continue;
                         }
+                        if use_planets
+                            && own_death_imminent(
+                                mono_secs(Instant::now()),
+                                &incoming_to_own,
+                                &sim_hz_samples,
+                            )
+                        {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_request_pending = false;
+                            energy_retry_at =
+                                Some(Instant::now() + Duration::from_secs_f64(0.10));
+                            continue;
+                        }
+                        if use_planets
+                            && enemy_respawn_imminent(
+                                mono_secs(Instant::now()),
+                                &incoming_to_enemies,
+                                &sim_hz_samples,
+                                options.min_slingshots,
+                                final_plan.flight_frames,
+                            )
+                        {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_request_pending = false;
+                            energy_retry_at =
+                                Some(Instant::now() + Duration::from_secs_f64(0.08));
+                            continue;
+                        }
+                        if use_planets
+                            && !live_shot_still_hits_target(
+                                ctx.origin,
+                                wire_ang,
+                                wire_spd,
+                                target_pid,
+                                own_id,
+                                &planets,
+                                &players,
+                            )
+                        {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_request_pending = false;
+                            was_idle_or_unengaged = true;
+                            energy_retry_at =
+                                Some(Instant::now() + Duration::from_secs_f64(0.04));
+                            continue;
+                        }
 
                         active_attempt =
                             Some((ctx.clone(), final_plan.clone(), target_pid, generation));
@@ -2718,7 +3339,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         if let Some(tpid) = target_pid {
                             in_flight_targets.insert(tpid, (generation, lock_expiry));
                         }
-                        if use_planets && !planets.is_empty() {
+                        if target_pid.is_none() && use_planets && !planets.is_empty() {
                             let other_pids: Vec<u32> = players
                                 .keys()
                                 .copied()
@@ -2799,6 +3420,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         active_shot = Some((final_plan.angle, final_plan.speed));
                         pending_context = None;
                         waiting_for_energy = false;
+                        was_idle_or_unengaged = false;
                         println!(
                             "aiming with {} at speed={:.1}, angle={:.2}° (energy={:.1}, target={:.1},{:.1}, slingshots={}, planning_ms={:.2}, total_aim_ms={:.2})",
                             aiming_mode,
@@ -2883,6 +3505,9 @@ pub fn run(options: Options) -> io::Result<()> {
                     energy_request_pending = false;
                     waiting_for_energy = false;
                     energy_retry_at = None;
+                    was_idle_or_unengaged = true;
+                    incoming_to_own.clear();
+                    incoming_to_enemies.clear();
                     position_changes.clear();
                     traces_seen = 0;
                     launches_seen = 0;
@@ -2974,6 +3599,9 @@ pub fn run(options: Options) -> io::Result<()> {
                 energy_request_pending = false;
                 waiting_for_energy = false;
                 energy_retry_at = None;
+                was_idle_or_unengaged = true;
+                incoming_to_own.clear();
+                incoming_to_enemies.clear();
                 position_changes.clear();
                 position_reset_done = true;
                 own_ring_slots = vec![None; 16];
@@ -3008,7 +3636,11 @@ pub fn run(options: Options) -> io::Result<()> {
             ServerMessage::Ignored => continue,
         }
 
-        if deferred_send.is_some() || round_boundary_pending {
+        let live_informed_mode = informed && options.mode != "search" && !options.hidden_planner;
+        if deferred_send.is_some()
+            || round_boundary_pending
+            || (live_informed_mode && has_pending_data(&connection)?)
+        {
             continue;
         }
         let now_m_inst = Instant::now();
@@ -3022,9 +3654,12 @@ pub fn run(options: Options) -> io::Result<()> {
         }
         let ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16].is_some();
         let history_guard = shot_history.len() >= 2;
+        let live_informed_guard =
+            live_informed_mode && (!shot_history.is_empty() || live_own_shots > 0 || awaiting_launch_ack);
         if own_id.is_none_or(|oid| !players.contains_key(&oid))
             || live_own_shots >= 14
             || ring_guard
+            || live_informed_guard
             || if hidden_pipeline { history_guard } else { started }
         {
             continue;
@@ -3065,12 +3700,17 @@ pub fn run(options: Options) -> io::Result<()> {
         }
 
         in_flight_targets.retain(|pid, lock| lock.1 > now_m && players.contains_key(pid));
+        let before_hist_len = shot_history.len();
         shot_history.retain(|r| r.safety_expires_at > now_m);
+        if shot_history.len() < before_hist_len {
+            let dropped = before_hist_len - shot_history.len();
+            live_own_shots = live_own_shots.saturating_sub(dropped);
+        }
         awaiting_respawn.retain(|_, exp| *exp > now_m);
         let flight_locks = external_shots.locks(now_m);
         let doomed_by_external: HashSet<u32> = flight_locks.iter().map(|l| l.player_id).collect();
         let live_informed = informed && options.mode != "search";
-        let unengaged: Vec<Point> = players
+        let mut unengaged_pairs: Vec<(u32, Point)> = players
             .iter()
             .filter(|&(&pid, _)| {
                 Some(pid) != own_id
@@ -3080,10 +3720,13 @@ pub fn run(options: Options) -> io::Result<()> {
                     && !awaiting_respawn.contains_key(&pid)
                     && !(live_informed && doomed_by_external.contains(&pid))
             })
-            .map(|(_, &pt)| pt)
+            .map(|(&pid, &pt)| (pid, pt))
             .collect();
+        unengaged_pairs.sort_by_key(|(pid, _)| *pid);
+        let unengaged: Vec<Point> = unengaged_pairs.iter().map(|&(_, pt)| pt).collect();
 
         if unengaged.is_empty() {
+            was_idle_or_unengaged = true;
             pending_context = None;
             energy_request_pending = false;
             waiting_for_energy = false;
@@ -3105,7 +3748,8 @@ pub fn run(options: Options) -> io::Result<()> {
                     let now_after = mono_secs(Instant::now());
                     in_flight_targets
                         .retain(|pid, lock| lock.1 > now_after && players.contains_key(pid));
-                    if own_id.is_some_and(|oid| players.contains_key(&oid))
+                    if !live_informed_mode
+                        && own_id.is_some_and(|oid| players.contains_key(&oid))
                         && players.keys().any(|&pid| Some(pid) != own_id)
                     {
                         limiter.send(b"u\n", CRITICAL_RESERVE, false)?;
@@ -3135,6 +3779,25 @@ pub fn run(options: Options) -> io::Result<()> {
             shot_number,
             options.min_slingshots,
         ));
+        if live_informed_mode && was_idle_or_unengaged {
+            was_idle_or_unengaged = false;
+            let active_chk = external_shots.active(now_m);
+            let (rank, _, _) = compute_contender_deconfliction(
+                own_id.unwrap(),
+                &players,
+                &awaiting_respawn,
+                &unengaged_pairs,
+                &active_chk,
+                options.min_slingshots,
+            );
+            if rank > 0 {
+                let slot_s = if options.min_slingshots > 0 { 0.055 } else { 0.045 };
+                waiting_for_energy = true;
+                energy_retry_at =
+                    Some(Instant::now() + Duration::from_secs_f64(rank as f64 * slot_s));
+                continue;
+            }
+        }
         let ready_to_poll = !energy_request_pending
             && (!waiting_for_energy
                 || energy_retry_at.is_none_or(|t| Instant::now() >= t));
