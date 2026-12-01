@@ -153,7 +153,7 @@ fn eligible(candidate: &EvaluationInput, result: &EvaluationResult, slingshots: 
 }
 
 fn cost(result: &EvaluationResult, speed: f64) -> f64 {
-    result.miss + 0.01 * result.flight_frames + 0.1 * speed
+    result.miss + 0.06 * result.flight_frames + 0.01 * speed
 }
 
 fn is_blocked(candidate: &EvaluationInput, crashed_angles: &[(f64, f64)]) -> bool {
