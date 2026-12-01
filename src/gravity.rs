@@ -2439,23 +2439,33 @@ impl GravityField {
         spawn_points: &[Point],
     ) -> Vec<PlanetRegion> {
         let exclusions = dedup_points(player_positions, spawn_points);
-        if let Some(ref cached) = self.cached_planets {
-            let regions: Vec<PlanetRegion> = if exclusions.is_empty() {
-                cached.clone()
-            } else {
-                cached
-                    .iter()
-                    .filter(|r| {
-                        exclusions.iter().all(|p| {
-                            (r.x - p.x).hypot(r.y - p.y) >= r.radius + PLANET_PLAYER_CLEARANCE
-                        })
-                    })
-                    .cloned()
-                    .collect()
-            };
-            return Self::filter_handout_spawn_regions(regions, spawn_points);
+        if self.cached_planets.is_none() {
+            self.refresh_planets();
         }
+        let regions = self
+            .cached_planets
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|region| {
+                exclusions.iter().all(|point| {
+                    (region.x - point.x).hypot(region.y - point.y)
+                        >= region.radius + PLANET_PLAYER_CLEARANCE
+                })
+            })
+            .cloned()
+            .map(|mut region| {
+                region.near_spawn = exclusions.iter().any(|point| {
+                    (region.x - point.x).hypot(region.y - point.y)
+                        <= region.radius + PLANET_PLAYER_CLEARANCE + 20.0
+                });
+                region
+            })
+            .collect();
+        Self::filter_handout_spawn_regions(regions, spawn_points)
+    }
 
+    fn refresh_planets(&mut self) {
         let mut final_regions: Vec<PlanetRegion> = Vec::new();
         let mut cell_keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
         cell_keys.sort_unstable();
@@ -2468,11 +2478,6 @@ impl GravityField {
             let cl_hits = self.impact_clusters[c_idx].hits;
             let cl_contacts = self.impact_clusters[c_idx].contacts.clone();
 
-            if exclusions.iter().any(|player| {
-                (cl_x - player.x).hypot(cl_y - player.y) < cl_r + PLANET_PLAYER_CLEARANCE
-            }) {
-                continue;
-            }
             let mut cell_masses: Vec<f64> = Vec::new();
             let mut supporting_paths: HashSet<usize> = HashSet::new();
             if cl_contacts.len() < 3 {
@@ -2519,15 +2524,12 @@ impl GravityField {
             let est_m = cl_r.powi(3) / 10.0;
             self.impact_clusters[c_idx].radius = cl_r;
             self.impact_clusters[c_idx].mass = est_m;
-            let near_spawn = exclusions.iter().any(|p| {
-                (cl_x - p.x).hypot(cl_y - p.y) <= cl_r + PLANET_PLAYER_CLEARANCE + 20.0
-            });
             final_regions.push(PlanetRegion {
                 x: cl_x,
                 y: cl_y,
                 supporting_paths: cl_hits.max(supporting_paths.len()),
                 ray_intersections: cl_hits * 2 + cell_masses.len(),
-                near_spawn,
+                near_spawn: false,
                 mass: est_m,
                 radius: cl_r,
                 contacts: cl_contacts,
@@ -2548,7 +2550,7 @@ impl GravityField {
 
         if final_regions.len() >= 24 {
             self.cached_planets = Some(final_regions.clone());
-            return Self::filter_handout_spawn_regions(final_regions, spawn_points);
+            return;
         }
 
         let mut sources: Vec<(Point, f64, f64, f64, &HashSet<usize>)> = Vec::new();
@@ -2616,9 +2618,6 @@ impl GravityField {
                 {
                     continue;
                 }
-                if exclusions.iter().any(|p| (x - p.x).hypot(y - p.y) < 24.0) {
-                    continue;
-                }
                 let region_key = (
                     (x / VOTE_BIN_SIZE).floor() as i32,
                     (y / VOTE_BIN_SIZE).floor() as i32,
@@ -2684,21 +2683,12 @@ impl GravityField {
             let est_m = inward_masses[inward_masses.len() / 2].clamp(800.0, 6000.0);
             let est_r = (10.0 * est_m).cbrt().clamp(20.0, 40.0);
             let est_m = est_r.powi(3) / 10.0;
-            let near_spawn = exclusions.iter().any(|p| {
-                (xc - p.x).hypot(yc - p.y) <= est_r + PLANET_PLAYER_CLEARANCE + 20.0
-            });
-            if exclusions
-                .iter()
-                .any(|p| (xc - p.x).hypot(yc - p.y) < est_r + PLANET_PLAYER_CLEARANCE)
-            {
-                continue;
-            }
             candidates.push(PlanetRegion {
                 x: xc,
                 y: yc,
                 supporting_paths: paths.len(),
                 ray_intersections: intersections,
-                near_spawn,
+                near_spawn: false,
                 mass: est_m,
                 radius: est_r,
                 contacts: Vec::new(),
@@ -2722,7 +2712,6 @@ impl GravityField {
             }
         }
         self.cached_planets = Some(final_regions.clone());
-        Self::filter_handout_spawn_regions(final_regions, spawn_points)
     }
 
     fn filter_handout_spawn_regions(
