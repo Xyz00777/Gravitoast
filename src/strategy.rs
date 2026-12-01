@@ -1644,7 +1644,23 @@ pub fn known_trajectory_score(
     )
 }
 
-pub fn simulate_live_shot(
+pub fn gravity_acc_at(pt: Point, planets: &[Planet]) -> (f64, f64) {
+    let mut ax = 0.0;
+    let mut ay = 0.0;
+    for p in planets {
+        let dx = p.x - pt.x;
+        let dy = p.y - pt.y;
+        let d2 = (dx * dx + dy * dy).max(1e-6);
+        let inv_d = 1.0 / d2.sqrt();
+        let f = p.mass * inv_d * inv_d * inv_d;
+        ax += dx * f;
+        ay += dy * f;
+    }
+    (ax, ay)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_live_shot_with_acc(
     ox: f64,
     oy: f64,
     angle: f64,
@@ -1653,6 +1669,7 @@ pub fn simulate_live_shot(
     enemies: &[Point],
     collision_radii: Option<&[f64]>,
     after_frames: Option<f64>,
+    initial_acc: Option<(f64, f64)>,
 ) -> (i32, f64, f64) {
     if enemies.is_empty() {
         return (-1, f64::INFINITY, 0.0);
@@ -1665,20 +1682,81 @@ pub fn simulate_live_shot(
             .collect(),
         _ => planets.to_vec(),
     };
-    let horizon = match after_frames {
-        None => 1999.0,
-        Some(af) => (af + 240.0).min(1999.0),
-    };
-    let mut traj = ShotTrajectory::new(AimContext::new(Point::new(ox, oy), enemies.to_vec(), 0, 0), speed);
+    let is_debris_shot = speed > 0.0 && speed < 4.5;
+    if is_debris_shot {
+        if let Some((iax, iay)) = initial_acc {
+            let dt = 0.04;
+            let rad = angle.rem_euclid(360.0).to_radians();
+            let vx0 = speed * rad.cos();
+            let vy0 = -speed * rad.sin();
+            let x1 = ox + vx0 * dt + 0.5 * iax * dt * dt;
+            let y1 = oy + vy0 * dt + 0.5 * iay * dt * dt;
+            if adjusted
+                .iter()
+                .any(|p| (p.x - x1).hypot(p.y - y1) <= p.radius)
+            {
+                return (-1, f64::INFINITY, 0.0);
+            }
+            let (nax, nay) = gravity_acc_at(Point::new(x1, y1), &adjusted);
+            let vx1 = vx0 + 0.5 * (iax + nax) * dt;
+            let vy1 = vy0 + 0.5 * (iay + nay) * dt;
+            let speed1 = vx1.hypot(vy1);
+            let angle1 = (-vy1).atan2(vx1).to_degrees().rem_euclid(360.0);
+            let mut traj =
+                ShotTrajectory::new(AimContext::new(Point::new(x1, y1), enemies.to_vec(), 0, 0), speed1);
+            traj.timestep = dt;
+            traj.max_frames = Some(160.0);
+            traj.first_target_frame = after_frames.map(|af| (af - dt).max(0.0));
+            let (miss, flight, target) = known_trajectory_score(&traj, angle1, &adjusted);
+            let max_miss = PLAYER_RADIUS + 0.65;
+            return if miss >= 1e20 || miss > max_miss || target < 0 || target as usize >= enemies.len() {
+                (-1, f64::INFINITY, 0.0)
+            } else {
+                (target, miss, flight + dt)
+            };
+        }
+    }
+    let horizon = if is_debris_shot { 120.0 } else { 1999.0 };
+    let mut traj =
+        ShotTrajectory::new(AimContext::new(Point::new(ox, oy), enemies.to_vec(), 0, 0), speed);
     traj.timestep = 0.04;
     traj.max_frames = Some(horizon);
     traj.first_target_frame = after_frames;
     let (miss, flight, target) = known_trajectory_score(&traj, angle, &adjusted);
-    if miss >= 1e20 || miss > PLAYER_RADIUS || target < 0 || target as usize >= enemies.len() {
+    let max_miss = if is_debris_shot {
+        PLAYER_RADIUS + 1.5
+    } else {
+        PLAYER_RADIUS + 0.45
+    };
+    if miss >= 1e20 || miss > max_miss || target < 0 || target as usize >= enemies.len() {
         (-1, f64::INFINITY, 0.0)
     } else {
         (target, miss, flight)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_live_shot(
+    ox: f64,
+    oy: f64,
+    angle: f64,
+    speed: f64,
+    planets: &[Planet],
+    enemies: &[Point],
+    collision_radii: Option<&[f64]>,
+    after_frames: Option<f64>,
+) -> (i32, f64, f64) {
+    simulate_live_shot_with_acc(
+        ox,
+        oy,
+        angle,
+        speed,
+        planets,
+        enemies,
+        collision_radii,
+        after_frames,
+        None,
+    )
 }
 
 pub fn count_path_slingshots(
@@ -3524,6 +3602,11 @@ fn search_informed_speed_phase(
         .map(|e| (e.x - ox).hypot(e.y - oy))
         .fold(0.0f64, f64::max);
 
+    let max_weight = enemy_weights
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+
     struct VerifiedCand {
         cost: f64,
         width: f64,
@@ -3531,6 +3614,7 @@ fn search_informed_speed_phase(
         any_slow: bool,
         plan: ShotPlan,
         miss: f64,
+        preferred: bool,
     }
     let mut best_verified: Option<VerifiedCand> = None;
     let mut verified_finalists: Vec<(f64, ShotPlan)> = Vec::new();
@@ -3885,11 +3969,20 @@ fn search_informed_speed_phase(
                     continue;
                 }
             }
-            let Some(vi) = (0..2).find(|&i| {
-                wire_res[i].miss <= PLAYER_RADIUS
-                    && wire_res[i].target_index == tidx as i32
-                    && wire_res[i].slingshots >= context.min_slingshots as i32
-            }) else {
+            let Some(vi) = (0..2)
+                .find(|&i| {
+                    wire_res[i].miss <= PLAYER_RADIUS - 0.15
+                        && wire_res[i].target_index == tidx as i32
+                        && wire_res[i].slingshots >= context.min_slingshots as i32
+                })
+                .or_else(|| {
+                    (0..2).find(|&i| {
+                        wire_res[i].miss <= PLAYER_RADIUS
+                            && wire_res[i].target_index == tidx as i32
+                            && wire_res[i].slingshots >= context.min_slingshots as i32
+                    })
+                })
+            else {
                 continue;
             };
             let verified_angle = wire_angles[vi];
@@ -3912,10 +4005,10 @@ fn search_informed_speed_phase(
                 .get(verified.target_index as usize)
                 .copied()
                 .unwrap_or(0.0);
-            let cost = 14.0 / (width + 0.03).max(0.04)
-                + (verified.miss - 1.2).max(0.0) * 1.5
-                + speed * if any_slow { 0.65 } else { 0.42 }
-                + verified.flight_frames * if any_slow { 0.095 } else { 0.05 }
+            let cost = 10.0 / (width + 0.03).max(0.04)
+                + (verified.miss - 1.0).max(0.0) * 2.0
+                + speed * 0.04
+                + verified.flight_frames * 0.25
                 - t_bonus;
             found_valid = true;
             verified_finalists.push((cost, plan.clone()));
@@ -3927,24 +4020,35 @@ fn search_informed_speed_phase(
                     any_slow,
                     plan,
                     miss: verified.miss,
+                    preferred: t_bonus >= max_weight - 1.0,
                 });
             }
         }
         if let Some(ref bv) = best_verified {
-            if bv.width >= 0.32 && bv.clearance >= 0.16 && bv.miss <= 1.5 && !bv.any_slow {
+            if bv.preferred
+                && bv.width >= 0.32
+                && bv.clearance >= 0.16
+                && bv.miss <= 1.5
+                && !bv.any_slow
+                && bv.plan.flight_frames <= 65.0
+            {
                 break;
             }
-        }
-        if found_valid && checked_speeds >= 3 {
-            break;
+            if bv.preferred && found_valid && checked_speeds >= 4 {
+                break;
+            }
         }
     }
 
     if !verified_finalists.is_empty() {
         verified_finalists
             .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let best_cost = verified_finalists[0].0;
         let mut wire_seeds: Vec<EvaluationInput> = Vec::new();
-        for (_, plan) in &verified_finalists {
+        for (cost, plan) in &verified_finalists {
+            if !wire_seeds.is_empty() && *cost > best_cost + 12.0 {
+                break;
+            }
             let tkey = (plan.target.x, plan.target.y);
             if wire_seeds
                 .iter()
@@ -4105,41 +4209,26 @@ pub fn choose_informed_shot(
         let v_flyby =
             (mean_mass / (1.25 * mean_radius * SLINGSHOT_MIN_BEND * req_slingshots as f64).max(1.0))
                 .sqrt();
-        let min_speed = speeds.iter().copied().fold(f64::INFINITY, f64::min);
         let mut ord = speeds.clone();
         ord.sort_by(|&a, &b| {
             let ka = (a.max(5.0) / v_flyby.max(5.0)).ln().abs()
-                + if req_slingshots <= 2 && a <= 15.0 { 0.22 * (15.0 - a).max(0.0) / 5.0 } else { 0.0 }
-                + if (a - 12.0).abs() < 1e-9 && req_slingshots <= 2 { 0.25 } else { 0.0 }
-                + if a < 10.0 { 0.35 * (10.0 - a) } else { 0.0 }
-                + if context.enemies.len() > 1 && energy - a < min_speed { 0.45 } else { 0.0 }
-                + if a >= 20.0 { 0.65 } else { 0.0 };
+                + if a < 12.0 { 0.45 * (12.0 - a) } else { 0.0 }
+                + if a > 25.0 { 0.35 * (a - 25.0) / 5.0 } else { 0.0 };
             let kb = (b.max(5.0) / v_flyby.max(5.0)).ln().abs()
-                + if req_slingshots <= 2 && b <= 15.0 { 0.22 * (15.0 - b).max(0.0) / 5.0 } else { 0.0 }
-                + if (b - 12.0).abs() < 1e-9 && req_slingshots <= 2 { 0.25 } else { 0.0 }
-                + if b < 10.0 { 0.35 * (10.0 - b) } else { 0.0 }
-                + if context.enemies.len() > 1 && energy - b < min_speed { 0.45 } else { 0.0 }
-                + if b >= 20.0 { 0.65 } else { 0.0 };
+                + if b < 12.0 { 0.45 * (12.0 - b) } else { 0.0 }
+                + if b > 25.0 { 0.35 * (b - 25.0) / 5.0 } else { 0.0 };
             ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
         });
         (ord, false)
     } else {
-        let min_enemy_dist = context
-            .enemies
-            .iter()
-            .map(|e| (e.x - context.origin.x).hypot(e.y - context.origin.y))
-            .fold(f64::INFINITY, f64::min);
-        let lf = energy < 10.0 || min_enemy_dist <= 320.0;
-        let speed_order: &[f64] = if lf {
-            &[6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 40.0, 50.0, 5.0, 25.0]
-        } else {
-            &[8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 40.0, 50.0, 5.0, 25.0]
-        };
+        let speed_order: &[f64] = &[
+            15.0, 20.0, 12.0, 25.0, 10.0, 30.0, 8.0, 40.0, 50.0, 7.0, 6.0, 5.0,
+        ];
         let mut ord: Vec<f64> = speed_order.iter().copied().filter(|&s| s <= energy).collect();
         if ord.is_empty() {
             ord = speeds.clone();
         }
-        (ord, lf)
+        (ord, true)
     };
 
     if req_slingshots == 0 {
@@ -4221,6 +4310,10 @@ pub fn choose_informed_shot(
     let ex: Vec<f64> = all_enemies.iter().map(|e| e.x).collect();
     let ey: Vec<f64> = all_enemies.iter().map(|e| e.y).collect();
     let enemy_weights = &context.enemy_weights;
+    let max_weight = enemy_weights
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
 
     let angle_tiers: Vec<Vec<f64>> = if candidates.len() > 2400 {
         let stride = if req_slingshots <= 2 { 2 } else { 2 };
@@ -4249,7 +4342,7 @@ pub fn choose_informed_shot(
     let mut corridors: Vec<CorridorEntry> = Vec::new();
     let mut best_exact: Option<(bool, f64, f64, f64, usize, usize, f64, f64)> = None;
     let mut exact_finalists: Vec<(bool, f64, f64, f64, usize, usize, f64, f64)> = Vec::new();
-    let ff_weight = 0.05;
+    let ff_weight = 0.22;
     let exact_horizon_cap = 1998.0;
 
     let mut s2_dense_offs: Vec<f64> = (-20..=20).map(|k| k as f64 * 0.02).collect();
@@ -4266,9 +4359,19 @@ pub fn choose_informed_shot(
     let refine_corridor_list = |speed_finalists: &[CorridorEntry],
                                 exact_finalists: &mut Vec<(bool, f64, f64, f64, usize, usize, f64, f64)>,
                                 best_exact: &mut Option<(bool, f64, f64, f64, usize, usize, f64, f64)>| {
+        let mut added_in_call = 0usize;
         for c in speed_finalists {
-            if exact_finalists.len() >= 2 {
+            let pref_count = exact_finalists
+                .iter()
+                .filter(|f| enemy_weights.get(f.4).copied().unwrap_or(0.0) >= max_weight - 1.0)
+                .count();
+            if pref_count >= 2 || added_in_call >= 2 {
                 break;
+            }
+            let c_is_pref =
+                enemy_weights.get(c.tidx).copied().unwrap_or(0.0) >= max_weight - 1.0;
+            if !c_is_pref && !exact_finalists.is_empty() {
+                continue;
             }
             let spd = c.speed;
             let base_ang = c.angle;
@@ -4478,9 +4581,14 @@ pub fn choose_informed_shot(
             if !samples.is_empty() {
                 samples.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
                 let (win_ang, _, win_miss, win_s, win_f, win_tidx) = samples[0];
-                let speed_cost = spd * 0.10;
+                let speed_cost = spd * 0.02;
+                let extra_s_pen = win_s.saturating_sub(req_slingshots) as f64 * 16.0;
                 let t_bonus = enemy_weights.get(win_tidx).copied().unwrap_or(0.0);
-                let cost = (win_miss - PLAYER_RADIUS).max(0.0) + speed_cost + win_f * ff_weight - t_bonus;
+                let cost = (win_miss - PLAYER_RADIUS).max(0.0)
+                    + speed_cost
+                    + win_f * ff_weight
+                    + extra_s_pen
+                    - t_bonus;
                 let cand_e = (
                     win_miss > PLAYER_RADIUS,
                     cost,
@@ -4493,6 +4601,7 @@ pub fn choose_informed_shot(
                 );
                 if win_miss <= PLAYER_RADIUS {
                     exact_finalists.push(cand_e);
+                    added_in_call += 1;
                 }
                 if best_exact
                     .as_ref()
@@ -4500,7 +4609,7 @@ pub fn choose_informed_shot(
                 {
                     *best_exact = Some(cand_e);
                 }
-                if win_miss <= 0.8 && win_f <= 300.0 {
+                if win_miss <= 0.8 && win_f <= 300.0 && t_bonus >= max_weight - 1.0 {
                     break;
                 }
             }
@@ -4574,7 +4683,12 @@ pub fn choose_informed_shot(
                     * (l_planet + std::f64::consts::PI * (mean_radius + SLINGSHOT_FLYBY_MARGIN));
                 let expected_ff =
                     ((target_pt.x - ox).hypot(target_pt.y - oy) + orbital_detour) / best_f.2.max(5.0);
-                if best_f.7 <= 0.65 * PLAYER_RADIUS && best_f.6 <= (1.45 * expected_ff).max(260.0) {
+                let best_is_pref =
+                    enemy_weights.get(best_f.4).copied().unwrap_or(0.0) >= max_weight - 1.0;
+                if best_is_pref
+                    && best_f.7 <= 0.65 * PLAYER_RADIUS
+                    && best_f.6 <= (1.20 * expected_ff).min(95.0 + 25.0 * req_slingshots as f64)
+                {
                     cache_hit_sufficient = true;
                 }
             }
@@ -4582,6 +4696,7 @@ pub fn choose_informed_shot(
     }
 
     let mut speeds_since_hit = 0usize;
+    let mut fallback_speeds_since_hit = 0usize;
     for (tier_idx, tier_angles) in angle_tiers.iter().enumerate() {
         if cache_hit_sufficient || (tier_idx > 0 && !exact_finalists.is_empty()) {
             break;
@@ -4630,7 +4745,7 @@ pub fn choose_informed_shot(
                     let dist_to_t = (t_pt.x - ox).hypot(t_pt.y - oy);
                     let dist_pen = if np < 20 { dist_to_t * 0.02 } else { 0.0 };
                     let extra_s_pen = (r.slingshots as usize).saturating_sub(req_slingshots) as f64 * 16.0;
-                    let speed_cost = speed * 0.10;
+                    let speed_cost = speed * 0.02;
                     let t_bonus = enemy_weights.get(tidx).copied().unwrap_or(0.0);
                     let cost = (r.miss - PLAYER_RADIUS).max(0.0)
                         + speed_cost
@@ -4711,20 +4826,35 @@ pub fn choose_informed_shot(
                     .copied()
                     .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)))
                     .unwrap();
-                let target_pt = context.enemies[best_f.4];
-                let l_planet = (BATTLEFIELD_W * BATTLEFIELD_H / planets.len().max(1) as f64).sqrt();
-                let orbital_detour = req_slingshots as f64
-                    * (l_planet + std::f64::consts::PI * (mean_radius + SLINGSHOT_FLYBY_MARGIN));
-                let expected_ff =
-                    ((target_pt.x - ox).hypot(target_pt.y - oy) + orbital_detour) / best_f.2.max(5.0);
-                if best_f.7 <= 0.65 * PLAYER_RADIUS && best_f.6 <= (1.45 * expected_ff).max(260.0) {
-                    break;
-                }
-                speeds_since_hit += 1;
-                if (speeds_since_hit >= 1 && best_f.7 <= 0.8 * PLAYER_RADIUS)
-                    || speeds_since_hit >= 2
-                {
-                    break;
+                let best_is_pref =
+                    enemy_weights.get(best_f.4).copied().unwrap_or(0.0) >= max_weight - 1.0;
+                if best_is_pref {
+                    let target_pt = context.enemies[best_f.4];
+                    let l_planet = (BATTLEFIELD_W * BATTLEFIELD_H / planets.len().max(1) as f64).sqrt();
+                    let orbital_detour = req_slingshots as f64
+                        * (l_planet + std::f64::consts::PI * (mean_radius + SLINGSHOT_FLYBY_MARGIN));
+                    let expected_ff = ((target_pt.x - ox).hypot(target_pt.y - oy) + orbital_detour)
+                        / best_f.2.max(5.0);
+                    if best_f.7 <= 0.65 * PLAYER_RADIUS
+                        && best_f.6 <= (1.20 * expected_ff).min(95.0 + 25.0 * req_slingshots as f64)
+                    {
+                        break;
+                    }
+                    speeds_since_hit += 1;
+                    let max_pref_speeds = if req_slingshots >= 2 { 2 } else { 3 };
+                    if (speeds_since_hit >= 1
+                        && best_f.7 <= 0.8 * PLAYER_RADIUS
+                        && best_f.6 <= 115.0 + 30.0 * req_slingshots as f64)
+                        || speeds_since_hit >= max_pref_speeds
+                    {
+                        break;
+                    }
+                } else {
+                    fallback_speeds_since_hit += 1;
+                    let max_fallback_speeds = if req_slingshots >= 2 { 2 } else { 4 };
+                    if fallback_speeds_since_hit >= max_fallback_speeds {
+                        break;
+                    }
                 }
             }
         }
@@ -4767,8 +4897,13 @@ pub fn choose_informed_shot(
             a.0.cmp(&b.0)
                 .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         });
+        let best_rank = exact_finalists[0].0;
+        let best_cost = exact_finalists[0].1;
         let mut wire_seeds: Vec<EvaluationInput> = Vec::new();
         for f in &exact_finalists {
+            if !wire_seeds.is_empty() && (f.0 != best_rank || f.1 > best_cost + 12.0) {
+                break;
+            }
             let tpt = context.enemies[f.4];
             let tkey = (tpt.x, tpt.y);
             if wire_seeds
