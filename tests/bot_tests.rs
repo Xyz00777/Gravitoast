@@ -3,9 +3,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use newtonwars_bot::aim_feedback::{
     evaluate_miss, miss_geometry, AimFeedback, ShotKey, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS,
@@ -14,7 +14,7 @@ use newtonwars_bot::bot::{
     matching_shot_index, name_animation_frames, name_animation_interval, run, Options, ShotRecord,
 };
 use newtonwars_bot::flight_tracking::{Flight, FlightTracker, ShotSignal, TargetLock};
-use newtonwars_bot::gravity::{spawn_band_ok, spawn_potential, GravityField};
+use newtonwars_bot::gravity::{spawn_band_ok, spawn_potential, GravityField, ImpactCluster};
 use newtonwars_bot::handout::{
     drop_acceleration, handout_active, reverse_trace_candidates, ExternalArc, HandoutMode,
     ReverseInput,
@@ -44,6 +44,8 @@ use newtonwars_bot::visible_refinement::{
     EvaluationResult, RefinementRequest,
 };
 use newtonwars_bot::visualizer::BotVisualizer;
+
+static PIPELINE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn simulate_server_trace(
     origin: Point,
@@ -133,6 +135,108 @@ fn pack_shot_fin_v9(player_id: u32, angle: f64, speed: f64, pts: &[Point]) -> Ve
         p.extend_from_slice(&(pt.y as f32).to_le_bytes());
     }
     pack_msg(6, player_id, &p)
+}
+
+fn read_energy_poll(reader: &mut impl BufRead) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "u\n" {
+            return;
+        }
+    }
+}
+
+fn read_wire_launch(reader: &mut impl BufRead) -> (f64, f64) {
+    let mut speed = 10.0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if let Some(value) = line.strip_prefix("v ") {
+            speed = value.trim().parse().unwrap();
+        } else if let Ok(angle) = line.trim().parse::<f64>() {
+            return (angle, speed);
+        }
+    }
+}
+
+fn read_launch_or_timeout(
+    peer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    timeout: Duration,
+) -> Option<(f64, f64)> {
+    let started = Instant::now();
+    let mut speed = 10.0;
+    let mut line = String::new();
+    while started.elapsed() < timeout {
+        peer.set_read_timeout(Some(
+            timeout
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_millis(100)),
+        ))
+        .unwrap();
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) if line == "u\n" => {
+                peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes()))
+                    .unwrap();
+                peer.flush().unwrap();
+            }
+            Ok(_) => {
+                if let Some(value) = line.strip_prefix("v ") {
+                    speed = value.trim().parse().unwrap();
+                } else if let Ok(angle) = line.trim().parse::<f64>() {
+                    return Some((angle, speed));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("reading client launch: {error}"),
+        }
+    }
+    None
+}
+
+fn pack_shot_begin_v10(player_id: u32, angle: f64, speed: f64, shot_id: u64) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(28);
+    payload.extend_from_slice(&angle.to_le_bytes());
+    payload.extend_from_slice(&speed.to_le_bytes());
+    payload.extend_from_slice(&shot_id.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    pack_msg(5, player_id, &payload)
+}
+
+fn pack_shot_fin_v10(player_id: u32, angle: f64, speed: f64, shot_id: u64) -> Vec<u8> {
+    let points = [Point::new(100.0, 200.0), Point::new(200.0, 250.0)];
+    let mut payload = Vec::with_capacity(48);
+    payload.extend_from_slice(&angle.to_le_bytes());
+    payload.extend_from_slice(&speed.to_le_bytes());
+    payload.extend_from_slice(&(points.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&shot_id.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    for point in points {
+        payload.extend_from_slice(&(point.x as f32).to_le_bytes());
+        payload.extend_from_slice(&(point.y as f32).to_le_bytes());
+    }
+    pack_msg(6, player_id, &payload)
+}
+
+fn pack_planets_v10(planets: &[Planet]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + planets.len() * 32);
+    payload.extend_from_slice(&32u32.to_le_bytes());
+    for planet in planets {
+        payload.extend_from_slice(&planet.x.to_le_bytes());
+        payload.extend_from_slice(&planet.y.to_le_bytes());
+        payload.extend_from_slice(&planet.radius.to_le_bytes());
+        payload.extend_from_slice(&planet.mass.to_le_bytes());
+    }
+    pack_msg(9, planets.len() as u32, &payload)
 }
 
 fn temp_test_dir(prefix: &str) -> PathBuf {
@@ -339,6 +443,61 @@ fn gravity_learning_and_trajectory_fit_converge() {
     assert_eq!(field.samples, 0);
     assert_eq!(field.coverage(), 0);
     assert!(field.impact_clusters.is_empty());
+}
+
+#[test]
+fn hidden_planet_estimate_when_reused_filtered_seeded_and_cleared() {
+    // Given a field seeded with one known planet, repeated reads reuse its estimate.
+    let first = Planet::new(500.0, 400.0, 28.0, 2195.2);
+    let second = Planet::new(900.0, 500.0, 24.0, 1382.4);
+    let mut field = GravityField::new();
+    field.seed_known_planets(&[first]);
+    let initial = field.planet_tuple();
+    assert_eq!(field.planet_tuple(), initial);
+
+    // When a caller filters by its dynamic player position, cached geometry remains reusable.
+    assert!(field
+        .planet_regions(&[Point::new(first.x, first.y)], &[])
+        .is_empty());
+    assert_eq!(field.planet_tuple(), initial);
+
+    // When new authoritative evidence replaces the seed, then the field is reset.
+    field.seed_known_planets(&[second]);
+    let updated = field.planet_tuple();
+    assert_ne!(updated, initial);
+    field.clear();
+
+    // Then reset inference is observed by the next planning read.
+    assert!(field.planet_tuple().is_empty());
+}
+
+#[test]
+fn cold_filtered_planet_read_when_followed_by_unfiltered_read_preserves_planet() {
+    // Given a cold field with a confirmed planet contact.
+    let mut field = GravityField::new();
+    field.impact_clusters.push(ImpactCluster {
+        center_x: 500.0,
+        center_y: 400.0,
+        radius: 28.0,
+        mass: 2195.2,
+        contacts: vec![Point::new(500.0, 372.0)],
+        pre_points: vec![Point::new(500.0, 360.0)],
+        normals: vec![(0.0, -1.0)],
+        hits: 1,
+    });
+
+    // When the first estimate request is filtered by a player at the planet center.
+    assert!(field
+        .planet_regions(&[Point::new(500.0, 400.0)], &[])
+        .is_empty());
+
+    // Then nearby metadata reflects the current query, while unfiltered reads retain the planet.
+    let nearby = field.planet_regions(&[Point::new(500.0, 450.0)], &[]);
+    assert_eq!(nearby.len(), 1);
+    assert!(nearby[0].near_spawn);
+    let unfiltered = field.planet_regions(&[], &[]);
+    assert_eq!(unfiltered.len(), 1);
+    assert!(!unfiltered[0].near_spawn);
 }
 
 #[test]
@@ -905,4 +1064,271 @@ fn live_tcp_v10_protocol_config_and_round_reset() {
     let _ = run(opts);
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn live_tcp_v10_acknowledged_overlap_reserves_target_life() {
+    let _env_guard = PIPELINE_ENV_LOCK.lock().unwrap();
+    let previous_pipeline = std::env::var_os("NW_HIDDEN_PIPELINE");
+    std::env::remove_var("NW_HIDDEN_PIPELINE");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(b"Welcome> ").unwrap();
+        peer.flush().unwrap();
+
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "n OverlapV10\n");
+        peer.write_all(b"Ready> ").unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "b 10\n");
+
+        peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+        peer.write_all(&pack_planets_v10(&[Planet::new(1200.0, 800.0, 20.0, 0.0)]))
+            .unwrap();
+        peer.write_all(&pack_msg(12, 0, &1u32.to_le_bytes())).unwrap();
+        peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+        peer.write_all(&pack_pos(2, 100.0, 500.0)).unwrap();
+        peer.write_all(&pack_pos(3, 350.0, 200.0)).unwrap();
+        peer.flush().unwrap();
+
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        let (angle_a, speed_a) = read_wire_launch(&mut reader);
+        assert!(angle_delta_deg(angle_a, 0.0).abs() < 8.0, "A launch angle={angle_a}");
+        peer.write_all(&pack_shot_begin_v10(1, angle_a, speed_a, 731)).unwrap();
+        peer.flush().unwrap();
+
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        let (angle_b, speed_b) = read_wire_launch(&mut reader);
+        assert!(angle_delta_deg(angle_a, angle_b).abs() > 15.0, "A={angle_a}, B={angle_b}");
+        peer.write_all(&pack_shot_begin_v10(1, angle_b, speed_b, 732)).unwrap();
+        peer.flush().unwrap();
+
+        peer.write_all(&pack_shot_fin_v10(1, angle_b, speed_b, 732)).unwrap();
+        peer.write_all(&pack_msg(2, 2, &[])).unwrap();
+        peer.write_all(&pack_pos(3, 800.0, 600.0)).unwrap();
+        peer.flush().unwrap();
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        let (angle_new_a, speed_new_a) = read_wire_launch(&mut reader);
+        assert!(
+            angle_delta_deg(angle_new_a, 330.0).abs() < 8.0,
+            "new-life A bearing should match its updated diagonal position, got {angle_new_a}"
+        );
+        peer.write_all(&pack_shot_begin_v10(1, angle_new_a, speed_new_a, 733))
+            .unwrap();
+        peer.write_all(&pack_shot_fin_v10(1, angle_a, speed_a, 731))
+            .unwrap();
+        peer.flush().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        line.clear();
+        let result = reader.read_line(&mut line);
+        assert!(
+            matches!(result, Err(ref error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "late A completion released the new-life reservation: {line:?}, result={result:?}"
+        );
+
+    });
+
+    let mut opts = Options::new("127.0.0.1", port, "auto", "OverlapV10");
+    opts.protocol_version = 10;
+    opts.threads = Some(2);
+    let _ = run(opts);
+    srv.join().unwrap();
+    match previous_pipeline {
+        Some(value) => std::env::set_var("NW_HIDDEN_PIPELINE", value),
+        None => std::env::remove_var("NW_HIDDEN_PIPELINE"),
+    }
+}
+
+#[test]
+fn live_tcp_v10_pipeline_opt_out_waits_for_shot_finish() {
+    let _env_guard = PIPELINE_ENV_LOCK.lock().unwrap();
+    let previous = std::env::var_os("NW_HIDDEN_PIPELINE");
+    std::env::set_var("NW_HIDDEN_PIPELINE", "0");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(b"Welcome> ").unwrap();
+        peer.flush().unwrap();
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        peer.write_all(b"Ready> ").unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "b 10\n");
+        peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+        peer.write_all(&pack_msg(12, 0, &1u32.to_le_bytes())).unwrap();
+        peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+        peer.write_all(&pack_pos(2, 350.0, 200.0)).unwrap();
+        peer.flush().unwrap();
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        let (angle, speed) = read_wire_launch(&mut reader);
+        peer.write_all(&pack_shot_begin_v10(1, angle, speed, 741)).unwrap();
+        peer.flush().unwrap();
+
+        peer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        line.clear();
+        let result = reader.read_line(&mut line);
+        assert!(
+            matches!(result, Err(ref error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "opt-out emitted a command before ShotFin: {line:?}, result={result:?}"
+        );
+
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(&pack_shot_fin_v10(1, angle, speed, 741)).unwrap();
+        peer.flush().unwrap();
+    });
+
+    let mut opts = Options::new("127.0.0.1", port, "search", "SequentialV10");
+    opts.protocol_version = 10;
+    opts.threads = Some(2);
+    let _ = run(opts);
+    srv.join().unwrap();
+    match previous {
+        Some(value) => std::env::set_var("NW_HIDDEN_PIPELINE", value),
+        None => std::env::remove_var("NW_HIDDEN_PIPELINE"),
+    }
+}
+
+#[test]
+fn live_tcp_v9_acknowledged_overlap_precedes_first_finish() {
+    let _env_guard = PIPELINE_ENV_LOCK.lock().unwrap();
+    let previous_pipeline = std::env::var_os("NW_HIDDEN_PIPELINE");
+    std::env::remove_var("NW_HIDDEN_PIPELINE");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(b"Welcome> ").unwrap();
+        peer.flush().unwrap();
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        peer.write_all(b"Ready> ").unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "b 9\n");
+        peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+        peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+        peer.write_all(&pack_pos(2, 800.0, 600.0)).unwrap();
+        peer.write_all(&pack_pos(3, 350.0, 200.0)).unwrap();
+        peer.flush().unwrap();
+
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        let (angle_a, speed_a) = read_wire_launch(&mut reader);
+        peer.write_all(&pack_shot_begin_v9(1, angle_a, speed_a)).unwrap();
+        peer.flush().unwrap();
+
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+        peer.flush().unwrap();
+        let (angle_b, speed_b) = read_wire_launch(&mut reader);
+        assert!(angle_delta_deg(angle_a, angle_b).abs() > 15.0);
+        peer.write_all(&pack_shot_begin_v9(1, angle_b, speed_b)).unwrap();
+        peer.flush().unwrap();
+    });
+
+    let mut opts = Options::new("127.0.0.1", port, "search", "OverlapV9");
+    opts.threads = Some(2);
+    let _ = run(opts);
+    srv.join().unwrap();
+    match previous_pipeline {
+        Some(value) => std::env::set_var("NW_HIDDEN_PIPELINE", value),
+        None => std::env::remove_var("NW_HIDDEN_PIPELINE"),
+    }
+}
+
+#[test]
+fn live_tcp_v10_idle_peer_assignments_do_not_block_two_own_launches() {
+    let _env_guard = PIPELINE_ENV_LOCK.lock().unwrap();
+    let previous = std::env::var_os("NW_HIDDEN_PIPELINE");
+    std::env::set_var("NW_HIDDEN_PIPELINE", "1");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(b"Welcome> ").unwrap();
+        peer.flush().unwrap();
+
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        peer.write_all(b"Ready> ").unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "b 10\n");
+
+        peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+        peer.write_all(&pack_planets_v10(&[])).unwrap();
+        peer.write_all(&pack_msg(12, 0, &1u32.to_le_bytes()))
+            .unwrap();
+        peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+        for (player_id, x, y) in [
+            (2, 1400.0, 450.0),
+            (3, 1420.0, 460.0),
+            (4, 1440.0, 470.0),
+            (5, 1460.0, 480.0),
+            (6, 1480.0, 490.0),
+            (7, 1500.0, 500.0),
+        ] {
+            peer.write_all(&pack_pos(player_id, x, y)).unwrap();
+        }
+        peer.flush().unwrap();
+
+        read_energy_poll(&mut reader);
+        peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes()))
+            .unwrap();
+        peer.flush().unwrap();
+        let first = read_launch_or_timeout(&mut peer, &mut reader, Duration::from_secs(3));
+        if let Some((angle, speed)) = first {
+            peer.write_all(&pack_shot_begin_v10(1, angle, speed, 811))
+                .unwrap();
+            peer.flush().unwrap();
+        }
+        let second = read_launch_or_timeout(&mut peer, &mut reader, Duration::from_secs(3));
+        (first, second)
+    });
+
+    let mut options = Options::new("127.0.0.1", port, "auto", "IdlePeersV10");
+    options.protocol_version = 10;
+    options.threads = Some(2);
+    let _ = run(options);
+    let (first, second) = server.join().unwrap();
+    match previous {
+        Some(value) => std::env::set_var("NW_HIDDEN_PIPELINE", value),
+        None => std::env::remove_var("NW_HIDDEN_PIPELINE"),
+    }
+
+    assert!(
+        first.is_some(),
+        "idle peer assignments vetoed the first launch"
+    );
+    assert!(
+        second.is_some(),
+        "idle peer assignments vetoed the next launch"
+    );
 }

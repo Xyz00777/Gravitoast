@@ -154,6 +154,15 @@ pub fn matching_shot_index(
     None
 }
 
+fn invalidate_player_target(
+    player_id: u32,
+    move_generations: &mut HashMap<u32, usize>,
+    in_flight_targets: &mut HashMap<u32, (usize, f64)>,
+) {
+    *move_generations.entry(player_id).or_default() += 1;
+    in_flight_targets.remove(&player_id);
+}
+
 #[derive(Debug, Clone)]
 struct DeferredSend {
     epoch: usize,
@@ -670,7 +679,7 @@ fn replay_capture_enabled() -> bool {
 }
 
 fn hidden_pipeline_enabled() -> bool {
-    env::var("NW_HIDDEN_PIPELINE").ok().as_deref() == Some("1")
+    env::var("NW_HIDDEN_PIPELINE").ok().as_deref() != Some("0")
 }
 
 fn hidden_accuracy_enabled() -> bool {
@@ -886,9 +895,9 @@ fn compute_contender_deconfliction(
     enemies: &[(u32, Point)],
     active_flights: &[Flight],
     min_slingshots: usize,
-) -> (usize, Option<u32>, HashSet<u32>) {
+) -> (Option<u32>, HashSet<u32>) {
     if enemies.is_empty() {
-        return (0, None, HashSet::new());
+        return (None, HashSet::new());
     }
     let busy_shooters: HashSet<u32> = active_flights
         .iter()
@@ -916,16 +925,15 @@ fn compute_contender_deconfliction(
             let dist_q = ((sp.x - t_pt.x).hypot(sp.y - t_pt.y) * 100.0).round() as i64;
             (dist_q, (s_pid + t_pid) % 16, s_pid)
         });
-        let rank = contenders.iter().position(|&pid| pid == own_id).unwrap_or(0);
-        if rank == 0 {
-            return (rank, Some(t_pid), HashSet::new());
+        let own_is_closest = contenders.first() == Some(&own_id);
+        if own_is_closest {
+            return (Some(t_pid), HashSet::new());
         }
-        return (rank, None, HashSet::from([t_pid]));
+        return (None, HashSet::from([t_pid]));
     }
 
     let mut rem_shooters = idle_shooters;
     let mut rem_targets: Vec<(u32, Point)> = enemies.to_vec();
-    let mut order: Vec<u32> = Vec::new();
     let mut own_assigned: Option<u32> = None;
     let mut peer_assigned: HashSet<u32> = HashSet::new();
 
@@ -955,7 +963,6 @@ fn compute_contender_deconfliction(
         };
         let s_pid = rem_shooters.remove(best_si);
         let (t_pid, _) = rem_targets.remove(best_ti);
-        order.push(s_pid);
         if s_pid == own_id {
             own_assigned = Some(t_pid);
         } else {
@@ -963,15 +970,7 @@ fn compute_contender_deconfliction(
         }
     }
 
-    let rank = order.iter().position(|&pid| pid == own_id).unwrap_or_else(|| {
-        rem_shooters.sort_unstable();
-        order.len()
-            + rem_shooters
-                .iter()
-                .position(|&pid| pid == own_id)
-                .unwrap_or(0)
-    });
-    (rank, own_assigned, peer_assigned)
+    (own_assigned, peer_assigned)
 }
 
 pub fn run(options: Options) -> io::Result<()> {
@@ -1145,7 +1144,6 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut probed_origins: HashSet<Point> = HashSet::new();
     let mut pending_drop_probe: Option<(Point, Instant)> = None;
     let mut reset_audit_count: usize = 0;
-    let mut was_idle_or_unengaged = true;
     let mut incoming_to_own: Vec<(ShotSignal, f64, f64)> = Vec::new();
     let mut incoming_to_enemies: Vec<(ShotSignal, u32, f64, f64)> = Vec::new();
 
@@ -1270,40 +1268,6 @@ pub fn run(options: Options) -> io::Result<()> {
                 .into_iter()
                 .map(|l| l.player_id)
                 .collect();
-            let stolen_by_peer = if ds.use_planets {
-                if let Some(oid) = own_id {
-                    let mut uneng_pairs: Vec<(u32, Point)> = players
-                        .iter()
-                        .filter(|&(&pid, _)| {
-                            pid != oid
-                                && !in_flight_targets.get(&pid).is_some_and(|l| {
-                                    l.0 == move_generations.get(&pid).copied().unwrap_or(0)
-                                })
-                                && !awaiting_respawn.contains_key(&pid)
-                                && !doomed_now.contains(&pid)
-                        })
-                        .map(|(&pid, &pt)| (pid, pt))
-                        .collect();
-                    uneng_pairs.sort_by_key(|(pid, _)| *pid);
-                    let active_d = external_shots.active(now_d);
-                    let (_, oa_d, pa_d) = compute_contender_deconfliction(
-                        oid,
-                        &players,
-                        &awaiting_respawn,
-                        &uneng_pairs,
-                        &active_d,
-                        options.min_slingshots,
-                    );
-                    oa_d.is_none()
-                        || ds.target_pid.is_some_and(|tpid| {
-                            pa_d.contains(&tpid) && oa_d != Some(tpid)
-                        })
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
             let own_imminent_now =
                 ds.use_planets && own_death_imminent(now_d, &incoming_to_own, &sim_hz_samples);
             let enemy_respawn_now = ds.use_planets
@@ -1325,9 +1289,14 @@ pub fn run(options: Options) -> io::Result<()> {
                     &players,
                 );
             let still_valid = !intermission_suspected
-                && !stolen_by_peer
                 && !own_imminent_now
                 && !enemy_respawn_now
+                && if hidden_pipeline {
+                    shot_history.len() < 2 && live_own_shots < 2
+                } else {
+                    shot_history.is_empty() && live_own_shots == 0
+                }
+                && !awaiting_launch_ack
                 && live_path_valid
                 && ds.epoch == round_epoch
                 && own_id.is_some_and(|oid| players.get(&oid) == Some(&ds.origin))
@@ -1447,7 +1416,6 @@ pub fn run(options: Options) -> io::Result<()> {
                 pending_context = None;
                 waiting_for_energy = false;
                 energy_retry_at = None;
-                was_idle_or_unengaged = false;
                 println!(
                     "aiming with {} at speed={:.1}, angle={:.2}° (energy={:.1}, target={:.1},{:.1}, slingshots={}, planning_ms={:.2}, total_aim_ms={:.2})",
                     ds.aiming_mode,
@@ -1465,7 +1433,6 @@ pub fn run(options: Options) -> io::Result<()> {
                 pending_context = None;
                 energy_request_pending = false;
                 waiting_for_energy = true;
-                was_idle_or_unengaged = true;
                 energy_retry_at = Some(
                     Instant::now()
                         + if own_imminent_now || enemy_respawn_now {
@@ -1514,6 +1481,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 own_id = Some(pid);
             }
             ServerMessage::PlayerLeave(pid) => {
+                invalidate_player_target(pid, &mut move_generations, &mut in_flight_targets);
                 if let Some(departed) = players.remove(&pid) {
                     external_shots.player_moved(pid, departed, mono_secs(Instant::now()));
                 }
@@ -1591,7 +1559,6 @@ pub fn run(options: Options) -> io::Result<()> {
                             intermission_suspected = false;
                             deferred_send = None;
                             live_own_shots = 0;
-                            was_idle_or_unengaged = true;
                             incoming_to_own.clear();
                             logger.log(&format!(
                                 "own bot respawned at ({:.1}, {:.1}); cleared active shot state",
@@ -1673,7 +1640,6 @@ pub fn run(options: Options) -> io::Result<()> {
                     energy_request_pending = false;
                     waiting_for_energy = false;
                     energy_retry_at = None;
-                    was_idle_or_unengaged = true;
                     incoming_to_own.clear();
                     incoming_to_enemies.clear();
                     traces_seen = 0;
@@ -1971,6 +1937,8 @@ pub fn run(options: Options) -> io::Result<()> {
                             pending_launch_acks.iter().position(|&p| p == (angle, speed))
                         {
                             pending_launch_acks.remove(pos);
+                            started = false;
+                            awaiting_launch_ack = false;
                         }
                     } else if awaiting_launch_ack {
                         started = false;
@@ -2127,9 +2095,6 @@ pub fn run(options: Options) -> io::Result<()> {
                 last_shotfin_at = now_f_inst;
                 intermission_suspected = false;
                 if Some(player_id) == own_id && speed >= 5.0 {
-                    if !is_debris && !stale_round {
-                        was_idle_or_unengaged = true;
-                    }
                     if live_own_shots > 0 {
                         let matches_current = !(live_informed_cfg && !options.hidden_planner)
                             || if shot_id.is_some() {
@@ -2616,7 +2581,11 @@ pub fn run(options: Options) -> io::Result<()> {
                     let live_informed_cfg =
                         informed && options.mode != "search" && !options.hidden_planner;
                     if live_informed_cfg
-                        && (!shot_history.is_empty() || live_own_shots > 0 || awaiting_launch_ack)
+                        && (if hidden_pipeline {
+                            shot_history.len() >= 2 || live_own_shots >= 2
+                        } else {
+                            !shot_history.is_empty() || live_own_shots > 0
+                        } || awaiting_launch_ack)
                     {
                         waiting_for_energy = false;
                         pending_context = None;
@@ -2683,7 +2652,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         let own_pt = players[&own_id.unwrap()];
                         let (own_assigned, peer_assigned) = if live_informed_cfg {
                             let active_now = external_shots.active(now_m);
-                            let (_, oa, pa) = compute_contender_deconfliction(
+                            let (oa, pa) = compute_contender_deconfliction(
                                 own_id.unwrap(),
                                 &players,
                                 &awaiting_respawn,
@@ -2695,13 +2664,6 @@ pub fn run(options: Options) -> io::Result<()> {
                         } else {
                             (None, HashSet::new())
                         };
-                        if live_informed_cfg && own_assigned.is_none() {
-                            waiting_for_energy = true;
-                            pending_context = None;
-                            energy_retry_at =
-                                Some(Instant::now() + Duration::from_secs_f64(0.08));
-                            continue;
-                        }
                         let enemy_weights: Vec<f64> = current_enemies
                             .iter()
                             .map(|(pid, _)| {
@@ -3214,29 +3176,8 @@ pub fn run(options: Options) -> io::Result<()> {
                                 min_shot_interval - prev.elapsed().as_secs_f64()
                             })
                             .unwrap_or(0.0);
-                        let mut needed_wait =
+                        let needed_wait =
                             remaining_interval.max(limiter.wait_time_for_bytes(payload.len(), CRITICAL_RESERVE));
-                        if use_planets {
-                            let now_chk = mono_secs(Instant::now());
-                            let active_chk = external_shots.active(now_chk);
-                            let (rank_chk, oa_chk, pa_chk) = compute_contender_deconfliction(
-                                own_id.unwrap(),
-                                &players,
-                                &awaiting_respawn,
-                                &current_enemies,
-                                &active_chk,
-                                options.min_slingshots,
-                            );
-                            if target_pid
-                                .is_some_and(|tpid| pa_chk.contains(&tpid) && oa_chk != Some(tpid))
-                                || oa_chk.is_none()
-                            {
-                                needed_wait =
-                                    needed_wait.max(0.065 + rank_chk as f64 * 0.065);
-                            } else if rank_chk > 0 {
-                                needed_wait = needed_wait.max(rank_chk as f64 * 0.020);
-                            }
-                        }
                         if needed_wait > 0.0 {
                             let became_readable =
                                 wait_readable_or_timeout(&connection, Duration::from_secs_f64(needed_wait))?;
@@ -3319,7 +3260,6 @@ pub fn run(options: Options) -> io::Result<()> {
                             waiting_for_energy = true;
                             pending_context = None;
                             energy_request_pending = false;
-                            was_idle_or_unengaged = true;
                             energy_retry_at =
                                 Some(Instant::now() + Duration::from_secs_f64(0.04));
                             continue;
@@ -3420,7 +3360,6 @@ pub fn run(options: Options) -> io::Result<()> {
                         active_shot = Some((final_plan.angle, final_plan.speed));
                         pending_context = None;
                         waiting_for_energy = false;
-                        was_idle_or_unengaged = false;
                         println!(
                             "aiming with {} at speed={:.1}, angle={:.2}° (energy={:.1}, target={:.1},{:.1}, slingshots={}, planning_ms={:.2}, total_aim_ms={:.2})",
                             aiming_mode,
@@ -3505,7 +3444,6 @@ pub fn run(options: Options) -> io::Result<()> {
                     energy_request_pending = false;
                     waiting_for_energy = false;
                     energy_retry_at = None;
-                    was_idle_or_unengaged = true;
                     incoming_to_own.clear();
                     incoming_to_enemies.clear();
                     position_changes.clear();
@@ -3599,7 +3537,6 @@ pub fn run(options: Options) -> io::Result<()> {
                 energy_request_pending = false;
                 waiting_for_energy = false;
                 energy_retry_at = None;
-                was_idle_or_unengaged = true;
                 incoming_to_own.clear();
                 incoming_to_enemies.clear();
                 position_changes.clear();
@@ -3654,13 +3591,21 @@ pub fn run(options: Options) -> io::Result<()> {
         }
         let ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16].is_some();
         let history_guard = shot_history.len() >= 2;
-        let live_informed_guard =
-            live_informed_mode && (!shot_history.is_empty() || live_own_shots > 0 || awaiting_launch_ack);
+        let live_informed_guard = live_informed_mode
+            && (if hidden_pipeline {
+                shot_history.len() >= 2 || live_own_shots >= 2
+            } else {
+                !shot_history.is_empty() || live_own_shots > 0
+            } || awaiting_launch_ack);
         if own_id.is_none_or(|oid| !players.contains_key(&oid))
             || live_own_shots >= 14
             || ring_guard
             || live_informed_guard
-            || if hidden_pipeline { history_guard } else { started }
+            || if hidden_pipeline {
+                history_guard || awaiting_launch_ack
+            } else {
+                started || !shot_history.is_empty() || live_own_shots > 0
+            }
         {
             continue;
         }
@@ -3726,7 +3671,6 @@ pub fn run(options: Options) -> io::Result<()> {
         let unengaged: Vec<Point> = unengaged_pairs.iter().map(|&(_, pt)| pt).collect();
 
         if unengaged.is_empty() {
-            was_idle_or_unengaged = true;
             pending_context = None;
             energy_request_pending = false;
             waiting_for_energy = false;
@@ -3779,25 +3723,6 @@ pub fn run(options: Options) -> io::Result<()> {
             shot_number,
             options.min_slingshots,
         ));
-        if live_informed_mode && was_idle_or_unengaged {
-            was_idle_or_unengaged = false;
-            let active_chk = external_shots.active(now_m);
-            let (rank, _, _) = compute_contender_deconfliction(
-                own_id.unwrap(),
-                &players,
-                &awaiting_respawn,
-                &unengaged_pairs,
-                &active_chk,
-                options.min_slingshots,
-            );
-            if rank > 0 {
-                let slot_s = if options.min_slingshots > 0 { 0.055 } else { 0.045 };
-                waiting_for_energy = true;
-                energy_retry_at =
-                    Some(Instant::now() + Duration::from_secs_f64(rank as f64 * slot_s));
-                continue;
-            }
-        }
         let ready_to_poll = !energy_request_pending
             && (!waiting_for_energy
                 || energy_retry_at.is_none_or(|t| Instant::now() >= t));
@@ -4078,5 +4003,26 @@ pub fn cli_main(audit_default: bool) -> i32 {
             println!("server connection ended; discarding session data: {err}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::invalidate_player_target;
+    use std::collections::HashMap;
+
+    #[test]
+    fn player_leave_invalidates_reservation_for_same_coordinate_respawn() {
+        // Given a target reservation owned by the player's current life.
+        let player_id = 7;
+        let mut generations = HashMap::from([(player_id, 3)]);
+        let mut reservations = HashMap::from([(player_id, (3, 60.0))]);
+
+        // When the server reports the player leaving.
+        invalidate_player_target(player_id, &mut generations, &mut reservations);
+
+        // Then a same-coordinate return belongs to a new generation without the old lock.
+        assert_eq!(generations.get(&player_id), Some(&4));
+        assert!(!reservations.contains_key(&player_id));
     }
 }
