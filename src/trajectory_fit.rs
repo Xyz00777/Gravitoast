@@ -337,3 +337,31 @@ pub fn fit_planets_to_trajectories(
         evaluations,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{fit_window, TrajectoryObservation};
+    use crate::protocol::Point;
+
+    #[test]
+    fn fit_window_when_terminal_sample_is_player_hit_uses_interior_path() {
+        // Given a usable path whose final sample is the player-hit terminal.
+        let observation = TrajectoryObservation {
+            path: vec![
+                Point::new(0.0, 0.0),
+                Point::new(1.0, 0.0),
+                Point::new(2.0, 0.0),
+                Point::new(1000.0, 1000.0),
+            ],
+            angle: 0.0,
+            speed: 1.0,
+            terminal_sample: true,
+        };
+
+        // When the trajectory is prepared for fitting.
+        let window = fit_window(&observation);
+
+        // Then the terminal contact is excluded while all interior points remain.
+        assert_eq!(window.path, observation.path[..3]);
+    }
+}
