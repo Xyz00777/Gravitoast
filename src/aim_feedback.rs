@@ -690,6 +690,7 @@ impl AimFeedback {
         context: &AimContext,
         energy: f64,
         reserve: f64,
+        min_speed: f64,
         mut gravity: Option<&mut GravityField>,
         obstacles: &[(f64, f64, f64)],
     ) -> (Option<ShotPlan>, bool) {
@@ -703,6 +704,9 @@ impl AimFeedback {
         let Some(key) = self.engaged_key(context) else {
             return (None, false);
         };
+        if key.speed < min_speed {
+            return (None, false);
+        }
         let best = self.best_outcome.get(&key);
         if context.min_slingshots == 0
             && key.speed < 15.0

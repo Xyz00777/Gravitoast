@@ -4,16 +4,17 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::gravity::GravityField;
+use crate::gravity::{GravityField, PlanetRegion};
 use crate::json::JsonValue;
-use crate::protocol::Point;
-use crate::strategy::{AimContext, ShotPlan};
+use crate::planet_eval::PlanetComparisonReport;
+use crate::protocol::{Planet, Point};
+use crate::strategy::{cached_hidden_grid_metadata, AimContext, PlannerGridMetadata, ShotPlan};
 
 const HTML_TEMPLATE: &str = include_str!("visualizer_template.html");
 
@@ -38,6 +39,8 @@ enum VizEvent {
         planet_dicts: Vec<JsonValue>,
         impacts: Vec<JsonValue>,
     },
+    TruthPlanets(Vec<JsonValue>),
+    PlanetComparison(JsonValue),
     Clear,
     FlushNow,
     Stop,
@@ -54,8 +57,11 @@ struct VizStateBuilder {
     own_id: Option<u32>,
     players: Vec<JsonValue>,
     planet_dicts: Vec<JsonValue>,
+    truth_planets: Vec<JsonValue>,
+    planet_comparison: Option<JsonValue>,
     impacts: Vec<JsonValue>,
     gravity_cells: Vec<JsonValue>,
+    planner_grid: Option<JsonValue>,
     shot_dicts: Vec<JsonValue>,
     opp_shot_dicts: Vec<JsonValue>,
     death_dicts: Vec<JsonValue>,
@@ -69,8 +75,11 @@ impl VizStateBuilder {
             own_id: None,
             players: Vec::new(),
             planet_dicts: Vec::new(),
+            truth_planets: Vec::new(),
+            planet_comparison: None,
             impacts: Vec::new(),
             gravity_cells: Vec::new(),
+            planner_grid: None,
             shot_dicts: Vec::new(),
             opp_shot_dicts: Vec::new(),
             death_dicts: Vec::new(),
@@ -123,11 +132,22 @@ impl VizStateBuilder {
                 self.impacts = impacts;
                 false
             }
+            VizEvent::TruthPlanets(planets) => {
+                self.truth_planets = planets;
+                false
+            }
+            VizEvent::PlanetComparison(report) => {
+                self.planet_comparison = Some(report);
+                false
+            }
             VizEvent::Clear => {
                 self.round_id += 1;
                 self.planet_dicts.clear();
+                self.truth_planets.clear();
+                self.planet_comparison = None;
                 self.impacts.clear();
                 self.gravity_cells.clear();
+                self.planner_grid = None;
                 self.shot_dicts.clear();
                 self.opp_shot_dicts.clear();
                 self.death_dicts.clear();
@@ -158,10 +178,22 @@ impl VizStateBuilder {
             ),
             ("players".to_string(), JsonValue::Array(self.players.clone())),
             ("planets".to_string(), JsonValue::Array(self.planet_dicts.clone())),
+            (
+                "truth_planets".to_string(),
+                JsonValue::Array(self.truth_planets.clone()),
+            ),
+            (
+                "planet_comparison".to_string(),
+                self.planet_comparison.clone().unwrap_or(JsonValue::Null),
+            ),
             ("impacts".to_string(), JsonValue::Array(self.impacts.clone())),
             (
                 "gravity_cells".to_string(),
                 JsonValue::Array(self.gravity_cells.clone()),
+            ),
+            (
+                "planner_grid".to_string(),
+                self.planner_grid.clone().unwrap_or(JsonValue::Null),
             ),
             ("shots".to_string(), JsonValue::Array(self.shot_dicts.clone())),
             (
@@ -276,9 +308,41 @@ pub struct BotVisualizer {
     buffers: Arc<Mutex<CachedBuffers>>,
     stop_flag: Arc<AtomicBool>,
     has_planets: Arc<AtomicBool>,
+    planner_grid: Arc<Mutex<Option<(u64, PlannerGridMetadata)>>>,
+    planner_generation: Arc<AtomicU64>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
     http_handle: Mutex<Option<JoinHandle<()>>>,
     pub active_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashEvidence {
+    Confirmed,
+    Suspected,
+}
+
+pub enum VisualPlanetGeometry<'a> {
+    Visible(&'a [Planet]),
+    Hidden(&'a [PlanetRegion]),
+}
+
+pub fn classify_visual_planet_contact(
+    endpoint: Point,
+    geometry: VisualPlanetGeometry<'_>,
+) -> Option<CrashEvidence> {
+    match geometry {
+        VisualPlanetGeometry::Visible(planets) => planets
+            .iter()
+            .any(|planet| endpoint.dist(Point::new(planet.x, planet.y)) <= planet.radius)
+            .then_some(CrashEvidence::Confirmed),
+        VisualPlanetGeometry::Hidden(regions) => regions
+            .iter()
+            .any(|region| {
+                region.hits > 0
+                    && endpoint.dist(Point::new(region.x, region.y)) <= region.radius
+            })
+            .then_some(CrashEvidence::Suspected),
+    }
 }
 
 impl BotVisualizer {
@@ -286,6 +350,8 @@ impl BotVisualizer {
         let (tx, rx) = mpsc::channel::<VizEvent>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let has_planets = Arc::new(AtomicBool::new(false));
+        let planner_grid = Arc::new(Mutex::new(None));
+        let planner_generation = Arc::new(AtomicU64::new(0));
         let builder = VizStateBuilder::new();
         let initial_buffers = builder.build_buffers();
         let buffers = Arc::new(Mutex::new(initial_buffers));
@@ -293,6 +359,8 @@ impl BotVisualizer {
         let worker_buffers = Arc::clone(&buffers);
         let worker_stop = Arc::clone(&stop_flag);
         let worker_has_planets = Arc::clone(&has_planets);
+        let worker_planner_grid = Arc::clone(&planner_grid);
+        let worker_planner_generation = Arc::clone(&planner_generation);
         let worker_export = export_path.clone();
 
         let worker_handle = thread::Builder::new()
@@ -332,6 +400,15 @@ impl BotVisualizer {
                     }
 
                     let now = Instant::now();
+                    let generation = worker_planner_generation.load(Ordering::Acquire);
+                    if let Ok(mut snapshot) = worker_planner_grid.lock() {
+                        if let Some((snapshot_generation, metadata)) = snapshot.take() {
+                            if snapshot_generation == generation {
+                                state.planner_grid = Some(planner_grid_json(metadata));
+                            }
+                            dirty = true;
+                        }
+                    }
                     if force_flush || (dirty && now.duration_since(last_cache_time) >= Duration::from_millis(200))
                     {
                         let updated = state.build_buffers();
@@ -381,6 +458,8 @@ impl BotVisualizer {
             buffers,
             stop_flag,
             has_planets,
+            planner_grid,
+            planner_generation,
             worker_handle: Mutex::new(worker_handle),
             http_handle: Mutex::new(http_handle),
             active_port,
@@ -432,6 +511,30 @@ impl BotVisualizer {
         crashed: bool,
         correction: Option<&str>,
     ) {
+        self.record_shot_with_evidence(
+            shot_index,
+            context,
+            plan,
+            path,
+            miss,
+            hit,
+            crashed.then_some(CrashEvidence::Suspected),
+            correction,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_shot_with_evidence(
+        &self,
+        shot_index: usize,
+        context: &AimContext,
+        plan: &ShotPlan,
+        path: &[Point],
+        miss: Option<f64>,
+        hit: bool,
+        crash_evidence: Option<CrashEvidence>,
+        correction: Option<&str>,
+    ) {
         let step = (path.len() / 60).max(1);
         let mut sampled_path: Vec<JsonValue> = path
             .iter()
@@ -476,7 +579,18 @@ impl BotVisualizer {
                 },
             ),
             ("hit".to_string(), JsonValue::Bool(hit)),
-            ("crashed".to_string(), JsonValue::Bool(crashed)),
+            (
+                "crashed".to_string(),
+                JsonValue::Bool(crash_evidence.is_some()),
+            ),
+            (
+                "crash_evidence".to_string(),
+                match crash_evidence {
+                    Some(CrashEvidence::Confirmed) => JsonValue::Str("confirmed".to_string()),
+                    Some(CrashEvidence::Suspected) => JsonValue::Str("suspected".to_string()),
+                    None => JsonValue::Null,
+                },
+            ),
             (
                 "correction".to_string(),
                 match correction {
@@ -588,6 +702,16 @@ impl BotVisualizer {
         });
     }
 
+    pub fn publish_planner_grid(&self, gravity: &GravityField) {
+        let Some(metadata) = cached_hidden_grid_metadata(gravity) else {
+            return;
+        };
+        let generation = self.planner_generation.load(Ordering::Acquire);
+        if let Ok(mut snapshot) = self.planner_grid.try_lock() {
+            *snapshot = Some((generation, metadata));
+        }
+    }
+
     pub fn update_players(
         &self,
         players: &HashMap<u32, Point>,
@@ -614,13 +738,251 @@ impl BotVisualizer {
         let _ = self.sender.send(VizEvent::Players { plist, own_id });
     }
 
+    pub fn set_truth_planets(&self, planets: &[Planet]) {
+        let truth_planets = planets
+            .iter()
+            .map(|planet| {
+                JsonValue::Object(vec![
+                    ("x".to_string(), JsonValue::Float(planet.x)),
+                    ("y".to_string(), JsonValue::Float(planet.y)),
+                    ("radius".to_string(), JsonValue::Float(planet.radius)),
+                    ("mass".to_string(), JsonValue::Float(planet.mass)),
+                ])
+            })
+            .collect();
+        let _ = self.sender.send(VizEvent::TruthPlanets(truth_planets));
+    }
+
+    pub fn update_planet_comparison(
+        &self,
+        report: &PlanetComparisonReport,
+        inferred: &[PlanetRegion],
+    ) {
+        let mut comparison = report.to_json();
+        if let JsonValue::Object(ref mut fields) = comparison {
+            fields.push((
+                "inferred".to_string(),
+                JsonValue::Array(
+                    inferred
+                        .iter()
+                        .map(|region| {
+                            JsonValue::Object(vec![
+                                ("x".to_string(), JsonValue::Float(region.x)),
+                                ("y".to_string(), JsonValue::Float(region.y)),
+                                ("radius".to_string(), JsonValue::Float(region.radius)),
+                                ("mass".to_string(), JsonValue::Float(region.mass)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        let _ = self
+            .sender
+            .send(VizEvent::PlanetComparison(comparison));
+    }
+
     pub fn clear(&self) {
+        self.planner_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut snapshot) = self.planner_grid.try_lock() {
+            *snapshot = None;
+        }
         let _ = self.sender.send(VizEvent::Clear);
     }
+}
+
+fn planner_grid_json(metadata: PlannerGridMetadata) -> JsonValue {
+    JsonValue::Object(vec![
+        ("x".to_string(), JsonValue::Float(metadata.x)),
+        ("y".to_string(), JsonValue::Float(metadata.y)),
+        ("step".to_string(), JsonValue::Float(metadata.step)),
+        (
+            "columns".to_string(),
+            JsonValue::Int(metadata.columns as i64),
+        ),
+        ("rows".to_string(), JsonValue::Int(metadata.rows as i64)),
+        (
+            "tiles".to_string(),
+            JsonValue::Array(
+                metadata
+                    .tiles
+                    .into_iter()
+                    .map(|tile| {
+                        JsonValue::Array(tile.into_iter().map(JsonValue::Float).collect())
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 impl Drop for BotVisualizer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BotVisualizer, VizEvent, VizStateBuilder};
+    use crate::gravity::GravityField;
+    use crate::json::JsonValue;
+    use crate::protocol::Planet;
+    use crate::strategy::sync_hidden_grid;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn planner_grid_is_optional_and_round_clear_removes_it() {
+        let has_planets = AtomicBool::new(false);
+        let mut state = VizStateBuilder::new();
+        assert!(state
+            .build_buffers()
+            .json_bytes
+            .windows(19)
+            .any(|bytes| bytes == b"\"planner_grid\":null"));
+
+        state.planner_grid = Some(crate::json::JsonValue::Object(vec![(
+            "columns".to_string(),
+            crate::json::JsonValue::Int(145),
+        )]));
+        assert!(state
+            .build_buffers()
+            .json_bytes
+            .windows(13)
+            .any(|bytes| bytes == b"\"columns\":145"));
+        assert!(!state.apply(VizEvent::Clear, &has_planets));
+        assert!(state.planner_grid.is_none());
+        assert!(state
+            .build_buffers()
+            .json_bytes
+            .windows(19)
+            .any(|bytes| bytes == b"\"planner_grid\":null"));
+    }
+
+    #[test]
+    fn truth_planets_and_comparison_serialize_and_clear_with_the_round() {
+        let has_planets = AtomicBool::new(false);
+        let mut state = VizStateBuilder::new();
+        let truth = vec![JsonValue::Object(vec![
+            ("x".to_string(), JsonValue::Float(500.0)),
+            ("y".to_string(), JsonValue::Float(400.0)),
+            ("radius".to_string(), JsonValue::Float(28.0)),
+            ("mass".to_string(), JsonValue::Float(2195.2)),
+        ])];
+        let report = crate::planet_eval::compare_planet_tuples(
+            &[(500.0, 400.0, 28.0, 2195.2)],
+            &[Planet::new(500.0, 400.0, 28.0, 2195.2)],
+            35.0,
+        );
+        state.apply(VizEvent::TruthPlanets(truth), &has_planets);
+        state.apply(
+            VizEvent::PlanetComparison(report.to_json()),
+            &has_planets,
+        );
+        let serialized = String::from_utf8(state.build_buffers().json_bytes).unwrap();
+        assert!(serialized.contains("\"truth_planets\":[{\"x\":500.0"));
+        assert!(serialized.contains("\"planet_comparison\":{\"true_count\":1"));
+
+        state.apply(VizEvent::Clear, &has_planets);
+        let serialized = String::from_utf8(state.build_buffers().json_bytes).unwrap();
+        assert!(serialized.contains("\"truth_planets\":[]"));
+        assert!(serialized.contains("\"planet_comparison\":null"));
+    }
+
+    #[test]
+    fn planner_publication_uses_grid_built_after_learning_invalidation() {
+        let mut gravity = GravityField::new();
+        gravity.observe_path(
+            &[
+                crate::protocol::Point::new(200.0, 400.0),
+                crate::protocol::Point::new(220.0, 400.0),
+                crate::protocol::Point::new(240.0, 400.0),
+            ],
+            &[],
+            Some(0.0),
+            Some(20.0),
+            false,
+        );
+        let visualizer = BotVisualizer::new(None, true, 0);
+        visualizer.publish_planner_grid(&gravity);
+        assert!(visualizer.planner_grid.lock().unwrap().is_none());
+
+        let _ = sync_hidden_grid(&mut gravity);
+        let held = visualizer.planner_grid.lock().unwrap();
+        visualizer.publish_planner_grid(&gravity);
+        drop(held);
+        visualizer.publish_planner_grid(&gravity);
+
+        let port = visualizer.active_port.expect("disposable visualizer server");
+        visualizer.flush(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(b"GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            if response.contains("\"planner_grid\":{\"x\":-490") {
+                break response;
+            }
+            assert!(Instant::now() < deadline, "planner grid JSON was not published");
+            std::thread::yield_now();
+        };
+        assert!(response.contains("\"step\":20"));
+        assert!(response.contains("\"columns\":145"));
+        assert!(response.contains("\"rows\":104"));
+
+        let samples_before_learning = gravity.samples;
+        gravity.observe_path(
+            &[
+                crate::protocol::Point::new(300.0, 400.0),
+                crate::protocol::Point::new(320.0, 400.0),
+                crate::protocol::Point::new(340.0, 400.0),
+            ],
+            &[],
+            Some(0.0),
+            Some(20.0),
+            false,
+        );
+        assert_ne!(gravity.samples, samples_before_learning);
+        visualizer.publish_planner_grid(&gravity);
+        visualizer.update_field(&mut gravity, &[]);
+        visualizer.flush(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(b"GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            if response.contains("\"planner_grid\":{\"x\":-490") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "learning invalidation hid last-used planner grid");
+            std::thread::yield_now();
+        }
+        visualizer.clear();
+        visualizer.flush(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let response = loop {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .write_all(b"GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            if response.contains("\"planner_grid\":null") {
+                break response;
+            }
+            assert!(Instant::now() < deadline, "round clear left planner grid JSON visible");
+            std::thread::yield_now();
+        };
+        assert!(response.contains("\"round_id\":2"));
+        visualizer.stop();
     }
 }

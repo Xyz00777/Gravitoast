@@ -6,11 +6,14 @@ use crate::protocol::{Point, BATTLEFIELD_H, BATTLEFIELD_W};
 use crate::thread_pool::global_pool;
 
 const DT: f64 = 1.0 / 25.0;
-const MAX_PATH_POINTS: usize = 96;
-const MAX_TRAINING_TRACES: usize = 4;
-const LATE_WINDOW_POINTS: usize = 32;
-const MAX_FITTED_PLANETS: usize = 4;
+const MAX_PATH_POINTS: usize = 120;
+const MAX_TRAINING_TRACES: usize = 12;
+const LATE_WINDOW_POINTS: usize = 48;
+const MAX_FITTED_PLANETS: usize = 24;
 const MAX_POSITION_ERROR_SQ: f64 = 400.0;
+const WINDOW_BOUNDS_PADDING: f64 = 280.0;
+const CONTACT_WEIGHT: f64 = 3.0;
+const OVERLAP_PENALTY: f64 = 2_500.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrajectoryObservation {
@@ -41,6 +44,46 @@ pub struct FitResult {
     pub initial_loss: f64,
     pub final_loss: f64,
     pub evaluations: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedWindow {
+    fit: FitWindow,
+    bounds: (f64, f64, f64, f64),
+}
+
+impl PreparedWindow {
+    fn new(fit: FitWindow) -> Self {
+        let (min_x, max_x, min_y, max_y) = fit.path.iter().fold(
+            (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |(min_x, max_x, min_y, max_y), point| {
+                (
+                    min_x.min(point.x),
+                    max_x.max(point.x),
+                    min_y.min(point.y),
+                    max_y.max(point.y),
+                )
+            },
+        );
+        Self {
+            fit,
+            bounds: (
+                min_x - WINDOW_BOUNDS_PADDING,
+                max_x + WINDOW_BOUNDS_PADDING,
+                min_y - WINDOW_BOUNDS_PADDING,
+                max_y + WINDOW_BOUNDS_PADDING,
+            ),
+        }
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.bounds.0 && x <= self.bounds.1 && y >= self.bounds.2 && y <= self.bounds.3
+    }
 }
 
 #[inline]
@@ -129,7 +172,8 @@ fn window_loss(window: &FitWindow, planets: &[PlanetFit]) -> f64 {
     let mut vx = window.velocity.x;
     let mut vy = window.velocity.y;
     let (mut ax, mut ay) = acceleration(x, y, planets);
-    let mut errors = Vec::with_capacity(path.len() - 1);
+    let mut total_error = 0.0;
+    let mut samples = 0usize;
     let dt_half = 0.5 * DT;
     let dt_sq_half = 0.5 * DT * DT;
 
@@ -154,83 +198,590 @@ fn window_loss(window: &FitWindow, planets: &[PlanetFit]) -> f64 {
             }
         }
         let error = (x - observed.x).powi(2) + (y - observed.y).powi(2);
-        errors.push(error.min(MAX_POSITION_ERROR_SQ));
+        total_error += error.min(MAX_POSITION_ERROR_SQ);
+        samples += 1;
         if collided {
-            while errors.len() < path.len() - 1 {
-                errors.push(MAX_POSITION_ERROR_SQ);
-            }
+            let remaining = path.len() - 1 - samples;
+            total_error += MAX_POSITION_ERROR_SQ * remaining as f64;
+            samples += remaining;
             break;
         }
         if ![x, y, vx, vy, ax, ay].iter().all(|v| v.is_finite()) {
             return MAX_POSITION_ERROR_SQ;
         }
     }
-    if errors.is_empty() {
+    if samples == 0 {
         0.0
     } else {
-        errors.iter().sum::<f64>() / errors.len() as f64
+        total_error / samples as f64
     }
 }
 
-fn model_loss(windows: &[FitWindow], planets: &[PlanetFit]) -> f64 {
+fn model_window_losses(windows: &[PreparedWindow], planets: &[PlanetFit]) -> Vec<f64> {
     if windows.is_empty() {
-        return 0.0;
+        return Vec::new();
     }
-    windows.iter().map(|w| window_loss(w, planets)).sum::<f64>() / windows.len() as f64
+    if windows.len() < 4 {
+        return windows
+            .iter()
+            .map(|window| window_loss(&window.fit, planets))
+            .collect();
+    }
+    struct ModelLossContext {
+        windows: Vec<PreparedWindow>,
+        planets: Vec<PlanetFit>,
+    }
+    let ctx = Arc::new(ModelLossContext {
+        windows: windows.to_vec(),
+        planets: planets.to_vec(),
+    });
+    global_pool().par_map(windows.len(), 1, ctx, |ctx, index| {
+        window_loss(&ctx.windows[index].fit, &ctx.planets)
+    })
 }
 
-fn variants(planet: PlanetFit, scale: f64) -> Vec<PlanetFit> {
-    const DELTAS: [(f64, f64, f64); 14] = [
-        (-12.0, 0.0, 0.0),
-        (12.0, 0.0, 0.0),
-        (0.0, -12.0, 0.0),
-        (0.0, 12.0, 0.0),
-        (-12.0, -4.0, 0.0),
-        (-12.0, 4.0, 0.0),
-        (12.0, -4.0, 0.0),
-        (12.0, 4.0, 0.0),
-        (-4.0, -12.0, 0.0),
-        (-4.0, 12.0, 0.0),
-        (4.0, -12.0, 0.0),
-        (4.0, 12.0, 0.0),
-        (0.0, 0.0, -3.0),
-        (0.0, 0.0, 3.0),
-    ];
-    let mut out = Vec::with_capacity(14);
-    for (dx, dy, dr) in DELTAS {
-        let radius = (planet.radius + dr * scale).clamp(20.0, 40.0);
-        let x = (planet.x + dx * scale).clamp(radius, BATTLEFIELD_W - radius);
-        let y = (planet.y + dy * scale).clamp(radius, BATTLEFIELD_H - radius);
-        out.push(PlanetFit {
-            x,
-            y,
-            radius,
-            mass: radius.powi(3) / 10.0,
+fn model_loss(windows: &[PreparedWindow], planets: &[PlanetFit]) -> f64 {
+    let losses = model_window_losses(windows, planets);
+    if losses.is_empty() {
+        0.0
+    } else {
+        losses.iter().sum::<f64>() / losses.len() as f64
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NormalEquations {
+    h: [[f64; 3]; 3],
+    g: [f64; 3],
+}
+
+impl NormalEquations {
+    fn add_residual(&mut self, jacobian: [f64; 3], residual: f64, weight: f64) {
+        for row in 0..3 {
+            self.g[row] += weight * jacobian[row] * residual;
+            for column in 0..3 {
+                self.h[row][column] += weight * jacobian[row] * jacobian[column];
+            }
+        }
+    }
+
+    fn add_position_residual(
+        &mut self,
+        jacobian_x: [f64; 3],
+        residual_x: f64,
+        jacobian_y: [f64; 3],
+        residual_y: f64,
+        weight: f64,
+    ) {
+        for row in 0..3 {
+            self.g[row] += weight
+                * (jacobian_x[row] * residual_x + jacobian_y[row] * residual_y);
+            for column in 0..3 {
+                self.h[row][column] += weight
+                    * (jacobian_x[row] * jacobian_x[column]
+                        + jacobian_y[row] * jacobian_y[column]);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ForceJacobian {
+    ax: f64,
+    ay: f64,
+    jxx: f64,
+    jxy: f64,
+    jyy: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrajectorySensitivity {
+    px: [f64; 3],
+    py: [f64; 3],
+    vx: [f64; 3],
+    vy: [f64; 3],
+    ax: [f64; 3],
+    ay: [f64; 3],
+}
+
+struct WindowNormalResult {
+    normal: Vec<NormalEquations>,
+    loss: f64,
+}
+
+fn force_jacobian(
+    x: f64,
+    y: f64,
+    planets: &[PlanetFit],
+    target_slots: &[usize],
+    explicit_targets: &mut [[[f64; 3]; 2]],
+) -> ForceJacobian {
+    explicit_targets.fill([[0.0; 3]; 2]);
+    let mut force = ForceJacobian::default();
+    for (planet_idx, planet) in planets.iter().enumerate() {
+        let dx = planet.x - x;
+        let dy = planet.y - y;
+        let distance_sq = dx * dx + dy * dy;
+        if distance_sq < 1e-12 {
+            continue;
+        }
+        let distance = distance_sq.sqrt();
+        let inv_r3 = 1.0 / (distance_sq * distance);
+        let inv_r5 = inv_r3 / distance_sq;
+        let mass = planet.mass;
+        let ax = mass * dx * inv_r3;
+        let ay = mass * dy * inv_r3;
+        let jxx = mass * (-inv_r3 + 3.0 * dx * dx * inv_r5);
+        let jxy = 3.0 * mass * dx * dy * inv_r5;
+        let jyy = mass * (-inv_r3 + 3.0 * dy * dy * inv_r5);
+        force.ax += ax;
+        force.ay += ay;
+        force.jxx += jxx;
+        force.jxy += jxy;
+        force.jyy += jyy;
+        let slot = target_slots[planet_idx];
+        if slot != usize::MAX {
+            explicit_targets[slot] = [
+                [-jxx, -jxy, 3.0 * ax / planet.radius],
+                [-jxy, -jyy, 3.0 * ay / planet.radius],
+            ];
+        }
+    }
+    force
+}
+
+fn acceleration_sensitivity(
+    force: ForceJacobian,
+    explicit: [[f64; 3]; 2],
+    position_x: [f64; 3],
+    position_y: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let mut ax = [0.0; 3];
+    let mut ay = [0.0; 3];
+    for parameter in 0..3 {
+        ax[parameter] = force.jxx * position_x[parameter]
+            + force.jxy * position_y[parameter]
+            + explicit[0][parameter];
+        ay[parameter] = force.jxy * position_x[parameter]
+            + force.jyy * position_y[parameter]
+            + explicit[1][parameter];
+    }
+    (ax, ay)
+}
+
+fn window_normal_equations(
+    window: &FitWindow,
+    planets: &[PlanetFit],
+    active_planets: &[usize],
+    window_counts: &[usize],
+) -> WindowNormalResult {
+    let mut result = vec![NormalEquations::default(); planets.len()];
+    let path = &window.path;
+    if path.len() < 2 {
+        return WindowNormalResult {
+            normal: result,
+            loss: 0.0,
+        };
+    }
+    if active_planets.is_empty() {
+        return WindowNormalResult {
+            normal: result,
+            loss: window_loss(window, planets),
+        };
+    }
+    let mut x = path[0].x;
+    let mut y = path[0].y;
+    let mut vx = window.velocity.x;
+    let mut vy = window.velocity.y;
+    let mut target_slots = vec![usize::MAX; planets.len()];
+    for (slot, &planet_idx) in active_planets.iter().enumerate() {
+        target_slots[planet_idx] = slot;
+    }
+    let mut explicit_targets = vec![[[0.0; 3]; 2]; active_planets.len()];
+    let mut next_explicit_targets = vec![[[0.0; 3]; 2]; active_planets.len()];
+    let mut force = force_jacobian(
+        x,
+        y,
+        planets,
+        &target_slots,
+        &mut explicit_targets,
+    );
+    let mut sensitivities = Vec::with_capacity(active_planets.len());
+    for &explicit in &explicit_targets {
+        let (ax, ay) = acceleration_sensitivity(force, explicit, [0.0; 3], [0.0; 3]);
+        sensitivities.push(TrajectorySensitivity {
+            ax,
+            ay,
+            ..TrajectorySensitivity::default()
         });
     }
-    out
+    let mut next_positions = vec![([0.0; 3], [0.0; 3]); sensitivities.len()];
+    let dt_half = 0.5 * DT;
+    let dt_sq_half = 0.5 * DT * DT;
+    let mut total_error = 0.0;
+    let mut samples = 0usize;
+
+    for observed in &path[1..] {
+        let mut collided = false;
+        for _ in 0..25 {
+            let nx = x + vx * DT + force.ax * dt_sq_half;
+            let ny = y + vy * DT + force.ay * dt_sq_half;
+            for (sensitivity, next_position) in
+                sensitivities.iter().zip(next_positions.iter_mut())
+            {
+                let mut px = [0.0; 3];
+                let mut py = [0.0; 3];
+                for parameter in 0..3 {
+                    px[parameter] = sensitivity.px[parameter]
+                        + DT * sensitivity.vx[parameter]
+                        + dt_sq_half * sensitivity.ax[parameter];
+                    py[parameter] = sensitivity.py[parameter]
+                        + DT * sensitivity.vy[parameter]
+                        + dt_sq_half * sensitivity.ay[parameter];
+                }
+                *next_position = (px, py);
+            }
+            let next_force = force_jacobian(
+                nx,
+                ny,
+                planets,
+                &target_slots,
+                &mut next_explicit_targets,
+            );
+            for ((sensitivity, &(px, py)), &explicit) in sensitivities
+                .iter_mut()
+                .zip(next_positions.iter())
+                .zip(next_explicit_targets.iter())
+            {
+                let (next_ax, next_ay) = acceleration_sensitivity(next_force, explicit, px, py);
+                for parameter in 0..3 {
+                    sensitivity.vx[parameter] +=
+                        dt_half * (sensitivity.ax[parameter] + next_ax[parameter]);
+                    sensitivity.vy[parameter] +=
+                        dt_half * (sensitivity.ay[parameter] + next_ay[parameter]);
+                }
+                sensitivity.px = px;
+                sensitivity.py = py;
+                sensitivity.ax = next_ax;
+                sensitivity.ay = next_ay;
+            }
+            vx += (force.ax + next_force.ax) * dt_half;
+            vy += (force.ay + next_force.ay) * dt_half;
+            x = nx;
+            y = ny;
+            force = next_force;
+            std::mem::swap(&mut explicit_targets, &mut next_explicit_targets);
+            if planets
+                .iter()
+                .any(|planet| (x - planet.x).powi(2) + (y - planet.y).powi(2) <= planet.radius * planet.radius)
+            {
+                collided = true;
+                break;
+            }
+        }
+        if ![x, y, vx, vy, force.ax, force.ay]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return WindowNormalResult {
+                normal: result,
+                loss: MAX_POSITION_ERROR_SQ,
+            };
+        }
+        let residual_x = x - observed.x;
+        let residual_y = y - observed.y;
+        let error = residual_x * residual_x + residual_y * residual_y;
+        total_error += error.min(MAX_POSITION_ERROR_SQ);
+        samples += 1;
+        if error < MAX_POSITION_ERROR_SQ {
+            for (sensitivity, &planet_idx) in sensitivities.iter().zip(active_planets) {
+                let weight = 1.0
+                    / (window_counts[planet_idx] as f64 * (path.len() - 1) as f64);
+                result[planet_idx].add_position_residual(
+                    sensitivity.px,
+                    residual_x,
+                    sensitivity.py,
+                    residual_y,
+                    weight,
+                );
+            }
+        }
+        if collided {
+            let remaining = path.len() - 1 - samples;
+            total_error += MAX_POSITION_ERROR_SQ * remaining as f64;
+            break;
+        }
+    }
+    WindowNormalResult {
+        normal: result,
+        loss: total_error / (path.len() - 1) as f64,
+    }
 }
 
-struct VariantEvalCtx {
-    windows: Arc<Vec<FitWindow>>,
-    base_planets: Vec<PlanetFit>,
-    target_idx: usize,
-    candidates: Vec<PlanetFit>,
+struct WindowGradientContext {
+    windows: Vec<PreparedWindow>,
+    planets: Vec<PlanetFit>,
+    active_planets: Vec<Vec<usize>>,
+    window_counts: Vec<usize>,
+}
+
+fn trajectory_normal_equations(
+    windows: &[PreparedWindow],
+    planets: &[PlanetFit],
+    fit_indices: &[usize],
+) -> (Vec<NormalEquations>, Vec<f64>) {
+    let mut active_planets = Vec::with_capacity(windows.len());
+    let mut window_counts = vec![0usize; planets.len()];
+    for window in windows {
+        let active: Vec<usize> = fit_indices
+            .iter()
+            .copied()
+            .filter(|&index| window.contains(planets[index].x, planets[index].y))
+            .collect();
+        for &index in &active {
+            window_counts[index] += 1;
+        }
+        active_planets.push(active);
+    }
+    let ctx = Arc::new(WindowGradientContext {
+        windows: windows.to_vec(),
+        planets: planets.to_vec(),
+        active_planets,
+        window_counts,
+    });
+    let partials = global_pool().par_map(ctx.windows.len(), 1, ctx, |ctx, window_idx| {
+        window_normal_equations(
+            &ctx.windows[window_idx].fit,
+            &ctx.planets,
+            &ctx.active_planets[window_idx],
+            &ctx.window_counts,
+        )
+    });
+    let mut combined = vec![NormalEquations::default(); planets.len()];
+    let mut losses = Vec::with_capacity(partials.len());
+    for partial in partials {
+        losses.push(partial.loss);
+        for (target, contribution) in combined.iter_mut().zip(partial.normal) {
+            for row in 0..3 {
+                target.g[row] += contribution.g[row];
+                for column in 0..3 {
+                    target.h[row][column] += contribution.h[row][column];
+                }
+            }
+        }
+    }
+    (combined, losses)
+}
+
+fn add_geometric_regularization(
+    normal: &mut [NormalEquations],
+    planets: &[PlanetFit],
+    contacts: &[Vec<Point>],
+    fit_indices: &[usize],
+) {
+    let mut fitted = vec![false; planets.len()];
+    for &idx in fit_indices {
+        fitted[idx] = true;
+        if let Some(points) = contacts.get(idx).filter(|points| !points.is_empty()) {
+            let weight = CONTACT_WEIGHT / points.len() as f64;
+            for point in points {
+                let dx = planets[idx].x - point.x;
+                let dy = planets[idx].y - point.y;
+                let distance = dx.hypot(dy).max(1e-9);
+                let residual = distance - planets[idx].radius;
+                normal[idx].add_residual(
+                    [dx / distance, dy / distance, -1.0],
+                    residual,
+                    weight,
+                );
+            }
+        }
+    }
+    for i in 0..planets.len() {
+        for j in (i + 1)..planets.len() {
+            let dx = planets[i].x - planets[j].x;
+            let dy = planets[i].y - planets[j].y;
+            let distance = dx.hypot(dy).max(1e-9);
+            let overlap = planets[i].radius + planets[j].radius - distance - 0.5;
+            if overlap <= 0.0 {
+                continue;
+            }
+            if fitted[i] {
+                normal[i].add_residual(
+                    [-dx / distance, -dy / distance, 1.0],
+                    overlap,
+                    OVERLAP_PENALTY,
+                );
+            }
+            if fitted[j] {
+                normal[j].add_residual(
+                    [dx / distance, dy / distance, 1.0],
+                    overlap,
+                    OVERLAP_PENALTY,
+                );
+            }
+        }
+    }
+}
+
+fn solve_normal_equations(normal: NormalEquations) -> Option<[f64; 3]> {
+    let max_diagonal = (0..3)
+        .map(|index| normal.h[index][index].abs())
+        .fold(0.0, f64::max);
+    let damping = (max_diagonal * 1e-7).max(1e-8);
+    let mut matrix = [
+        [normal.h[0][0] + damping, normal.h[0][1], normal.h[0][2], -normal.g[0]],
+        [normal.h[1][0], normal.h[1][1] + damping, normal.h[1][2], -normal.g[1]],
+        [normal.h[2][0], normal.h[2][1], normal.h[2][2] + damping, -normal.g[2]],
+    ];
+    for column in 0..3 {
+        let mut pivot = column;
+        for row in (column + 1)..3 {
+            if matrix[row][column].abs() > matrix[pivot][column].abs() {
+                pivot = row;
+            }
+        }
+        if matrix[pivot][column].abs() < 1e-14 {
+            return None;
+        }
+        matrix.swap(column, pivot);
+        let divisor = matrix[column][column];
+        for entry in column..4 {
+            matrix[column][entry] /= divisor;
+        }
+        for row in 0..3 {
+            if row == column {
+                continue;
+            }
+            let factor = matrix[row][column];
+            for entry in column..4 {
+                matrix[row][entry] -= factor * matrix[column][entry];
+            }
+        }
+    }
+    let delta = [matrix[0][3], matrix[1][3], matrix[2][3]];
+    delta.iter().all(|value| value.is_finite()).then_some(delta)
+}
+
+fn make_planet(x: f64, y: f64, radius: f64) -> PlanetFit {
+    let radius = radius.clamp(20.0, 40.0);
+    PlanetFit {
+        x: x.clamp(radius, BATTLEFIELD_W - radius),
+        y: y.clamp(radius, BATTLEFIELD_H - radius),
+        radius,
+        mass: radius.powi(3) / 10.0,
+    }
+}
+
+fn regularization_loss(planets: &[PlanetFit], contacts: &[Vec<Point>]) -> f64 {
+    let mut loss = 0.0;
+    for (index, points) in contacts.iter().enumerate().take(planets.len()) {
+        if points.is_empty() {
+            continue;
+        }
+        loss += CONTACT_WEIGHT
+            * points
+                .iter()
+                .map(|point| {
+                    ((point.x - planets[index].x).hypot(point.y - planets[index].y)
+                        - planets[index].radius)
+                        .powi(2)
+                })
+                .sum::<f64>()
+            / points.len() as f64;
+    }
+    for i in 0..planets.len() {
+        for j in (i + 1)..planets.len() {
+            let overlap = planets[i].radius + planets[j].radius
+                - (planets[i].x - planets[j].x).hypot(planets[i].y - planets[j].y)
+                - 0.5;
+            if overlap > 0.0 {
+                loss += OVERLAP_PENALTY * overlap * overlap;
+            }
+        }
+    }
+    loss
 }
 
 pub fn fit_planets_to_trajectories(
     observations: &[TrajectoryObservation],
     planets: &[PlanetFit],
 ) -> FitResult {
+    fit_planets_with_contacts(observations, planets, &[])
+}
+
+fn observation_is_finite(observation: &TrajectoryObservation) -> bool {
+    if !observation.angle.is_finite()
+        || !observation.speed.is_finite()
+        || !observation.path.iter().all(|point| point.is_finite())
+    {
+        return false;
+    }
+    let window = fit_window(observation);
+    window.velocity.is_finite()
+        && window.focus.is_finite()
+        && window.path.iter().all(|point| point.is_finite())
+}
+
+fn prepared_windows(observations: &[TrajectoryObservation]) -> Vec<PreparedWindow> {
+    observations
+        .iter()
+        .filter(|observation| {
+            let min_points = 2 + usize::from(observation.terminal_sample);
+            observation.path.len() >= min_points && observation_is_finite(observation)
+        })
+        .map(|observation| PreparedWindow::new(fit_window(observation)))
+        .collect()
+}
+
+pub(crate) fn holdout_accepts_planets(
+    observations: &[TrajectoryObservation],
+    previous: &[PlanetFit],
+    candidate: &[PlanetFit],
+    training_improved_strongly: bool,
+) -> bool {
+    if !previous.iter().chain(candidate).all(|planet| {
+        planet.x.is_finite()
+            && planet.y.is_finite()
+            && planet.radius.is_finite()
+            && planet.mass.is_finite()
+    }) {
+        return false;
+    }
+    let windows = prepared_windows(observations);
+    let holdout_count = (windows.len() / 3).min(4);
+    if holdout_count == 0 {
+        return true;
+    }
+    let holdout = &windows[windows.len() - holdout_count..];
+    let previous_loss = model_loss(holdout, previous);
+    let candidate_loss = model_loss(holdout, candidate);
+    previous_loss.is_finite()
+        && candidate_loss.is_finite()
+        && (candidate_loss < previous_loss
+            || (training_improved_strongly && candidate_loss <= previous_loss * 1.002))
+}
+
+pub fn fit_planets_with_contacts(
+    observations: &[TrajectoryObservation],
+    planets: &[PlanetFit],
+    contacts: &[Vec<Point>],
+) -> FitResult {
     let usable: Vec<&TrajectoryObservation> = observations
         .iter()
         .filter(|obs| {
             let min_pts = 2 + usize::from(obs.terminal_sample);
-            obs.path.len() >= min_pts && obs.angle.is_finite() && obs.speed.is_finite()
+            obs.path.len() >= min_pts && observation_is_finite(obs)
         })
         .collect();
     if usable.is_empty()
         || planets.is_empty()
+        || !planets.iter().all(|planet| {
+            planet.x.is_finite()
+                && planet.y.is_finite()
+                && planet.radius.is_finite()
+                && planet.mass.is_finite()
+        })
         || (usable.last().unwrap().terminal_sample && usable.len() < 3)
     {
         return FitResult {
@@ -241,10 +792,16 @@ pub fn fit_planets_to_trajectories(
         };
     }
 
-    let holdout_count = (usable.len() / 3).min(2);
+    let holdout_count = (usable.len() / 3).min(4);
     let split = usable.len() - holdout_count;
-    let holdout: Vec<FitWindow> = usable[split..].iter().map(|o| fit_window(o)).collect();
-    let mut candidates: Vec<FitWindow> = usable[..split].iter().map(|o| fit_window(o)).collect();
+    let holdout: Vec<PreparedWindow> = usable[split..]
+        .iter()
+        .map(|observation| PreparedWindow::new(fit_window(observation)))
+        .collect();
+    let mut candidates: Vec<PreparedWindow> = usable[..split]
+        .iter()
+        .map(|observation| PreparedWindow::new(fit_window(observation)))
+        .collect();
     let mut training = Vec::new();
     if let Some(last) = candidates.pop() {
         training.push(last);
@@ -255,7 +812,9 @@ pub fn fit_planets_to_trajectories(
         for (i, cand) in candidates.iter().enumerate() {
             let min_dist = training
                 .iter()
-                .map(|w| (cand.focus.x - w.focus.x).hypot(cand.focus.y - w.focus.y))
+                .map(|w: &PreparedWindow| {
+                    (cand.fit.focus.x - w.fit.focus.x).hypot(cand.fit.focus.y - w.fit.focus.y)
+                })
                 .fold(f64::INFINITY, f64::min);
             if min_dist > best_min_dist {
                 best_min_dist = min_dist;
@@ -267,8 +826,6 @@ pub fn fit_planets_to_trajectories(
 
     let selected = Arc::new(training);
     let mut fitted = planets.to_vec();
-    let initial_loss = model_loss(&selected, planets);
-    let mut evaluations = 1usize;
 
     let mut sorted_indices: Vec<usize> = (0..planets.len()).collect();
     sorted_indices.sort_by(|&a, &b| {
@@ -280,54 +837,124 @@ pub fn fit_planets_to_trajectories(
     });
     sorted_indices.truncate(MAX_FITTED_PLANETS);
 
-    let pool = global_pool();
-    for scale in [1.0, 1.0, 0.5, 0.25] {
-        for &index in &sorted_indices {
-            let current = fitted[index];
-            let mut best = current;
-            let mut best_loss = model_loss(&selected, &fitted);
-            evaluations += 1;
-            let cands = variants(current, scale);
-            let n_cands = cands.len();
-            let ctx = Arc::new(VariantEvalCtx {
-                windows: Arc::clone(&selected),
-                base_planets: fitted.clone(),
-                target_idx: index,
-                candidates: cands,
-            });
-            let losses = pool.par_map(n_cands, 2, ctx, |ctx, i| {
-                let mut trial = ctx.base_planets.clone();
-                trial[ctx.target_idx] = ctx.candidates[i];
-                model_loss(&ctx.windows, &trial)
-            });
-            evaluations += n_cands;
-            let original_best_loss = best_loss;
-            let cand_list = variants(current, scale);
-            for (cand, loss) in cand_list.into_iter().zip(losses) {
-                if loss < best_loss && loss < original_best_loss * 0.995 {
-                    best = cand;
-                    best_loss = loss;
-                }
-            }
-            fitted[index] = best;
+    let (mut normal, mut window_losses) =
+        trajectory_normal_equations(&selected, &fitted, &sorted_indices);
+    let initial_loss = window_losses.iter().sum::<f64>() / window_losses.len().max(1) as f64;
+    add_geometric_regularization(&mut normal, &fitted, contacts, &sorted_indices);
+    let mut evaluations = 1usize;
+
+    let mut proposed = fitted.clone();
+    for &index in &sorted_indices {
+        if let Some(delta) = solve_normal_equations(normal[index]) {
+            proposed[index] = make_planet(
+                fitted[index].x + delta[0],
+                fitted[index].y + delta[1],
+                fitted[index].radius + delta[2],
+            );
         }
     }
 
-    let final_loss = model_loss(&selected, &fitted);
-    if !holdout.is_empty() && final_loss < initial_loss {
-        for window in &holdout {
-            let before = window_loss(window, planets);
-            let after = window_loss(window, &fitted);
-            evaluations += 2;
-            if after >= before * 0.995 {
-                return FitResult {
-                    planets: planets.to_vec(),
-                    initial_loss,
-                    final_loss: initial_loss,
-                    evaluations,
-                };
+    let refinement_steps = [(4.0, 2.0), (1.5, 0.6), (0.4, 0.18), (0.12, 0.0)];
+    let mut staged = fitted.clone();
+    for &index in &sorted_indices {
+        let mut remaining_x = proposed[index].x - fitted[index].x;
+        let mut remaining_y = proposed[index].y - fitted[index].y;
+        let mut remaining_r = proposed[index].radius - fitted[index].radius;
+        let (mut x, mut y, mut radius) =
+            (fitted[index].x, fitted[index].y, fitted[index].radius);
+        for (position_step, radius_step) in refinement_steps {
+            let dx = remaining_x.clamp(-position_step, position_step);
+            let dy = remaining_y.clamp(-position_step, position_step);
+            let dr = remaining_r.clamp(-radius_step, radius_step);
+            x += dx;
+            y += dy;
+            radius += dr;
+            remaining_x -= dx;
+            remaining_y -= dy;
+            remaining_r -= dr;
+        }
+        staged[index] = make_planet(x, y, radius);
+    }
+
+    if staged != fitted {
+        let affected_window_indices: Vec<usize> = selected
+            .iter()
+            .enumerate()
+            .filter_map(|(window_idx, window)| {
+                sorted_indices
+                    .iter()
+                    .any(|&index| {
+                        window.contains(fitted[index].x, fitted[index].y)
+                            || window.contains(staged[index].x, staged[index].y)
+                    })
+                    .then_some(window_idx)
+            })
+            .collect();
+        let affected_windows: Vec<PreparedWindow> = affected_window_indices
+            .iter()
+            .map(|&index| selected[index].clone())
+            .collect();
+        let baseline_model_loss = if affected_window_indices.is_empty() {
+            0.0
+        } else {
+            affected_window_indices
+                .iter()
+                .map(|&index| window_losses[index])
+                .sum::<f64>()
+                / affected_window_indices.len() as f64
+        };
+        let baseline = baseline_model_loss + regularization_loss(&fitted, contacts);
+        for factor in [1.0, 0.5, 0.25, 0.125] {
+            let mut candidate = fitted.clone();
+            for &index in &sorted_indices {
+                candidate[index] = make_planet(
+                    fitted[index].x + (staged[index].x - fitted[index].x) * factor,
+                    fitted[index].y + (staged[index].y - fitted[index].y) * factor,
+                    fitted[index].radius
+                        + (staged[index].radius - fitted[index].radius) * factor,
+                );
+            }
+            let candidate_window_losses = model_window_losses(&affected_windows, &candidate);
+            let candidate_model_loss = if candidate_window_losses.is_empty() {
+                0.0
+            } else {
+                candidate_window_losses.iter().sum::<f64>()
+                    / candidate_window_losses.len() as f64
+            };
+            let candidate_objective =
+                candidate_model_loss + regularization_loss(&candidate, contacts);
+            evaluations += 1;
+            if candidate_objective + 1e-10 < baseline {
+                fitted = candidate;
+                for (&window_idx, loss) in affected_window_indices
+                    .iter()
+                    .zip(candidate_window_losses.into_iter())
+                {
+                    window_losses[window_idx] = loss;
+                }
+                break;
             }
         }
+    }
+
+    let final_loss = window_losses.iter().sum::<f64>() / window_losses.len().max(1) as f64;
+    let training_improved = final_loss < initial_loss * 0.995;
+    let mut accepted = training_improved;
+    if accepted && !holdout.is_empty() {
+        let holdout_before = model_loss(&holdout, planets);
+        let holdout_after = model_loss(&holdout, &fitted);
+        evaluations += 2;
+        accepted = holdout_after < holdout_before
+            || (holdout_after <= holdout_before * 1.002 && final_loss < initial_loss * 0.98);
+    }
+
+    if !accepted {
+        return FitResult {
+            planets: planets.to_vec(),
+            initial_loss,
+            final_loss: initial_loss,
+            evaluations,
+        };
     }
 
     FitResult {
@@ -364,4 +991,5 @@ mod tests {
         // Then the terminal contact is excluded while all interior points remain.
         assert_eq!(window.path, observation.path[..3]);
     }
+
 }

@@ -170,9 +170,17 @@ pub fn empirical_plan(
     feedback: &mut AimFeedback,
     context: &AimContext,
     energy: f64,
+    min_speed: f64,
     obstacles: &[(f64, f64, f64)],
     gravity: &mut GravityField,
 ) -> Option<ShotPlan> {
-    let (plan, _wait) = feedback.engagement_plan(context, energy, ENERGY_RESERVE, Some(gravity), obstacles);
+    let (plan, _wait) = feedback.engagement_plan(
+        context,
+        energy,
+        ENERGY_RESERVE,
+        min_speed,
+        Some(gravity),
+        obstacles,
+    );
     plan
 }

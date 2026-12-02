@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::json::JsonValue;
-use crate::protocol::angle_delta_deg;
+use crate::planet_eval::compare_planet_tuples;
+use crate::protocol::{angle_delta_deg, Planet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrialError {
@@ -1344,6 +1345,101 @@ pub fn parse_launch_intents(output: &str) -> Vec<LaunchIntent> {
     intents
 }
 
+#[derive(Debug, Clone)]
+struct PlanetSnapshot {
+    round_id: Option<u32>,
+    planets: Vec<(f64, f64, f64, f64)>,
+}
+
+fn parse_gravity_planets(value: &JsonValue) -> Option<Vec<(f64, f64, f64, f64)>> {
+    value
+        .get("gravity_planets")?
+        .as_array()?
+        .iter()
+        .map(|tuple| {
+            let values = tuple.as_array()?;
+            if values.len() != 4 {
+                return None;
+            }
+            let (x, y, radius, mass) = (
+                values[0].as_f64()?,
+                values[1].as_f64()?,
+                values[2].as_f64()?,
+                values[3].as_f64()?,
+            );
+            (x.is_finite() && y.is_finite() && radius.is_finite() && mass.is_finite())
+                .then_some((x, y, radius, mass))
+        })
+        .collect()
+}
+
+fn parse_planet_snapshots(output: &str) -> Vec<PlanetSnapshot> {
+    let mut active_round = None;
+    let mut server_round_seen = false;
+    let mut v9_resets_seen = 0u32;
+    let mut snapshots = Vec::new();
+    for line in output.lines() {
+        if let Some((_, after_marker)) = line.split_once("server announced round ") {
+            server_round_seen = true;
+            if let Some(round) = after_marker
+                .split_whitespace()
+                .next()
+                .and_then(|value| {
+                    value
+                        .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                        .parse::<u32>()
+                        .ok()
+                })
+            {
+                active_round = Some(active_round.map_or(round, |active: u32| active.max(round)));
+            }
+        } else if !server_round_seen
+            && (line.contains("reset learned data")
+                || line.contains("reset learned planet map")
+                || line.contains("planet layout changed"))
+        {
+            v9_resets_seen = v9_resets_seen.saturating_add(1);
+        }
+        let Some(json_line) = line
+            .strip_prefix("NW_LAUNCH ")
+            .or_else(|| line.strip_prefix("NW_PLANET_COMPARE "))
+        else {
+            continue;
+        };
+        let Ok(value) = JsonValue::parse(json_line) else {
+            continue;
+        };
+        let explicit_round = value
+            .get("round_id")
+            .and_then(JsonValue::as_i64)
+            .filter(|&round| round > 0)
+            .and_then(|round| u32::try_from(round).ok());
+        let epoch_round = value
+            .get("round_epoch")
+            .and_then(JsonValue::as_i64)
+            .and_then(|epoch| u32::try_from(epoch).ok())
+            .and_then(|epoch| epoch.checked_add(1));
+        if let Some(round) = explicit_round {
+            active_round = Some(active_round.map_or(round, |active: u32| active.max(round)));
+        } else if !server_round_seen {
+            let round = epoch_round.unwrap_or_else(|| 1u32.saturating_add(v9_resets_seen));
+            active_round = Some(active_round.map_or(round, |active| active.max(round)));
+        }
+        if line.starts_with("NW_LAUNCH ") {
+            if let Some(planets) = parse_gravity_planets(&value) {
+                snapshots.push(PlanetSnapshot {
+                    round_id: explicit_round
+                        .or(active_round)
+                        .or(epoch_round)
+                        .or_else(|| Some(1u32.saturating_add(v9_resets_seen))),
+                    planets,
+                });
+            }
+        }
+    }
+    snapshots
+}
+
 fn intent_matches_record(record: &ShotRecord, intent: &LaunchIntent) -> bool {
     if let Some(sid) = intent.shot_id {
         return Some(sid) == Some(record.shot_id) && intent.round_id == Some(record.round_id);
@@ -1878,6 +1974,8 @@ pub struct TrialConfig {
     pub seed: u64,
     pub output_directory: PathBuf,
     pub min_slingshots: usize,
+    pub multishot: Option<usize>,
+    pub compare_real_planets: bool,
     pub rate: f64,
     pub energy_limit: f64,
     pub active_bot_count: Option<usize>,
@@ -1981,6 +2079,133 @@ pub struct TrialOutcome {
     pub planet_layouts: usize,
     pub early_exits: Vec<String>,
     pub shots: ShotSummary,
+    pub planet_accuracy: Option<TrialPlanetAccuracy>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrialPlanetAccuracy {
+    pub bots_evaluated: usize,
+    pub round_id: u64,
+    pub mean_matched: f64,
+    pub true_planets: usize,
+    pub mean_false_positives: f64,
+    pub mean_pos_err: f64,
+    pub max_pos_err: f64,
+    pub mean_radius_err: f64,
+    pub mean_mass_rel_err: f64,
+}
+
+impl TrialPlanetAccuracy {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(vec![
+            (
+                "bots_evaluated".to_string(),
+                JsonValue::Int(self.bots_evaluated as i64),
+            ),
+            ("round_id".to_string(), JsonValue::Int(self.round_id as i64)),
+            ("mean_matched".to_string(), JsonValue::Float(self.mean_matched)),
+            (
+                "true_planets".to_string(),
+                JsonValue::Int(self.true_planets as i64),
+            ),
+            (
+                "mean_false_positives".to_string(),
+                JsonValue::Float(self.mean_false_positives),
+            ),
+            ("mean_pos_err".to_string(), JsonValue::Float(self.mean_pos_err)),
+            ("max_pos_err".to_string(), JsonValue::Float(self.max_pos_err)),
+            (
+                "mean_radius_err".to_string(),
+                JsonValue::Float(self.mean_radius_err),
+            ),
+            (
+                "mean_mass_rel_err".to_string(),
+                JsonValue::Float(self.mean_mass_rel_err),
+            ),
+        ])
+    }
+}
+
+impl TrialOutcome {
+    pub fn to_json(&self) -> JsonValue {
+        let shots = &self.shots;
+        JsonValue::Object(vec![
+            (
+                "variant".to_string(),
+                JsonValue::Str(self.variant.as_str().to_string()),
+            ),
+            (
+                "bots".to_string(),
+                JsonValue::Array(self.bots.iter().map(BotOutcome::to_json).collect()),
+            ),
+            (
+                "planet_layouts".to_string(),
+                JsonValue::Int(self.planet_layouts as i64),
+            ),
+            (
+                "planet_accuracy".to_string(),
+                self.planet_accuracy
+                    .as_ref()
+                    .map(TrialPlanetAccuracy::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "early_exits".to_string(),
+                JsonValue::Array(
+                    self.early_exits
+                        .iter()
+                        .map(|exit| JsonValue::Str(exit.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "server_launches".to_string(),
+                JsonValue::Int(shots.server_launches as i64),
+            ),
+            (
+                "resolved_launches".to_string(),
+                JsonValue::Int(shots.resolved_launches as i64),
+            ),
+            (
+                "censored_launches".to_string(),
+                JsonValue::Int(shots.censored_launches as i64),
+            ),
+            (
+                "opponent_hit_shots".to_string(),
+                JsonValue::Int(shots.opponent_hit_shots as i64),
+            ),
+            (
+                "self_hit_shots".to_string(),
+                JsonValue::Int(shots.self_hit_shots as i64),
+            ),
+            (
+                "opponent_hit_rate".to_string(),
+                shots
+                    .opponent_hit_rate
+                    .map(JsonValue::Float)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("terminal_counts".to_string(), shots.terminal_counts.to_json()),
+            ("status_counts".to_string(), shots.status_counts.to_json()),
+            ("score_rows".to_string(), JsonValue::Int(shots.score_rows as i64)),
+            (
+                "primary_score_rows".to_string(),
+                JsonValue::Int(shots.primary_score_rows as i64),
+            ),
+            (
+                "debris_score_rows".to_string(),
+                JsonValue::Int(shots.debris_score_rows as i64),
+            ),
+            (
+                "reconciled_score_rows".to_string(),
+                JsonValue::Int(shots.reconciled_score_rows as i64),
+            ),
+            (
+                "debris_hit_events".to_string(),
+                JsonValue::Int(shots.debris_hit_events as i64),
+            ),
+        ])
+    }
 }
 
 fn extract_key_f64(line: &str, key: &str) -> Option<f64> {
@@ -2044,7 +2269,8 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
             .port()
     };
 
-    let capture = config.min_slingshots > 0
+    let capture = config.variant == Variant::Hidden
+        || config.min_slingshots > 0
         || env::var("NW_REPLAY_CAPTURE").ok().as_deref() == Some("1");
     let display_path = log_directory.join("display.txt");
     let display_file = File::create(&display_path)
@@ -2094,9 +2320,12 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         }
     }
 
-    let send_planets = match config.variant {
-        Variant::Hidden => "0",
-        Variant::Informed => "1",
+    let send_planets = if config.variant == Variant::Informed
+        || (config.variant == Variant::Hidden && config.compare_real_planets)
+    {
+        "1"
+    } else {
+        "0"
     };
     let mut server_args = vec![
         "-oL".to_string(),
@@ -2155,6 +2384,18 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         if config.active_bot_count.is_some_and(|n| index >= n) {
             bot_args.push("--dummy".to_string());
         }
+        if !config.active_bot_count.is_some_and(|n| index >= n) {
+            if let Some(multishot) = config.multishot {
+                bot_args.push("--multishot".to_string());
+                bot_args.push(multishot.to_string());
+            }
+        }
+        if config.variant == Variant::Hidden
+            && config.compare_real_planets
+            && !config.active_bot_count.is_some_and(|n| index >= n)
+        {
+            bot_args.push("--compare-real-planets".to_string());
+        }
         if config.min_slingshots > 0 {
             bot_args.push("--min-slingshots".to_string());
             bot_args.push(config.min_slingshots.to_string());
@@ -2192,6 +2433,75 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
     let (shots, shot_summary) = parse_shot_events(&server_output, capture)?;
     validate_shot_artifacts(&shots, &shot_summary, None)?;
     let planets = parse_planet_events(&server_output, capture)?;
+    let planet_accuracy = if config.variant == Variant::Hidden && !planets.is_empty() {
+        let latest_snapshots: Vec<(Option<u32>, Vec<(f64, f64, f64, f64)>)> = outputs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                !config.active_bot_count.is_some_and(|count| *index >= count)
+            })
+            .filter_map(|(_, (_, output))| {
+                parse_planet_snapshots(output)
+                    .pop()
+                    .map(|snapshot| (snapshot.round_id, snapshot.planets))
+            })
+            .collect();
+        let target_round = latest_snapshots
+            .iter()
+            .filter_map(|(round_id, _)| *round_id)
+            .max();
+        let truth = target_round.map(|round_id| {
+            planets
+                .iter()
+                .filter(|planet| planet.round_id == u64::from(round_id))
+                .map(|planet| Planet::new(planet.x, planet.y, planet.radius, planet.mass))
+                .collect::<Vec<_>>()
+        });
+        let mut evaluated = Vec::new();
+        if let (Some(round_id), Some(truth)) = (target_round, truth.as_ref()) {
+            if !truth.is_empty() {
+                for (snapshot_round, inferred) in latest_snapshots {
+                    if snapshot_round != Some(round_id) {
+                        continue;
+                    }
+                    let report = compare_planet_tuples(&inferred, truth, 35.0);
+                    evaluated.push((u64::from(round_id), truth.len(), report));
+                }
+            }
+        }
+        if evaluated.is_empty() {
+            None
+        } else {
+            let count = evaluated.len();
+            let latest = evaluated
+                .iter()
+                .max_by_key(|(round_id, _, _)| *round_id)
+                .expect("non-empty evaluated reports");
+            let mean = |value: fn(&crate::planet_eval::PlanetComparisonReport) -> f64| {
+                evaluated
+                    .iter()
+                    .map(|(_, _, report)| value(report))
+                    .sum::<f64>()
+                    / count as f64
+            };
+            Some(TrialPlanetAccuracy {
+                bots_evaluated: count,
+                round_id: latest.0,
+                mean_matched: mean(|report| report.matched as f64),
+                true_planets: latest.1,
+                mean_false_positives: mean(|report| report.false_positives as f64),
+                mean_pos_err: mean(|report| report.mean_pos_err),
+                max_pos_err: evaluated
+                    .iter()
+                    .map(|(_, _, report)| report.max_pos_err)
+                    .fold(0.0, f64::max),
+                mean_radius_err: mean(|report| report.mean_radius_err),
+                mean_mass_rel_err: mean(|report| report.mean_mass_rel_err),
+            })
+        }
+    } else {
+        None
+    };
 
     if capture {
         let mut planet_buf = String::new();
@@ -2299,6 +2609,7 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         planet_layouts: layout_count,
         early_exits,
         shots: shot_summary,
+        planet_accuracy,
     })
 }
 
@@ -2356,6 +2667,8 @@ pub fn run_bot_trials_cli() -> i32 {
     let mut bonus_frames: usize = 64;
     let mut seed: u64 = 42;
     let mut min_slingshots: usize = 0;
+    let mut multishot: Option<usize> = None;
+    let mut compare_real_planets = false;
     let mut output_dir: Option<PathBuf> = None;
     let mut bot_script: Option<PathBuf> = None;
 
@@ -2366,8 +2679,8 @@ pub fn run_bot_trials_cli() -> i32 {
                 println!(
                     "Usage: {program} SERVER_SOURCE [--variant both|hidden|informed] [--bots N]\n\
                      [--active-bots N] [--duration S] [--round-time S] [--rate R] [--limit L]\n\
-                     [--throttle-ms MS] [--bonus-frames F] [--seed S] [--min-slingshots X]\n\
-                     [--output-dir DIR] [--bot-script PATH]"
+                     [--throttle-ms MS] [--bonus-frames F] [--seed S] [--min-slingshots X] [--multishot N]\n\
+                     [--compare-real-planets] [--output-dir DIR] [--bot-script PATH]"
                 );
                 return 0;
             }
@@ -2463,6 +2776,19 @@ pub fn run_bot_trials_cli() -> i32 {
                 };
                 min_slingshots = v;
             }
+            "--multishot" => {
+                i += 1;
+                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                    eprintln!("error: --multishot requires an integer in 1..=8");
+                    return 2;
+                };
+                if !(1..=8).contains(&v) {
+                    eprintln!("error: --multishot must be between 1 and 8");
+                    return 2;
+                }
+                multishot = Some(v);
+            }
+            "--compare-real-planets" => compare_real_planets = true,
             "--output-dir" => {
                 i += 1;
                 output_dir = args.get(i).map(PathBuf::from);
@@ -2574,6 +2900,8 @@ pub fn run_bot_trials_cli() -> i32 {
             seed,
             output_directory: output_directory.clone(),
             min_slingshots,
+            multishot,
+            compare_real_planets,
             rate,
             energy_limit,
             active_bot_count: active_bots,
@@ -2635,82 +2963,25 @@ pub fn run_bot_trials_cli() -> i32 {
             result.shots.terminal_counts,
             result.shots.status_counts
         );
+        if let Some(accuracy) = &result.planet_accuracy {
+            println!(
+                "  planet_accuracy round={} bots={} matched={:.2}/{} fp={:.2} pos_err={:.1} max_pos_err={:.1} radius_err={:.1} mass_err={:.1}%",
+                accuracy.round_id,
+                accuracy.bots_evaluated,
+                accuracy.mean_matched,
+                accuracy.true_planets,
+                accuracy.mean_false_positives,
+                accuracy.mean_pos_err,
+                accuracy.max_pos_err,
+                accuracy.mean_radius_err,
+                accuracy.mean_mass_rel_err * 100.0
+            );
+        }
         let any_accepted = result.bots.iter().any(|b| b.accepted_shots > 0);
         let any_failure = result.bots.iter().any(|b| b.failures > 0);
         failed |= !result.early_exits.is_empty() || !any_accepted || any_failure;
 
-        let s = &result.shots;
-        let v_obj = JsonValue::Object(vec![
-            (
-                "variant".to_string(),
-                JsonValue::Str(result.variant.as_str().to_string()),
-            ),
-            (
-                "bots".to_string(),
-                JsonValue::Array(result.bots.iter().map(BotOutcome::to_json).collect()),
-            ),
-            (
-                "planet_layouts".to_string(),
-                JsonValue::Int(result.planet_layouts as i64),
-            ),
-            (
-                "early_exits".to_string(),
-                JsonValue::Array(
-                    result
-                        .early_exits
-                        .iter()
-                        .map(|e| JsonValue::Str(e.clone()))
-                        .collect(),
-                ),
-            ),
-            (
-                "server_launches".to_string(),
-                JsonValue::Int(s.server_launches as i64),
-            ),
-            (
-                "resolved_launches".to_string(),
-                JsonValue::Int(s.resolved_launches as i64),
-            ),
-            (
-                "censored_launches".to_string(),
-                JsonValue::Int(s.censored_launches as i64),
-            ),
-            (
-                "opponent_hit_shots".to_string(),
-                JsonValue::Int(s.opponent_hit_shots as i64),
-            ),
-            (
-                "self_hit_shots".to_string(),
-                JsonValue::Int(s.self_hit_shots as i64),
-            ),
-            (
-                "opponent_hit_rate".to_string(),
-                match s.opponent_hit_rate {
-                    Some(r) => JsonValue::Float(r),
-                    None => JsonValue::Null,
-                },
-            ),
-            ("terminal_counts".to_string(), s.terminal_counts.to_json()),
-            ("status_counts".to_string(), s.status_counts.to_json()),
-            ("score_rows".to_string(), JsonValue::Int(s.score_rows as i64)),
-            (
-                "primary_score_rows".to_string(),
-                JsonValue::Int(s.primary_score_rows as i64),
-            ),
-            (
-                "debris_score_rows".to_string(),
-                JsonValue::Int(s.debris_score_rows as i64),
-            ),
-            (
-                "reconciled_score_rows".to_string(),
-                JsonValue::Int(s.reconciled_score_rows as i64),
-            ),
-            (
-                "debris_hit_events".to_string(),
-                JsonValue::Int(s.debris_hit_events as i64),
-            ),
-        ]);
-        variant_json.push(v_obj);
+        variant_json.push(result.to_json());
     }
 
     let report = JsonValue::Object(vec![
@@ -3312,4 +3583,50 @@ pub fn run_handout_scorecard_cli() -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod planet_snapshot_tests {
+    use super::parse_planet_snapshots;
+
+    #[test]
+    fn planet_snapshots_follow_round_attribution_in_log_order() {
+        let output = concat!(
+            "server announced round 4; reset learned data\n",
+            "NW_LAUNCH {\"round_id\":null,\"gravity_planets\":[[100,200,20,8000]]}\n",
+            "NW_PLANET_COMPARE {\"round_id\":5,\"round_epoch\":2}\n",
+            "NW_LAUNCH {\"round_id\":5,\"gravity_planets\":[[300,400,30,9000]]}\n",
+        );
+
+        let snapshots = parse_planet_snapshots(output);
+
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].round_id, Some(4));
+        assert_eq!(snapshots[1].round_id, Some(5));
+        assert_eq!(snapshots[0].planets[0].0, 100.0);
+        assert_eq!(snapshots[1].planets[0].0, 300.0);
+
+        let v9_output = concat!(
+            "NW_LAUNCH {\"round_id\":null,\"round_epoch\":0,\"gravity_planets\":[[100,200,20,8000]]}\n",
+            "multiple players repositioned; reset learned planet map for the new round\n",
+        );
+        let v9_snapshots = parse_planet_snapshots(v9_output);
+        assert_eq!(v9_snapshots.len(), 1);
+        assert_eq!(v9_snapshots[0].round_id, Some(1));
+
+        let v10_output = concat!(
+            "server announced round 1; reset learned data\n",
+            "NW_LAUNCH {\"round_id\":1,\"round_epoch\":0,\"gravity_planets\":[[100,200,20,8000]]}\n",
+            "server announced round 2; reset learned data\n",
+            "NW_LAUNCH {\"round_id\":2,\"round_epoch\":1,\"gravity_planets\":[[300,400,30,9000]]}\n",
+        );
+        let v10_snapshots = parse_planet_snapshots(v10_output);
+        assert_eq!(
+            v10_snapshots
+                .iter()
+                .map(|snapshot| snapshot.round_id)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2)]
+        );
+    }
 }

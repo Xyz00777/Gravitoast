@@ -25,17 +25,20 @@ use crate::hidden_wire::{
 };
 use crate::json::JsonValue;
 use crate::protocol::{
-    format_speed_value, read_exact_bytes, read_server_message, wire_angle_4dp, Planet, Point,
-    ServerConfig, ServerMessage, BATTLEFIELD_H, BATTLEFIELD_W, ENERGY_RESERVE, PLAYER_RADIUS,
-    PROTOCOL_VERSION,
+    angle_delta_deg, format_speed_value, read_exact_bytes, read_server_message, wire_angle_4dp,
+    Planet, Point, ServerConfig, ServerMessage, BATTLEFIELD_H, BATTLEFIELD_W, ENERGY_RESERVE,
+    PLAYER_RADIUS, PROTOCOL_VERSION,
 };
+use crate::planet_eval::{compare_field_acceleration_with_regions, compare_planets};
 use crate::strategy::{
-    choose_hidden_shot, choose_informed_shot, exploration_shot, gravity_acc_at, simulate_live_shot,
-    simulate_live_shot_with_acc, AimContext, ShotPlan,
+    choose_hidden_multishot, choose_informed_multishot, exploration_shot, gravity_acc_at,
+    simulate_live_shot, simulate_live_shot_with_acc, AimContext, ShotPlan,
 };
 use crate::thread_pool::set_global_thread_count;
 use crate::visible_refinement::affordable_speed_tiers;
-use crate::visualizer::BotVisualizer;
+use crate::visualizer::{
+    classify_visual_planet_contact, BotVisualizer, VisualPlanetGeometry,
+};
 
 pub const NAME_MAX_LENGTH: usize = 15;
 pub const NAME_ANIMATION_SPINNER: &[&str] = &["|", "/", "-", "\\"];
@@ -68,10 +71,12 @@ pub struct Options {
     pub visualize_port: u16,
     pub export_viz: Option<PathBuf>,
     pub min_slingshots: usize,
+    pub max_multishot: usize,
     pub min_shot_interval: Option<f64>,
     pub remote_byte_rate: Option<f64>,
     pub dummy: bool,
     pub hidden_planner: bool,
+    pub compare_real_planets: bool,
     pub protocol_version: u32,
     pub threads: Option<usize>,
     pub audit_resets: bool,
@@ -93,10 +98,12 @@ impl Options {
             visualize_port: 8080,
             export_viz: None,
             min_slingshots: 0,
+            max_multishot: 4,
             min_shot_interval: None,
             remote_byte_rate: None,
             dummy: false,
             hidden_planner: false,
+            compare_real_planets: false,
             protocol_version: PROTOCOL_VERSION,
             threads: None,
             audit_resets: false,
@@ -107,6 +114,7 @@ impl Options {
 
 #[derive(Debug, Clone)]
 pub struct ShotRecord {
+    pub seq: u64,
     pub angle: f64,
     pub speed: f64,
     pub origin: Point,
@@ -119,6 +127,15 @@ pub struct ShotRecord {
     pub target_moved: bool,
     pub server_shot_id: Option<u64>,
     pub server_round_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OwnRingSlot {
+    angle: f64,
+    speed: f64,
+    expiry: f64,
+    shot_id: Option<u64>,
+    round_id: Option<u32>,
 }
 
 pub fn matching_shot_index(
@@ -166,6 +183,8 @@ fn invalidate_player_target(
 #[derive(Debug, Clone)]
 struct DeferredSend {
     epoch: usize,
+    gravity_version: usize,
+    local_seq: u64,
     origin: Point,
     target_pid: Option<u32>,
     generation: usize,
@@ -686,6 +705,74 @@ fn hidden_accuracy_enabled() -> bool {
     env::var("NW_HIDDEN_ACCURACY").ok().as_deref() != Some("0")
 }
 
+fn update_energy_stall_below_10(
+    state: Option<(f64, f64)>,
+    now: f64,
+    energy: f64,
+) -> Option<(f64, f64)> {
+    if !energy.is_finite() || energy >= 10.0 {
+        return None;
+    }
+    match state {
+        Some((since, anchor_e)) if energy <= anchor_e + 0.15 => {
+            Some((since, anchor_e.min(energy)))
+        }
+        Some(_) | None => Some((now, energy)),
+    }
+}
+
+fn prune_own_ring_slots(slots: &mut [Option<OwnRingSlot>], now: f64) {
+    for slot in slots {
+        if slot.is_some_and(|entry| entry.expiry <= now) {
+            *slot = None;
+        }
+    }
+}
+
+fn clear_own_ring_slot(
+    slots: &mut [Option<OwnRingSlot>],
+    cursor: usize,
+    shot_id: Option<u64>,
+    round_id: Option<u32>,
+    angle: f64,
+    speed: f64,
+) -> bool {
+    if slots.is_empty() {
+        return false;
+    }
+    let matches_tuple = |slot: &OwnRingSlot| {
+        (slot.angle - angle).abs() <= 1e-2 && (slot.speed - speed).abs() <= 1e-4
+    };
+    let slot_index = if let Some(shot_id) = shot_id {
+        let identified = (0..slots.len()).find_map(|offset| {
+            let index = (cursor + 1 + offset) % slots.len();
+            slots[index].filter(|slot| {
+                slot.shot_id == Some(shot_id) && slot.round_id == round_id
+            })?;
+            Some(index)
+        });
+        identified.or_else(|| {
+            (0..slots.len()).find_map(|offset| {
+                let index = (cursor + 1 + offset) % slots.len();
+                slots[index].filter(|slot| slot.shot_id.is_none() && matches_tuple(slot))?;
+                Some(index)
+            })
+        })
+    } else {
+        (0..slots.len()).find_map(|offset| {
+            let index = (cursor + 1 + offset) % slots.len();
+            slots[index].filter(matches_tuple)?;
+            Some(index)
+        })
+    };
+    if let Some(index) = slot_index {
+        slots[index] = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
@@ -719,6 +806,8 @@ fn print_launch_telemetry(
     traces_seen: usize,
     choice_reason: Option<&str>,
     selected_wire_miss: Option<f64>,
+    server_round_id: Option<u32>,
+    round_epoch: usize,
 ) {
     if !replay_capture {
         return;
@@ -760,6 +849,11 @@ fn print_launch_telemetry(
         ),
         ("speed".to_string(), JsonValue::Float(speed)),
         ("angle".to_string(), JsonValue::Float(angle)),
+        (
+            "round_id".to_string(),
+            server_round_id.map_or(JsonValue::Null, |round| JsonValue::Int(round as i64)),
+        ),
+        ("round_epoch".to_string(), JsonValue::Int(round_epoch as i64)),
         ("gravity_planets".to_string(), JsonValue::Array(gp)),
         ("obstacles".to_string(), JsonValue::Array(obs)),
         ("trace_count".to_string(), JsonValue::Int(traces_seen as i64)),
@@ -883,7 +977,7 @@ fn live_shot_still_hits_target(
         None,
     );
     hit_idx >= 0
-        && hit_miss <= PLAYER_RADIUS + 0.35
+        && hit_miss <= PLAYER_RADIUS
         && target_pid.is_none_or(|tpid| other_pids[hit_idx as usize] == tpid)
 }
 
@@ -895,21 +989,25 @@ fn compute_contender_deconfliction(
     enemies: &[(u32, Point)],
     active_flights: &[Flight],
     min_slingshots: usize,
-) -> (Option<u32>, HashSet<u32>) {
+    max_multishot: usize,
+) -> (HashSet<u32>, HashSet<u32>) {
     if enemies.is_empty() {
-        return (None, HashSet::new());
+        return (HashSet::new(), HashSet::new());
     }
-    let busy_shooters: HashSet<u32> = active_flights
+    let flight_counts: HashMap<u32, usize> = active_flights
         .iter()
         .filter(|f| f.signal.speed >= 5.0)
-        .map(|f| f.signal.shooter)
-        .collect();
+        .fold(HashMap::new(), |mut counts, f| {
+            *counts.entry(f.signal.shooter).or_default() += 1;
+            counts
+        });
+    let per_shooter_cap = max_multishot.max(1);
     let mut idle_shooters: Vec<u32> = players
         .keys()
         .copied()
         .filter(|&pid| {
-            pid == own_id
-                || (!awaiting_respawn.contains_key(&pid) && !busy_shooters.contains(&pid))
+            flight_counts.get(&pid).copied().unwrap_or(0) == 0
+                && (pid == own_id || !awaiting_respawn.contains_key(&pid))
         })
         .collect();
     idle_shooters.sort_unstable();
@@ -917,29 +1015,47 @@ fn compute_contender_deconfliction(
     if enemies.len() == 1 {
         let (t_pid, t_pt) = enemies[0];
         let mut contenders: Vec<u32> = idle_shooters
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&s_pid| s_pid != t_pid)
             .collect();
+        if contenders.is_empty() {
+            contenders = players
+                .keys()
+                .copied()
+                .filter(|&s_pid| {
+                    s_pid != t_pid
+                        && (s_pid == own_id || !awaiting_respawn.contains_key(&s_pid))
+                        && flight_counts.get(&s_pid).copied().unwrap_or(0) < per_shooter_cap
+                })
+                .collect();
+        }
         contenders.sort_by_key(|&s_pid| {
             let sp = players[&s_pid];
             let dist_q = ((sp.x - t_pt.x).hypot(sp.y - t_pt.y) * 100.0).round() as i64;
             (dist_q, (s_pid + t_pid) % 16, s_pid)
         });
-        let own_is_closest = contenders.first() == Some(&own_id);
-        if own_is_closest {
-            return (Some(t_pid), HashSet::new());
+        match contenders.first().copied() {
+            Some(shooter) if shooter == own_id => {
+                return (HashSet::from([t_pid]), HashSet::new());
+            }
+            Some(_) => return (HashSet::new(), HashSet::from([t_pid])),
+            None => return (HashSet::new(), HashSet::new()),
         }
-        return (None, HashSet::from([t_pid]));
     }
 
-    let mut rem_shooters = idle_shooters;
+    let mut rem_shooters = idle_shooters.clone();
     let mut rem_targets: Vec<(u32, Point)> = enemies.to_vec();
-    let mut own_assigned: Option<u32> = None;
+    let mut own_assigned: HashSet<u32> = HashSet::new();
     let mut peer_assigned: HashSet<u32> = HashSet::new();
+    let mut shooter_counts = flight_counts.clone();
 
     while !rem_shooters.is_empty() && !rem_targets.is_empty() {
         let mut best: Option<((i64, u32, u32, u32), usize, usize)> = None;
         for (si, &s_pid) in rem_shooters.iter().enumerate() {
+            if shooter_counts.get(&s_pid).copied().unwrap_or(0) >= per_shooter_cap {
+                continue;
+            }
             let sp = players[&s_pid];
             for (ti, &(t_pid, t_pt)) in rem_targets.iter().enumerate() {
                 if s_pid == t_pid {
@@ -963,17 +1079,98 @@ fn compute_contender_deconfliction(
         };
         let s_pid = rem_shooters.remove(best_si);
         let (t_pid, _) = rem_targets.remove(best_ti);
+        *shooter_counts.entry(s_pid).or_default() += 1;
         if s_pid == own_id {
-            own_assigned = Some(t_pid);
+            own_assigned.insert(t_pid);
         } else {
             peer_assigned.insert(t_pid);
+        }
+    }
+
+    if max_multishot > 1 && min_slingshots == 0 && !rem_targets.is_empty() {
+        let mut available_shooters: Vec<u32> = players
+            .keys()
+            .copied()
+            .filter(|pid| {
+                idle_shooters_contains(
+                    pid,
+                    own_id,
+                    &flight_counts,
+                    per_shooter_cap,
+                    awaiting_respawn,
+                )
+            })
+            .collect();
+        available_shooters.sort_unstable();
+        while !rem_targets.is_empty() {
+            let mut best: Option<((usize, i64, u32, u32, u32), u32, usize)> = None;
+            for &shooter in &available_shooters {
+                let flight_count = shooter_counts.get(&shooter).copied().unwrap_or(0);
+                if flight_count >= per_shooter_cap {
+                    continue;
+                }
+                let Some(source) = players.get(&shooter).copied() else {
+                    continue;
+                };
+                for (target_idx, &(target_pid, target_point)) in rem_targets.iter().enumerate() {
+                    if shooter == target_pid {
+                        continue;
+                    }
+                    let raw_dist = (source.x - target_point.x).hypot(source.y - target_point.y);
+                    let eff_dist = if min_slingshots >= 2 {
+                        (raw_dist - 380.0 * min_slingshots as f64).abs()
+                    } else {
+                        raw_dist
+                    };
+                    let dist_q = (eff_dist * 100.0).round() as i64;
+                    let key = (
+                        flight_count,
+                        dist_q,
+                        (shooter + target_pid) % 16,
+                        shooter,
+                        target_pid,
+                    );
+                    if best.is_none_or(|(best_key, _, _)| key < best_key) {
+                        best = Some((key, shooter, target_idx));
+                    }
+                }
+            }
+            let Some((_, shooter, target_idx)) = best else {
+                break;
+            };
+            let (target_pid, _) = rem_targets.remove(target_idx);
+            *shooter_counts.entry(shooter).or_default() += 1;
+            if shooter == own_id {
+                own_assigned.insert(target_pid);
+            } else {
+                peer_assigned.insert(target_pid);
+            }
         }
     }
 
     (own_assigned, peer_assigned)
 }
 
+fn idle_shooters_contains(
+    pid: &u32,
+    own_id: u32,
+    flight_counts: &HashMap<u32, usize>,
+    per_shooter_cap: usize,
+    awaiting_respawn: &HashMap<u32, f64>,
+) -> bool {
+    (*pid == own_id && flight_counts.get(pid).copied().unwrap_or(0) < per_shooter_cap)
+        || (*pid != own_id
+            && !awaiting_respawn.contains_key(pid)
+            && flight_counts.get(pid).copied().unwrap_or(0) < per_shooter_cap)
+}
+
 pub fn run(options: Options) -> io::Result<()> {
+    if options.compare_real_planets && options.hidden_planner {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--compare-real-planets cannot be combined with --hidden-planner",
+        ));
+    }
     if let Some(threads) = options.threads {
         set_global_thread_count(threads);
     }
@@ -993,6 +1190,11 @@ pub fn run(options: Options) -> io::Result<()> {
     ));
     let replay_capture = replay_capture_enabled();
     let hidden_pipeline = hidden_pipeline_enabled();
+    let effective_max_shots = if !hidden_pipeline || options.min_slingshots > 0 {
+        1
+    } else {
+        options.max_multishot.clamp(1, 8)
+    };
     let hidden_acc = hidden_accuracy_enabled();
 
     let loopback = name_animation_interval(&options.host, options.port) == NAME_ANIMATION_INTERVAL_LOCAL;
@@ -1093,18 +1295,22 @@ pub fn run(options: Options) -> io::Result<()> {
 
     let mut players: HashMap<u32, Point> = HashMap::new();
     let mut planets: Vec<Planet> = Vec::new();
+    let mut comparison_truth_planets: Vec<Planet> = Vec::new();
+    let mut comparison_truth_fresh = false;
     let mut gravity = GravityField::new();
     let mut feedback = AimFeedback::new();
     let mut informed = false;
+    let mut compare_announced = false;
     let mut started = false;
     let mut active_shot: Option<(f64, f64)> = None;
     let mut active_attempt: Option<(AimContext, ShotPlan, Option<u32>, usize)> = None;
     let mut last_aimed_target: Option<Point> = None;
     let mut in_flight_targets: HashMap<u32, (usize, f64)> = HashMap::new();
     let mut shot_history: VecDeque<ShotRecord> = VecDeque::new();
-    let mut own_ring_slots: Vec<Option<(f64, f64, f64)>> = vec![None; 16];
+    let mut own_ring_slots: Vec<Option<OwnRingSlot>> = vec![None; 16];
     let mut own_ring_cursor: usize = 0;
     let mut _last_known_energy: f64 = 20.0;
+    let mut energy_stalled_below_10: Option<(f64, f64)> = None;
     let mut last_shot_sent_at: Option<Instant> = None;
     let min_shot_interval = options
         .min_shot_interval
@@ -1133,9 +1339,12 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut intermission_suspected = false;
     let mut round_epoch: usize = 0;
     let mut deferred_send: Option<DeferredSend> = None;
+    let mut pending_volley: VecDeque<DeferredSend> = VecDeque::new();
+    let mut peer_last_primary_shot: HashMap<u32, f64> = HashMap::new();
     let mut awaiting_launch_ack = false;
-    let mut pending_launch_acks: VecDeque<(f64, f64)> = VecDeque::new();
-    let mut launch_times: HashMap<(u64, u64, Point), Instant> = HashMap::new();
+    let mut pending_launch_acks: VecDeque<(f64, f64, Instant)> = VecDeque::new();
+    let mut launch_times: HashMap<u64, Instant> = HashMap::new();
+    let mut next_local_shot_seq: u64 = 1;
     let mut reported_regions: HashSet<(i32, i32)> = HashSet::new();
     let mut spawn_points: HashSet<Point> = HashSet::new();
     let mut traces_seen: usize = 0;
@@ -1195,8 +1404,6 @@ pub fn run(options: Options) -> io::Result<()> {
     let round_key = |pid: u32, angle: f64, speed: f64| -> (u32, i64, i64) {
         (pid, (angle * 100.0).round() as i64, (speed * 10000.0).round() as i64)
     };
-    let launch_key = |a: f64, s: f64, o: Point| -> (u64, u64, Point) { (a.to_bits(), s.to_bits(), o) };
-
     let result: io::Result<()> = (|| -> io::Result<()> { loop {
         let now_inst = Instant::now();
         let now_s = mono_secs(now_inst);
@@ -1204,46 +1411,53 @@ pub fn run(options: Options) -> io::Result<()> {
             external_arcs.retain(|(_, arc)| arc.expires_at > now_s);
         }
 
-        if hidden_pipeline {
-            let expired: Vec<(u64, u64, Point)> = launch_times
-                .iter()
-                .filter_map(|(&k, &sent_at)| {
-                    if now_inst.saturating_duration_since(sent_at).as_secs_f64() > 12.0 {
-                        Some(k)
-                    } else {
-                        None
+        pending_launch_acks.retain(|(_, _, sent_at)| {
+            now_inst.saturating_duration_since(*sent_at).as_secs_f64() <= 12.0
+        });
+        awaiting_launch_ack = !pending_launch_acks.is_empty();
+        let expired_launches: Vec<u64> = launch_times
+            .iter()
+            .filter_map(|(&seq, &sent_at)| {
+                (now_inst.saturating_duration_since(sent_at).as_secs_f64() > 12.0)
+                    .then_some(seq)
+            })
+            .collect();
+        for seq in expired_launches {
+            if let Some(sent_at) = launch_times.remove(&seq) {
+                logger.log(&format!(
+                    "shot in flight timed out after {:.1}s without server completion; unlocking",
+                    now_inst.saturating_duration_since(sent_at).as_secs_f64()
+                ));
+                if let Some(pos) = shot_history.iter().position(|record| record.seq == seq) {
+                    let timed_out = shot_history.remove(pos).unwrap();
+                    if let Some(ack_pos) = pending_launch_acks.iter().position(|ack| {
+                        (ack.0 - timed_out.angle).abs() <= 1e-6
+                            && (ack.1 - timed_out.speed).abs() <= 1e-6
+                    }) {
+                        pending_launch_acks.remove(ack_pos);
                     }
-                })
-                .collect();
-            for key in expired {
-                if let Some(sent_at) = launch_times.remove(&key) {
-                    let ang = f64::from_bits(key.0);
-                    let spd = f64::from_bits(key.1);
-                    let orig = key.2;
-                    logger.log(&format!(
-                        "shot in flight timed out after {:.1}s without server completion; unlocking",
-                        now_inst.saturating_duration_since(sent_at).as_secs_f64()
-                    ));
-                    if let Some(pos) = pending_launch_acks.iter().position(|&x| x == (ang, spd)) {
-                        pending_launch_acks.remove(pos);
-                    }
-                    if let Some(pos) = shot_history
-                        .iter()
-                        .position(|r| r.angle == ang && r.speed == spd && r.origin == orig)
-                    {
-                        let timed_out = shot_history.remove(pos).unwrap();
-                        live_own_shots = live_own_shots.saturating_sub(1);
-                        awaiting_launch_ack = false;
-                        started = false;
-                        if let Some(tpid) = timed_out.target_pid {
-                            if !shot_history.iter().any(|r| r.target_pid == Some(tpid)) {
-                                in_flight_targets.remove(&tpid);
-                            }
+                    clear_own_ring_slot(
+                        &mut own_ring_slots,
+                        own_ring_cursor,
+                        timed_out.server_shot_id,
+                        timed_out.server_round_id,
+                        timed_out.angle,
+                        timed_out.speed,
+                    );
+                    live_own_shots = live_own_shots.saturating_sub(1);
+                    if let Some(tpid) = timed_out.target_pid {
+                        if !shot_history.iter().any(|r| r.target_pid == Some(tpid)) {
+                            in_flight_targets.remove(&tpid);
                         }
                     }
                 }
             }
-        } else if started {
+        }
+        awaiting_launch_ack = !pending_launch_acks.is_empty();
+        if hidden_pipeline {
+            started = awaiting_launch_ack;
+        }
+        if !hidden_pipeline && started {
             if let Some(st) = shot_started_at {
                 let elapsed = now_inst.saturating_duration_since(st).as_secs_f64();
                 if elapsed > 12.0 {
@@ -1254,15 +1468,17 @@ pub fn run(options: Options) -> io::Result<()> {
                     active_shot = None;
                     active_attempt = None;
                     pending_context = None;
-                    awaiting_launch_ack = false;
+                    awaiting_launch_ack = !pending_launch_acks.is_empty();
                 }
             }
         }
 
         if deferred_send.is_some() && !has_pending_data(&connection)? {
-            let ds = deferred_send.take().unwrap();
+            let mut ds = deferred_send.take().unwrap();
             let now_d_inst = Instant::now();
             let now_d = mono_secs(now_d_inst);
+            prune_own_ring_slots(&mut own_ring_slots, now_d);
+            let deferred_ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16].is_some();
             let doomed_now: HashSet<u32> = external_shots
                 .locks(now_d)
                 .into_iter()
@@ -1288,11 +1504,120 @@ pub fn run(options: Options) -> io::Result<()> {
                     &planets,
                     &players,
                 );
+            let stalled_below_10_now = energy_stalled_below_10
+                .is_some_and(|(since, _)| now_d - since >= 2.5);
+            let mut stale_hidden_plan = !ds.use_planets
+                && ds.plan.learned_field
+                && gravity.planet_version != ds.gravity_version;
+            if stale_hidden_plan {
+                let p_vals: Vec<Point> = players.values().copied().collect();
+                let s_vals: Vec<Point> = spawn_points.iter().copied().collect();
+                let live_obstacles = gravity.obstacles(&p_vals, &s_vals);
+                let live_enemies: Vec<(f64, f64)> = players
+                    .iter()
+                    .filter_map(|(&pid, &point)| {
+                        (Some(pid) != own_id).then_some((point.x, point.y))
+                    })
+                    .collect();
+                let min_speed = if ds.context.min_slingshots == 0
+                    && gravity.paths_seen >= 4
+                    && !stalled_below_10_now
+                {
+                    10.0
+                } else {
+                    0.0
+                };
+                let mut wire_candidate = ds.plan.clone();
+                wire_candidate.angle = ds.wire_angle;
+                wire_candidate.speed = ds.wire_speed;
+                wire_candidate.learned_field = true;
+                let mut wire_context = WireValidationContext {
+                    origin: ds.origin,
+                    enemies: live_enemies,
+                    gravity: &mut gravity,
+                    obstacles: live_obstacles.clone(),
+                    min_slingshots: ds.context.min_slingshots,
+                    min_speed,
+                    observations: Vec::new(),
+                };
+                let choice = validate_hidden_wire_plan(
+                    &wire_candidate,
+                    &wire_candidate,
+                    &mut wire_context,
+                    &[],
+                );
+                let exact_wire_hit = choice.verified_hit
+                    && wire_angle_4dp(choice.plan.angle) == ds.wire_angle
+                    && (choice.plan.speed - ds.wire_speed).abs() <= 1e-6
+                    && choice.evaluations.iter().any(|evaluation| {
+                        wire_angle_4dp(evaluation.angle) == ds.wire_angle && evaluation.hit()
+                    });
+                let live_target_matches = ds.target_pid.is_none_or(|target_pid| {
+                    players.get(&target_pid).is_some_and(|target| {
+                        (target.x - choice.plan.target.x).hypot(target.y - choice.plan.target.y)
+                            <= PLAYER_RADIUS
+                    })
+                });
+                stale_hidden_plan = !exact_wire_hit || !live_target_matches;
+                if !stale_hidden_plan {
+                    ds.obstacles = live_obstacles;
+                    ds.gravity_version = gravity.planet_version;
+                }
+            }
+            let slow_hidden_plan = !ds.use_planets
+                && ds.context.min_slingshots == 0
+                && gravity.paths_seen >= 4
+                && ds.wire_speed < 10.0
+                && !stalled_below_10_now;
+            let peer_claim_invalid = if ds.use_planets && ds.target_pid.is_some() {
+                let active_peer_exists = peer_last_primary_shot
+                    .values()
+                    .any(|&shot_at| now_d - shot_at <= 20.0);
+                if active_peer_exists && (live_own_shots > 0 || !shot_history.is_empty()) {
+                    let enemies: Vec<(u32, Point)> = players
+                        .iter()
+                        .filter(|(pid, _)| {
+                            Some(**pid) != own_id && !awaiting_respawn.contains_key(pid)
+                        })
+                        .map(|(&pid, &point)| (pid, point))
+                        .collect();
+                    let active_flights = external_shots.active(now_d);
+                    let (own_assigned_now, peer_assigned_now) = own_id.map_or_else(
+                        || (HashSet::new(), HashSet::new()),
+                        |oid| {
+                            compute_contender_deconfliction(
+                                oid,
+                                &players,
+                                &awaiting_respawn,
+                                &enemies,
+                                &active_flights,
+                                options.min_slingshots,
+                                effective_max_shots,
+                            )
+                        },
+                    );
+                    ds.target_pid.is_some_and(|target| {
+                        peer_assigned_now.contains(&target) && !own_assigned_now.contains(&target)
+                    })
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let still_valid = !intermission_suspected
+                && !round_boundary_pending
                 && !own_imminent_now
                 && !enemy_respawn_now
+                && _last_known_energy >= ds.wire_speed
+                && !deferred_ring_guard
+                && !stale_hidden_plan
+                && !slow_hidden_plan
+                && !peer_claim_invalid
                 && if hidden_pipeline {
-                    shot_history.len() < 2 && live_own_shots < 2
+                    shot_history.len() < effective_max_shots
+                        && live_own_shots < effective_max_shots
+                        && live_own_shots < 14
                 } else {
                     shot_history.is_empty() && live_own_shots == 0
                 }
@@ -1321,6 +1646,19 @@ pub fn run(options: Options) -> io::Result<()> {
                 } else {
                     format!("{ds_angle_text}\n")
                 };
+                let remaining_interval = last_shot_sent_at
+                    .map(|sent_at| min_shot_interval - sent_at.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                let needed_wait = remaining_interval
+                    .max(limiter.wait_time_for_bytes(ds_payload.len(), CRITICAL_RESERVE));
+                if needed_wait > 0.0 {
+                    deferred_send = Some(ds);
+                    let _ = wait_readable_or_timeout(
+                        &connection,
+                        Duration::from_secs_f64(needed_wait),
+                    )?;
+                    continue;
+                }
                 active_attempt = Some((
                     ds.context.clone(),
                     ds.plan.clone(),
@@ -1374,6 +1712,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     .and_then(|pid| players.get(&pid).copied())
                     .unwrap_or(ds.plan.target);
                 shot_history.push_back(ShotRecord {
+                    seq: ds.local_seq,
                     angle: ds.wire_angle,
                     speed: ds.wire_speed,
                     origin: ds.context.origin,
@@ -1387,7 +1726,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     server_shot_id: None,
                     server_round_id: None,
                 });
-                launch_times.insert(launch_key(ds.wire_angle, ds.wire_speed, ds.context.origin), now_d_inst);
+                launch_times.insert(ds.local_seq, now_d_inst);
                 feedback.record_shot(ds.context.origin, ds.wire_angle, ds.wire_speed);
                 limiter.send(ds_payload.as_bytes(), CRITICAL_RESERVE, false)?;
                 print_launch_telemetry(
@@ -1402,15 +1741,15 @@ pub fn run(options: Options) -> io::Result<()> {
                     traces_seen,
                     ds.choice_reason.as_deref(),
                     ds.selected_wire_miss,
+                    (server_round_id > 0).then_some(server_round_id),
+                    round_epoch,
                 );
                 last_sent_speed = Some(ds.wire_speed);
                 last_shot_sent_at = Some(Instant::now());
                 launch_number += 1;
                 started = true;
+                pending_launch_acks.push_back((ds.wire_angle, ds.wire_speed, now_d_inst));
                 awaiting_launch_ack = true;
-                if hidden_pipeline {
-                    pending_launch_acks.push_back((ds.wire_angle, ds.wire_speed));
-                }
                 shot_started_at = Some(Instant::now());
                 active_shot = Some((ds.plan.angle, ds.plan.speed));
                 pending_context = None;
@@ -1471,7 +1810,9 @@ pub fn run(options: Options) -> io::Result<()> {
 
         let msg = read_server_message(&mut connection, protocol_version)?;
         let is_player_pos = matches!(msg, ServerMessage::PlayerPos { .. });
-        if !is_player_pos {
+        let is_compare_planets =
+            options.compare_real_planets && matches!(&msg, ServerMessage::Planets(_));
+        if !is_player_pos && !is_compare_planets {
             position_changes.clear();
             position_reset_done = false;
         }
@@ -1482,6 +1823,8 @@ pub fn run(options: Options) -> io::Result<()> {
             }
             ServerMessage::PlayerLeave(pid) => {
                 invalidate_player_target(pid, &mut move_generations, &mut in_flight_targets);
+                pending_volley.retain(|v| v.target_pid != Some(pid));
+                peer_last_primary_shot.remove(&pid);
                 if let Some(departed) = players.remove(&pid) {
                     external_shots.player_moved(pid, departed, mono_secs(Instant::now()));
                 }
@@ -1510,6 +1853,9 @@ pub fn run(options: Options) -> io::Result<()> {
                 }
                 if let Some(prev) = previous {
                     if (prev.x - position.x).hypot(prev.y - position.y) > 1.0 {
+                        if Some(player_id) != own_id {
+                            pending_volley.retain(|v| v.target_pid != Some(player_id));
+                        }
                         player_alive_since.insert(player_id, now_p);
                         player_energy_est.insert(player_id, 20.0);
                         if handout_enabled {
@@ -1548,6 +1894,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         incoming_to_enemies.retain(|(_, epid, _, _)| *epid != player_id);
                         if Some(player_id) == own_id {
                             _last_known_energy = 20.0;
+                            energy_stalled_below_10 = None;
                             started = false;
                             active_shot = None;
                             active_attempt = None;
@@ -1556,8 +1903,11 @@ pub fn run(options: Options) -> io::Result<()> {
                             waiting_for_energy = false;
                             energy_retry_at = None;
                             awaiting_launch_ack = false;
+                            pending_launch_acks.clear();
                             intermission_suspected = false;
                             deferred_send = None;
+                            pending_volley.clear();
+                            peer_last_primary_shot.clear();
                             live_own_shots = 0;
                             incoming_to_own.clear();
                             logger.log(&format!(
@@ -1600,6 +1950,8 @@ pub fn run(options: Options) -> io::Result<()> {
                         None
                     };
                     gravity.clear();
+                    comparison_truth_planets.clear();
+                    comparison_truth_fresh = false;
                     last_sent_speed = None;
                     feedback.clear();
                     feedback.clear_recent_shots();
@@ -1616,6 +1968,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     shot_history.clear();
                     awaiting_respawn.clear();
                     pending_launch_acks.clear();
+                    awaiting_launch_ack = false;
                     launch_times.clear();
                     external_shots.clear();
                     external_arcs.clear();
@@ -1630,6 +1983,8 @@ pub fn run(options: Options) -> io::Result<()> {
                     round_epoch += 1;
                     intermission_suspected = false;
                     deferred_send = None;
+                    pending_volley.clear();
+                    peer_last_primary_shot.clear();
                     sim_launches.clear();
                     sim_launch_order.clear();
                     last_shotfin_at = Instant::now();
@@ -1648,6 +2003,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     own_ring_slots = vec![None; 16];
                     own_ring_cursor = 0;
                     _last_known_energy = 20.0;
+                    energy_stalled_below_10 = None;
                     if let Some(before) = before_snap {
                         let after = capture_audit_snapshot(
                             &gravity,
@@ -1801,8 +2157,14 @@ pub fn run(options: Options) -> io::Result<()> {
                 // Reverted v9 servers send no shot_id and emit debris at speed ~3.0 with uninitialized accel.
                 let is_debris = shot_id == Some(0)
                     || (shot_id.is_none() && speed > 0.0 && speed < 4.5);
+                if round_id.is_some_and(|rid| server_round_id > 0 && rid != server_round_id) {
+                    continue;
+                }
                 let now_b_inst = Instant::now();
                 let now_b = mono_secs(now_b_inst);
+                if !is_debris && speed >= 5.0 && Some(player_id) != own_id {
+                    peer_last_primary_shot.insert(player_id, now_b);
+                }
                 let mut flight: Option<Flight> = None;
                 let live_informed_cfg = informed && options.mode != "search";
                 if speed > 0.0 && (!is_debris || live_informed_cfg) {
@@ -1881,19 +2243,28 @@ pub fn run(options: Options) -> io::Result<()> {
                         }
                     }
                     own_ring_cursor = (own_ring_cursor + 1) % 16;
-                    if let Some((ev_ang, ev_spd, _)) = own_ring_slots[own_ring_cursor].take() {
-                        if let Some(ev_idx) = shot_history.iter().position(|r| {
-                            (r.angle - ev_ang).abs() <= 1e-2 && (r.speed - ev_spd).abs() <= 1e-4
-                        }) {
+                    if let Some(evicted_slot) = own_ring_slots[own_ring_cursor].take() {
+                        let ev_idx = if let Some(evicted_id) = evicted_slot.shot_id {
+                            shot_history.iter().position(|record| {
+                                record.server_shot_id == Some(evicted_id)
+                                    && record.server_round_id == evicted_slot.round_id
+                            })
+                        } else {
+                            shot_history.iter().position(|record| {
+                                (record.angle - evicted_slot.angle).abs() <= 1e-2
+                                    && (record.speed - evicted_slot.speed).abs() <= 1e-4
+                            })
+                        };
+                        if let Some(ev_idx) = ev_idx {
                             let evicted = shot_history.remove(ev_idx).unwrap();
-                            launch_times
-                                .remove(&launch_key(evicted.angle, evicted.speed, evicted.origin));
-                            if let Some(pos) = pending_launch_acks.iter().position(|&p| {
-                                (p.0 - evicted.angle).abs() <= 1e-2
-                                    && (p.1 - evicted.speed).abs() <= 1e-4
+                            launch_times.remove(&evicted.seq);
+                            if let Some(pos) = pending_launch_acks.iter().position(|p| {
+                                (p.0 - evicted.angle).abs() <= 1e-6
+                                    && (p.1 - evicted.speed).abs() <= 1e-6
                             }) {
                                 pending_launch_acks.remove(pos);
                             }
+                            awaiting_launch_ack = !pending_launch_acks.is_empty();
                             if let Some(tpid) = evicted.target_pid {
                                 if !shot_history.iter().any(|r| r.target_pid == Some(tpid)) {
                                     in_flight_targets.remove(&tpid);
@@ -1909,8 +2280,23 @@ pub fn run(options: Options) -> io::Result<()> {
                     } else {
                         20.0
                     };
-                    own_ring_slots[own_ring_cursor] = if speed >= 5.0 {
-                        Some((angle, speed, now_b + 2000.0 / sim_hz_est + 5.0))
+                    let ring_shot_id = shot_id.filter(|&id| id > 0);
+                    own_ring_slots[own_ring_cursor] = if is_debris {
+                        Some(OwnRingSlot {
+                            angle,
+                            speed,
+                            expiry: now_b + 120.0 / sim_hz_est + 2.0,
+                            shot_id: ring_shot_id,
+                            round_id,
+                        })
+                    } else if speed >= 5.0 {
+                        Some(OwnRingSlot {
+                            angle,
+                            speed,
+                            expiry: now_b + 2000.0 / sim_hz_est + 5.0,
+                            shot_id: ring_shot_id,
+                            round_id,
+                        })
                     } else {
                         None
                     };
@@ -1932,17 +2318,15 @@ pub fn run(options: Options) -> io::Result<()> {
                     live_own_shots += 1;
                     println!("shot accepted: speed={speed:.1}, angle={angle:.2}°");
                     let _ = io::stdout().flush();
-                    if hidden_pipeline {
-                        if let Some(pos) =
-                            pending_launch_acks.iter().position(|&p| p == (angle, speed))
-                        {
-                            pending_launch_acks.remove(pos);
-                            started = false;
-                            awaiting_launch_ack = false;
-                        }
-                    } else if awaiting_launch_ack {
+                    if let Some(pos) = pending_launch_acks
+                        .iter()
+                        .position(|ack| {
+                            (ack.0 - angle).abs() <= 1e-6 && (ack.1 - speed).abs() <= 1e-6
+                        })
+                    {
+                        pending_launch_acks.remove(pos);
                         started = false;
-                        awaiting_launch_ack = false;
+                        awaiting_launch_ack = !pending_launch_acks.is_empty();
                     }
                 }
                 if let Some(ref f) = flight {
@@ -2024,6 +2408,9 @@ pub fn run(options: Options) -> io::Result<()> {
                     || (shot_id.is_none() && speed > 0.0 && speed < 4.5);
                 let stale_round = round_id
                     .is_some_and(|sr| server_round_id > 0 && sr != server_round_id);
+                if stale_round {
+                    continue;
+                }
                 let now_f_inst = Instant::now();
                 let now_f = mono_secs(now_f_inst);
                 let player_snapshot: Vec<Point> = players.values().copied().collect();
@@ -2081,20 +2468,19 @@ pub fn run(options: Options) -> io::Result<()> {
                         });
                     }
                 }
-                if Some(player_id) == own_id {
-                    for offset in 0..16 {
-                        let slot_idx = (own_ring_cursor + 1 + offset) % 16;
-                        if let Some((sa, ss, _)) = own_ring_slots[slot_idx] {
-                            if (sa - angle).abs() <= 1e-2 && (ss - speed).abs() <= 1e-4 {
-                                own_ring_slots[slot_idx] = None;
-                                break;
-                            }
-                        }
-                    }
+                if !stale_round && Some(player_id) == own_id {
+                    clear_own_ring_slot(
+                        &mut own_ring_slots,
+                        own_ring_cursor,
+                        shot_id.filter(|&id| id > 0),
+                        round_id,
+                        angle,
+                        speed,
+                    );
                 }
                 last_shotfin_at = now_f_inst;
                 intermission_suspected = false;
-                if Some(player_id) == own_id && speed >= 5.0 {
+                if !stale_round && Some(player_id) == own_id && speed >= 5.0 {
                     if live_own_shots > 0 {
                         let matches_current = !(live_informed_cfg && !options.hidden_planner)
                             || if shot_id.is_some() {
@@ -2234,24 +2620,71 @@ pub fn run(options: Options) -> io::Result<()> {
                     }
                 }
                 let hidden_layout = !informed || options.mode == "search";
-                let learned = if !is_debris && !stale_round && !(informed && options.mode != "search") {
+                let learned = if hidden_layout && !stale_round && (!is_debris || path.len() >= 5) {
                     let contact_positions = external_shots.contact_positions(&player_snapshot, now_f);
                     let possible_hit = path.last().is_some_and(|end| {
                         contact_positions
                             .iter()
                             .any(|p| (end.x - p.x).hypot(end.y - p.y) <= 8.0)
                     });
-                    gravity.observe_path(
-                        &path,
-                        &player_snapshot,
-                        Some(angle),
-                        Some(speed),
-                        possible_hit,
-                    )
+                    if is_debris {
+                        gravity.observe_path(
+                            &path[1..],
+                            &player_snapshot,
+                            None,
+                            None,
+                            possible_hit,
+                        )
+                    } else {
+                        gravity.observe_path(
+                            &path,
+                            &player_snapshot,
+                            Some(angle),
+                            Some(speed),
+                            possible_hit,
+                        )
+                    }
                 } else {
                     0
                 };
                 traces_seen += 1;
+                if options.compare_real_planets
+                    && !comparison_truth_planets.is_empty()
+                    && hidden_layout
+                    && (traces_seen.is_multiple_of(10) || traces_seen == 1)
+                {
+                    let regions = gravity.planet_regions_readonly(&[], &[]);
+                    let mut report = compare_planets(&regions, &comparison_truth_planets, 35.0);
+                    report.mean_acc_rel_err = Some(compare_field_acceleration_with_regions(
+                        &gravity,
+                        &regions,
+                        &comparison_truth_planets,
+                    ));
+                    println!("{}", report.summary_line());
+                    if replay_capture {
+                        let mut report_json = report.to_json();
+                        if let JsonValue::Object(ref mut fields) = report_json {
+                            fields.push((
+                                "round_id".to_string(),
+                                (server_round_id > 0).then_some(server_round_id).map_or(
+                                    JsonValue::Null,
+                                    |round| JsonValue::Int(round as i64),
+                                ),
+                            ));
+                            fields.push((
+                                "round_epoch".to_string(),
+                                JsonValue::Int(round_epoch as i64),
+                            ));
+                        }
+                        println!(
+                            "NW_PLANET_COMPARE {}",
+                            report_json.to_compact_string()
+                        );
+                    }
+                    if let Some(ref viz) = visualizer {
+                        viz.update_planet_comparison(&report, &regions);
+                    }
+                }
                 if let Some(ref viz) = visualizer {
                     if traces_seen.is_multiple_of(5) {
                         viz.update_field(&mut gravity, &player_snapshot);
@@ -2313,7 +2746,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     };
                     if let Some(idx) = history_index {
                         let rec = shot_history.remove(idx).unwrap();
-                        launch_times.remove(&launch_key(rec.angle, rec.speed, rec.origin));
+                        launch_times.remove(&rec.seq);
                         matched_target_moved = rec.target_moved;
                         matched_attempt = Some((
                             rec.context,
@@ -2328,7 +2761,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         matched_attempt
                     {
                         let mut is_hit = false;
-                        let mut is_crashed = false;
+                        let mut crash_evidence = None;
                         let mut observed_dist: Option<f64> = None;
                         if let Some(oid) = own_id {
                             let current_target = target_pid.and_then(|pid| players.get(&pid).copied());
@@ -2527,20 +2960,31 @@ pub fn run(options: Options) -> io::Result<()> {
                                         .values()
                                         .all(|p| (end.x - p.x).hypot(end.y - p.y) > 12.0)
                                 {
-                                    is_crashed = true;
                                     last_aimed_target = None;
+                                    crash_evidence = if informed && options.mode != "search" {
+                                        classify_visual_planet_contact(
+                                            end,
+                                            VisualPlanetGeometry::Visible(&planets),
+                                        )
+                                    } else {
+                                        let regions = gravity.planet_regions(&[], &[]);
+                                        classify_visual_planet_contact(
+                                            end,
+                                            VisualPlanetGeometry::Hidden(&regions),
+                                        )
+                                    };
                                 }
                             }
 
                             if let Some(ref viz) = visualizer {
-                                viz.record_shot(
+                                viz.record_shot_with_evidence(
                                     shot_number,
                                     context,
                                     plan,
                                     &path,
                                     observed_dist,
                                     is_hit,
-                                    is_crashed,
+                                    crash_evidence,
                                     None,
                                 );
                             }
@@ -2570,6 +3014,11 @@ pub fn run(options: Options) -> io::Result<()> {
             ServerMessage::OwnEnergy { player_id, energy } => {
                 if Some(player_id) == own_id {
                     _last_known_energy = energy;
+                    energy_stalled_below_10 = update_energy_stall_below_10(
+                        energy_stalled_below_10,
+                        mono_secs(Instant::now()),
+                        energy,
+                    );
                 }
                 if Some(player_id) == own_id
                     && energy_request_pending
@@ -2578,14 +3027,30 @@ pub fn run(options: Options) -> io::Result<()> {
                 {
                     energy_request_pending = false;
                     let now_m = mono_secs(Instant::now());
+                    prune_own_ring_slots(&mut own_ring_slots, now_m);
+                    if round_boundary_pending
+                        || intermission_suspected
+                        || own_ring_slots[(own_ring_cursor + 1) % 16].is_some()
+                    {
+                        waiting_for_energy = true;
+                        energy_retry_at = Some(Instant::now() + Duration::from_secs_f64(0.08));
+                        continue;
+                    }
+                    let stalled_below_10 = energy_stalled_below_10
+                        .is_some_and(|(since, _)| now_m - since >= 2.5);
+                    let enforce_speed_10 = options.min_slingshots == 0
+                        && gravity.paths_seen >= 4
+                        && !stalled_below_10;
+                    let active_peer_exists =
+                        peer_last_primary_shot.values().any(|&t| now_m - t <= 20.0);
                     let live_informed_cfg =
                         informed && options.mode != "search" && !options.hidden_planner;
-                    if live_informed_cfg
-                        && (if hidden_pipeline {
-                            shot_history.len() >= 2 || live_own_shots >= 2
-                        } else {
-                            !shot_history.is_empty() || live_own_shots > 0
-                        } || awaiting_launch_ack)
+                    let at_concurrency_cap = shot_history.len() >= effective_max_shots
+                        || live_own_shots >= effective_max_shots;
+                    if at_concurrency_cap
+                        || awaiting_launch_ack
+                        || (!hidden_pipeline
+                            && (!shot_history.is_empty() || live_own_shots > 0 || started))
                     {
                         waiting_for_energy = false;
                         pending_context = None;
@@ -2624,6 +3089,9 @@ pub fn run(options: Options) -> io::Result<()> {
                         .map(|l| l.player_id)
                         .collect();
                     let live_informed = informed && options.mode != "search";
+                    let use_planets = informed
+                        && options.mode != "search"
+                        && !options.hidden_planner;
                     let mut current_enemies: Vec<(u32, Point)> = players
                         .iter()
                         .filter(|&(&pid, _)| {
@@ -2637,40 +3105,178 @@ pub fn run(options: Options) -> io::Result<()> {
                         .map(|(&pid, &pt)| (pid, pt))
                         .collect();
                     current_enemies.sort_by_key(|(pid, _)| *pid);
-                    let current_enemy_pids: HashSet<u32> =
+                    let mut current_enemy_pids: HashSet<u32> =
                         current_enemies.iter().map(|(pid, _)| *pid).collect();
-                    let blocked_enemy_pts: Vec<Point> = players
+                    let mut blocked_enemy_pts: Vec<Point> = players
                         .iter()
                         .filter(|&(&pid, _)| Some(pid) != own_id && !current_enemy_pids.contains(&pid))
                         .map(|(_, &pt)| pt)
                         .collect();
+                    let (own_assigned, peer_assigned) = if live_informed_cfg
+                        && own_id.is_some()
+                        && !current_enemies.is_empty()
+                    {
+                        let active_now = external_shots.active(now_m);
+                        compute_contender_deconfliction(
+                            own_id.unwrap(),
+                            &players,
+                            &awaiting_respawn,
+                            &current_enemies,
+                            &active_now,
+                            options.min_slingshots,
+                            effective_max_shots,
+                        )
+                    } else {
+                        (HashSet::new(), HashSet::new())
+                    };
+
+                    let planning_started = Instant::now();
+                    let mut dispatched_queued_shot = false;
+                    if use_planets || !handout_first {
+                        while let Some(mut volley_shot) = pending_volley.pop_front() {
+                            let Some(target_pid) = volley_shot.target_pid else {
+                                continue;
+                            };
+                            if use_planets
+                                && !own_assigned.contains(&target_pid)
+                                && peer_assigned.contains(&target_pid)
+                                && (active_peer_exists
+                                    || current_enemies
+                                        .iter()
+                                        .any(|(pid, _)| !peer_assigned.contains(pid)))
+                            {
+                                continue;
+                            }
+                            let generation = move_generations
+                                .get(&target_pid)
+                                .copied()
+                                .unwrap_or(0);
+                            let valid = volley_shot.epoch == round_epoch
+                                && volley_shot.use_planets == use_planets
+                                && own_id.is_some_and(|oid| {
+                                    players.get(&oid) == Some(&volley_shot.origin)
+                                })
+                                && volley_shot.wire_speed <= _last_known_energy
+                                && current_enemy_pids.contains(&target_pid)
+                                && players.contains_key(&target_pid)
+                                && generation == volley_shot.generation
+                                && !awaiting_respawn.contains_key(&target_pid)
+                                && !in_flight_targets
+                                    .get(&target_pid)
+                                    .is_some_and(|lock| lock.0 == generation)
+                                && !(volley_shot.use_planets
+                                    && doomed_by_external.contains(&target_pid))
+                                 && !shot_history.iter().any(|record| {
+                                     record.angle == volley_shot.wire_angle
+                                         && record.speed == volley_shot.wire_speed
+                                         && record.origin == volley_shot.context.origin
+                                 })
+                                && !pending_volley.iter().any(|queued| {
+                                    queued.wire_angle == volley_shot.wire_angle
+                                        && queued.wire_speed == volley_shot.wire_speed
+                                        && queued.origin == volley_shot.context.origin
+                                });
+                            if !valid {
+                                continue;
+                            }
+                            if volley_shot.use_planets
+                                && !live_shot_still_hits_target(
+                                    volley_shot.context.origin,
+                                    volley_shot.wire_angle,
+                                    volley_shot.wire_speed,
+                                    volley_shot.target_pid,
+                                    own_id,
+                                    &planets,
+                                    &players,
+                                )
+                            {
+                                continue;
+                            }
+                            volley_shot.energy = energy;
+                            volley_shot.planning_ms = 0.0;
+                            volley_shot.total_aim_ms =
+                                planning_started.elapsed().as_secs_f64() * 1000.0;
+                            let (speed_text, _) = format_speed_value(volley_shot.wire_speed);
+                            let angle_text = format!("{:.4}", volley_shot.wire_angle);
+                            let payload_len = if last_sent_speed.is_none_or(|prev| {
+                                (volley_shot.wire_speed - prev).abs() > 1e-6
+                            }) {
+                                speed_text.len() + angle_text.len() + 4
+                            } else {
+                                angle_text.len() + 1
+                            };
+                            let remaining_interval = last_shot_sent_at
+                                .map(|prev| {
+                                    min_shot_interval - prev.elapsed().as_secs_f64()
+                                })
+                                .unwrap_or(0.0);
+                            let needed_wait = remaining_interval.max(
+                                limiter.wait_time_for_bytes(payload_len, CRITICAL_RESERVE),
+                            );
+                            if needed_wait > 0.0 {
+                                let became_readable = wait_readable_or_timeout(
+                                    &connection,
+                                    Duration::from_secs_f64(needed_wait),
+                                )?;
+                                deferred_send = Some(volley_shot);
+                                waiting_for_energy = false;
+                                energy_retry_at = None;
+                                if became_readable {
+                                    continue;
+                                }
+                                dispatched_queued_shot = true;
+                                break;
+                            }
+                            deferred_send = Some(volley_shot);
+                            waiting_for_energy = false;
+                            energy_retry_at = None;
+                            dispatched_queued_shot = true;
+                            break;
+                        }
+                    }
+                    if dispatched_queued_shot {
+                        continue;
+                    }
+
+                    if use_planets
+                        && active_peer_exists
+                        && (live_own_shots > 0 || !shot_history.is_empty())
+                    {
+                        let excluded: Vec<(u32, Point)> = current_enemies
+                            .iter()
+                            .copied()
+                            .filter(|(pid, _)| {
+                                peer_assigned.contains(pid) && !own_assigned.contains(pid)
+                            })
+                            .collect();
+                        for (pid, point) in excluded {
+                            current_enemy_pids.remove(&pid);
+                            blocked_enemy_pts.push(point);
+                        }
+                        current_enemies.retain(|(pid, _)| {
+                            !peer_assigned.contains(pid) || own_assigned.contains(pid)
+                        });
+                        if current_enemies.is_empty() {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_retry_at =
+                                Some(Instant::now() + Duration::from_secs_f64(0.08));
+                            continue;
+                        }
+                    }
 
                     if own_id.is_none_or(|oid| !players.contains_key(&oid)) || current_enemies.is_empty() {
                         waiting_for_energy = false;
                         pending_context = None;
                     } else {
                         let own_pt = players[&own_id.unwrap()];
-                        let (own_assigned, peer_assigned) = if live_informed_cfg {
-                            let active_now = external_shots.active(now_m);
-                            let (oa, pa) = compute_contender_deconfliction(
-                                own_id.unwrap(),
-                                &players,
-                                &awaiting_respawn,
-                                &current_enemies,
-                                &active_now,
-                                options.min_slingshots,
-                            );
-                            (oa, pa)
-                        } else {
-                            (None, HashSet::new())
-                        };
                         let enemy_weights: Vec<f64> = current_enemies
                             .iter()
                             .map(|(pid, _)| {
                                 let alive_s =
                                     (now_m - player_alive_since.get(pid).copied().unwrap_or(now_m)).max(0.0);
                                 let est_e = player_energy_est.get(pid).copied().unwrap_or(20.0);
-                                let peer_adj = if own_assigned == Some(*pid) {
+                                let peer_adj = if own_assigned.contains(pid) {
                                     60.0
                                 } else if peer_assigned.contains(pid) {
                                     -60.0
@@ -2692,14 +3298,11 @@ pub fn run(options: Options) -> io::Result<()> {
                     }
 
                     if let Some(ctx) = pending_context.clone() {
-                        let planning_started = Instant::now();
-                        let use_planets = informed
-                            && options.mode != "search"
-                            && !options.hidden_planner;
                         let handout_planning = handout_active(selected_handout_mode, use_planets);
                         let mut engaged = false;
                         let mut obstacles: Vec<(f64, f64, f64)> = Vec::new();
                         let mut plan: Option<ShotPlan> = None;
+                        let mut extra_plans: Vec<ShotPlan> = Vec::new();
 
                         if handout_planning && handout_first {
                             let p_vals: Vec<Point> = players.values().copied().collect();
@@ -2726,7 +3329,14 @@ pub fn run(options: Options) -> io::Result<()> {
                                 energy,
                                 planets: p_tuples,
                             };
-                            plan = empirical_plan(&mut feedback, &ctx, energy, &obstacles, &mut gravity);
+                            plan = empirical_plan(
+                                &mut feedback,
+                                &ctx,
+                                energy,
+                                if enforce_speed_10 { 10.0 } else { 0.0 },
+                                &obstacles,
+                                &mut gravity,
+                            );
                             if plan.is_none() {
                                 plan = reverse_trace_candidates(&reverse_data).into_iter().next();
                             }
@@ -2757,11 +3367,26 @@ pub fn run(options: Options) -> io::Result<()> {
                         let mut alternate_plans: Vec<ShotPlan> = Vec::new();
                         let collect_alternates = hidden_acc;
                         let mut aiming_mode: &'static str;
+                        let volley_budget = effective_max_shots
+                            .saturating_sub(live_own_shots.max(shot_history.len()))
+                            .min(14usize.saturating_sub(live_own_shots));
 
                         if handout_first && plan.is_some() {
                             aiming_mode = "handout";
                         } else if use_planets {
-                            plan = choose_informed_shot(&ctx, &planets, energy, None, &[], None);
+                            let mut volley = choose_informed_multishot(
+                                &ctx,
+                                &planets,
+                                energy,
+                                volley_budget,
+                                None,
+                                &[],
+                                None,
+                            );
+                            if !volley.is_empty() {
+                                plan = Some(volley.remove(0));
+                                extra_plans = volley;
+                            }
                             aiming_mode = "informed";
                         } else {
                             let p_vals: Vec<Point> = players.values().copied().collect();
@@ -2771,6 +3396,7 @@ pub fn run(options: Options) -> io::Result<()> {
                                 &ctx,
                                 energy,
                                 ENERGY_RESERVE,
+                                if enforce_speed_10 { 10.0 } else { 0.0 },
                                 Some(&mut gravity),
                                 &obstacles,
                             );
@@ -2793,6 +3419,9 @@ pub fn run(options: Options) -> io::Result<()> {
                             };
                             let hold_for_engaged = wait_for_engaged_speed
                                 && engaged_key.is_some_and(|ek| {
+                                    if enforce_speed_10 && ek.speed < 10.0 {
+                                        return false;
+                                    }
                                     let best_opt = feedback.best_outcomes().get(&ek);
                                     let cap = if best_opt.is_some_and(|b| !b.shortfall && b.distance <= 12.0) {
                                         22.0
@@ -2826,10 +3455,11 @@ pub fn run(options: Options) -> io::Result<()> {
                                     .collect();
                                 let crashed_angles = feedback.crashed_for_origin(ctx.origin);
                                 let recent_trajs = feedback.recent_trajectories();
-                                plan = choose_hidden_shot(
+                                let mut volley = choose_hidden_multishot(
                                     &ctx,
                                     &mut gravity,
                                     energy,
+                                    volley_budget,
                                     &obstacles,
                                     last_target_pt,
                                     &exhausted,
@@ -2841,6 +3471,13 @@ pub fn run(options: Options) -> io::Result<()> {
                                         None
                                     },
                                 );
+                                if !volley.is_empty() {
+                                    plan = Some(volley.remove(0));
+                                    extra_plans = volley;
+                                }
+                                if let Some(ref viz) = visualizer {
+                                    viz.publish_planner_grid(&gravity);
+                                }
                                 aiming_mode = if plan.as_ref().is_some_and(|p| p.learned_field) {
                                     "learned-field"
                                 } else {
@@ -2874,8 +3511,14 @@ pub fn run(options: Options) -> io::Result<()> {
                                 energy,
                                 planets: p_tuples,
                             };
-                            let mut fallback =
-                                empirical_plan(&mut feedback, &ctx, energy, &obstacles, &mut gravity);
+                            let mut fallback = empirical_plan(
+                                &mut feedback,
+                                &ctx,
+                                energy,
+                                if enforce_speed_10 { 10.0 } else { 0.0 },
+                                &obstacles,
+                                &mut gravity,
+                            );
                             if fallback.is_none() {
                                 fallback = reverse_trace_candidates(&reverse_data).into_iter().next();
                             }
@@ -2912,6 +3555,38 @@ pub fn run(options: Options) -> io::Result<()> {
                             continue;
                         }
 
+                        let mut plan = plan;
+                        if plan.is_none()
+                            && !use_planets
+                            && !handout_planning
+                            && !engaged
+                            && energy < 10.0
+                            && energy_stalled_below_10
+                                .is_some_and(|(since, _)| now_m - since >= 2.5)
+                        {
+                            let stalled_for = energy_stalled_below_10
+                                .map_or(0.0, |(since, _)| now_m - since);
+                            let fallback_speeds = affordable_speed_tiers(energy, ctx.min_slingshots);
+                            if !fallback_speeds.is_empty() {
+                                let crashed = feedback.crashed_for_origin(ctx.origin);
+                                let recent = feedback.recent_trajectories();
+                                plan = Some(exploration_shot(
+                                    &ctx,
+                                    &fallback_speeds,
+                                    &obstacles,
+                                    &HashSet::new(),
+                                    Some(&mut gravity),
+                                    &crashed,
+                                    &recent,
+                                    false,
+                                ));
+                                aiming_mode = "low-energy-fallback";
+                                logger.log(&format!(
+                                    "allowing low-energy hidden fallback after {:.1}s stalled below 10 energy",
+                                    stalled_for
+                                ));
+                            }
+                        }
                         let Some(mut chosen_plan) = plan else {
                             waiting_for_energy = true;
                             energy_retry_at = Some(
@@ -2958,6 +3633,7 @@ pub fn run(options: Options) -> io::Result<()> {
                                 gravity: &mut gravity,
                                 obstacles: obstacles.clone(),
                                 min_slingshots: ctx.min_slingshots,
+                                min_speed: if enforce_speed_10 { 10.0 } else { 0.0 },
                                 observations: wire_obs,
                             };
                             let mut choice = validate_hidden_wire_plan(
@@ -2974,7 +3650,10 @@ pub fn run(options: Options) -> io::Result<()> {
                             }
                             chosen_plan = choice.plan.clone();
                             let mut used_exploration_fallback = false;
-                            if chosen_plan.learned_field && !choice.verified_hit {
+                            if chosen_plan.learned_field
+                                && !choice.verified_hit
+                                && (wire_context.gravity.paths_seen < 6 || obstacles.len() < 4)
+                            {
                                 let exp_speeds =
                                     affordable_speed_tiers(energy, ctx.min_slingshots);
                                 if !exp_speeds.is_empty() {
@@ -3063,6 +3742,21 @@ pub fn run(options: Options) -> io::Result<()> {
                             chosen_plan.speed
                         };
                         let (speed_text, wire_spd) = format_speed_value(raw_spd);
+                        if !wire_spd.is_finite()
+                            || (!use_planets
+                            && ctx.min_slingshots == 0
+                            && enforce_speed_10
+                            && wire_spd < 10.0)
+                        {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_request_pending = false;
+                            energy_retry_at = Some(
+                                Instant::now()
+                                    + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
+                            );
+                            continue;
+                        }
                         let wire_ang = wire_angle_4dp(chosen_plan.angle);
                         let angle_text = format!("{wire_ang:.4}");
                         let mut final_plan = ShotPlan::new(
@@ -3149,7 +3843,6 @@ pub fn run(options: Options) -> io::Result<()> {
                                 r.angle == wire_ang
                                     && r.speed == wire_spd
                                     && r.origin == ctx.origin
-                                    && r.target_pid != target_pid
                             }) {
                                 logger.log("deferring duplicate outstanding shot tuple aimed at a different target");
                                 pending_context = None;
@@ -3162,6 +3855,221 @@ pub fn run(options: Options) -> io::Result<()> {
                             }
                         }
 
+                        let mut queued_pids: HashSet<u32> = pending_volley
+                            .iter()
+                            .filter_map(|queued| queued.target_pid)
+                            .collect();
+                        if let Some(pid) = target_pid {
+                            queued_pids.insert(pid);
+                        }
+                        let mut used_energy = wire_spd
+                            + pending_volley
+                                .iter()
+                                .map(|queued| queued.wire_speed)
+                                .sum::<f64>();
+                        for extra_plan in extra_plans
+                            .into_iter()
+                            .take(volley_budget.saturating_sub(1))
+                        {
+                            if used_energy + extra_plan.speed > energy {
+                                break;
+                            }
+                            let Some(extra_target_pid) = current_enemies
+                                .iter()
+                                .find(|(_, point)| {
+                                    (point.x - extra_plan.target.x)
+                                        .hypot(point.y - extra_plan.target.y)
+                                        <= PLAYER_RADIUS
+                                })
+                                .map(|(pid, _)| *pid)
+                            else {
+                                continue;
+                            };
+                            if use_planets
+                                && active_peer_exists
+                                && peer_assigned.contains(&extra_target_pid)
+                                && !own_assigned.contains(&extra_target_pid)
+                            {
+                                continue;
+                            }
+                            if !current_enemy_pids.contains(&extra_target_pid)
+                                || queued_pids.contains(&extra_target_pid)
+                                || in_flight_targets.get(&extra_target_pid).is_some_and(|lock| {
+                                    lock.0
+                                        == move_generations
+                                            .get(&extra_target_pid)
+                                            .copied()
+                                            .unwrap_or(0)
+                                })
+                                || awaiting_respawn.contains_key(&extra_target_pid)
+                            {
+                                continue;
+                            }
+                            let mut accepted_plan = extra_plan;
+                            let mut extra_wire_angle = wire_angle_4dp(accepted_plan.angle);
+                            let raw_extra_speed = if accepted_plan.speed > 0.0 {
+                                accepted_plan.speed.max(5.0)
+                            } else {
+                                accepted_plan.speed
+                            };
+                            let (_, extra_wire_speed) =
+                                format_speed_value(raw_extra_speed);
+                            if extra_wire_speed <= 0.0
+                                || (!use_planets && enforce_speed_10 && extra_wire_speed < 10.0)
+                                || used_energy + extra_wire_speed > energy
+                            {
+                                break;
+                            }
+                            if use_planets {
+                                let other_pids: Vec<u32> = players
+                                    .keys()
+                                    .copied()
+                                    .filter(|&pid| Some(pid) != own_id)
+                                    .collect();
+                                let other_pts: Vec<Point> =
+                                    other_pids.iter().map(|pid| players[pid]).collect();
+                                let (hit_index, hit_miss, flight_frames) = simulate_live_shot(
+                                    ctx.origin.x,
+                                    ctx.origin.y,
+                                    extra_wire_angle,
+                                    extra_wire_speed,
+                                    &planets,
+                                    &other_pts,
+                                    None,
+                                    None,
+                                );
+                                if hit_index < 0
+                                    || hit_miss > PLAYER_RADIUS
+                                    || other_pids[hit_index as usize] != extra_target_pid
+                                {
+                                    continue;
+                                }
+                                accepted_plan.flight_frames = flight_frames;
+                                accepted_plan.target = players[&extra_target_pid];
+                            } else if accepted_plan.learned_field {
+                                let corrected = feedback.correct(
+                                    &ctx,
+                                    &accepted_plan,
+                                    &obstacles,
+                                    Some(&mut gravity),
+                                );
+                                let mut wire_context = WireValidationContext {
+                                    origin: ctx.origin,
+                                    enemies: ctx.enemies.iter().map(|point| (point.x, point.y)).collect(),
+                                    gravity: &mut gravity,
+                                    obstacles: obstacles.clone(),
+                                    min_slingshots: ctx.min_slingshots,
+                                    min_speed: if enforce_speed_10 { 10.0 } else { 0.0 },
+                                    observations: feedback.matching_observations(
+                                        &ShotKey::for_plan(&ctx, &accepted_plan),
+                                        0.6,
+                                    ),
+                                };
+                                let choice = validate_hidden_wire_plan(
+                                    &accepted_plan,
+                                    &corrected,
+                                    &mut wire_context,
+                                    &[],
+                                );
+                                if !choice.verified_hit {
+                                    continue;
+                                }
+                                accepted_plan = choice.plan;
+                                if (accepted_plan.target.x - players[&extra_target_pid].x)
+                                    .hypot(accepted_plan.target.y - players[&extra_target_pid].y)
+                                    > PLAYER_RADIUS
+                                {
+                                    continue;
+                                }
+                                extra_wire_angle = wire_angle_4dp(accepted_plan.angle);
+                            } else {
+                                let crashed = feedback.crashed_for_origin(ctx.origin).iter().any(
+                                    |&(speed, angle)| {
+                                        (speed - extra_wire_speed).abs() <= 0.6
+                                            && angle_delta_deg(angle, extra_wire_angle).abs() <= 2.5
+                                    },
+                                );
+                                if gravity.paths_seen >= 4 || crashed {
+                                    continue;
+                                }
+                            }
+                            let (_, validated_wire_speed) = format_speed_value(
+                                if accepted_plan.speed > 0.0 {
+                                    accepted_plan.speed.max(5.0)
+                                } else {
+                                    accepted_plan.speed
+                                },
+                            );
+                            if validated_wire_speed <= 0.0
+                                || (!use_planets
+                                    && enforce_speed_10
+                                    && validated_wire_speed < 10.0)
+                                || used_energy + validated_wire_speed > energy
+                            {
+                                break;
+                            }
+                            let extra_wire_speed = validated_wire_speed;
+                            accepted_plan.angle = extra_wire_angle;
+                            accepted_plan.speed = extra_wire_speed;
+                            accepted_plan.target = players[&extra_target_pid];
+                            let mut queued_plan = ShotPlan::new(
+                                extra_wire_angle,
+                                extra_wire_speed,
+                                accepted_plan.learned_field,
+                                accepted_plan.target,
+                            );
+                            queued_plan.slingshots = accepted_plan.slingshots;
+                            queued_plan.flight_frames = accepted_plan.flight_frames;
+                            queued_plan.exact_planets = accepted_plan.exact_planets;
+                            queued_plan.exact_collision_radii =
+                                accepted_plan.exact_collision_radii;
+                            let extra_generation = move_generations
+                                .get(&extra_target_pid)
+                                .copied()
+                                .unwrap_or(0);
+                            if shot_history.iter().any(|record| {
+                                record.angle == extra_wire_angle
+                                    && record.speed == extra_wire_speed
+                                    && record.origin == ctx.origin
+                            }) || pending_volley.iter().any(|queued| {
+                                queued.wire_angle == extra_wire_angle
+                                    && queued.wire_speed == extra_wire_speed
+                                    && queued.origin == ctx.origin
+                            }) {
+                                continue;
+                            }
+                            let local_seq = next_local_shot_seq;
+                            next_local_shot_seq = next_local_shot_seq.wrapping_add(1).max(1);
+                            pending_volley.push_back(DeferredSend {
+                                epoch: round_epoch,
+                                gravity_version: gravity.planet_version,
+                                local_seq,
+                                origin: ctx.origin,
+                                target_pid: Some(extra_target_pid),
+                                generation: extra_generation,
+                                use_planets,
+                                context: ctx.clone(),
+                                plan: queued_plan,
+                                wire_angle: extra_wire_angle,
+                                wire_speed: extra_wire_speed,
+                                aiming_mode: if use_planets {
+                                    "informed"
+                                } else if accepted_plan.learned_field {
+                                    "learned-field"
+                                } else {
+                                    "exploration"
+                                },
+                                planning_ms,
+                                total_aim_ms: planning_started.elapsed().as_secs_f64() * 1000.0,
+                                energy,
+                                obstacles: obstacles.clone(),
+                                choice_reason: Some("multishot_volley".to_string()),
+                                selected_wire_miss: None,
+                            });
+                            queued_pids.insert(extra_target_pid);
+                            used_energy += extra_wire_speed;
+                        }
+
                         let total_aim_ms = planning_started.elapsed().as_secs_f64() * 1000.0;
                         let need_speed =
                             last_sent_speed.is_none_or(|prev| (wire_spd - prev).abs() > 1e-6);
@@ -3171,51 +4079,9 @@ pub fn run(options: Options) -> io::Result<()> {
                             format!("{angle_text}\n")
                         };
                         let payload = payload_text.as_bytes();
-                        let remaining_interval = last_shot_sent_at
-                            .map(|prev| {
-                                min_shot_interval - prev.elapsed().as_secs_f64()
-                            })
-                            .unwrap_or(0.0);
-                        let needed_wait =
-                            remaining_interval.max(limiter.wait_time_for_bytes(payload.len(), CRITICAL_RESERVE));
-                        if needed_wait > 0.0 {
-                            let became_readable =
-                                wait_readable_or_timeout(&connection, Duration::from_secs_f64(needed_wait))?;
-                            if became_readable && !use_planets {
-                                pending_context = None;
-                                energy_request_pending = false;
-                                waiting_for_energy = true;
-                                energy_retry_at = Some(Instant::now());
-                                continue;
-                            }
-                        }
                         let generation = target_pid
                             .and_then(|pid| move_generations.get(&pid).copied())
                             .unwrap_or(0);
-                        if has_pending_data(&connection)? {
-                            deferred_send = Some(DeferredSend {
-                                epoch: round_epoch,
-                                origin: ctx.origin,
-                                target_pid,
-                                generation,
-                                use_planets,
-                                context: ctx,
-                                plan: final_plan,
-                                wire_angle: wire_ang,
-                                wire_speed: wire_spd,
-                                aiming_mode,
-                                planning_ms,
-                                total_aim_ms,
-                                energy,
-                                obstacles,
-                                choice_reason,
-                                selected_wire_miss,
-                            });
-                            pending_context = None;
-                            energy_request_pending = false;
-                            waiting_for_energy = false;
-                            continue;
-                        }
                         if use_planets
                             && own_death_imminent(
                                 mono_secs(Instant::now()),
@@ -3262,6 +4128,109 @@ pub fn run(options: Options) -> io::Result<()> {
                             energy_request_pending = false;
                             energy_retry_at =
                                 Some(Instant::now() + Duration::from_secs_f64(0.04));
+                            continue;
+                        }
+
+                        let now_gate_inst = Instant::now();
+                        let now_gate = mono_secs(now_gate_inst);
+                        prune_own_ring_slots(&mut own_ring_slots, now_gate);
+                        let ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16].is_some();
+                        let stalled_below_10_now = energy_stalled_below_10
+                            .is_some_and(|(since, _)| now_gate - since >= 2.5);
+                        let slow_hidden_plan = !use_planets
+                            && ctx.min_slingshots == 0
+                            && gravity.paths_seen >= 4
+                            && wire_spd < 10.0
+                            && !stalled_below_10_now;
+                        let peer_claim_invalid = if use_planets && target_pid.is_some() {
+                            let active_peer_live = peer_last_primary_shot
+                                .values()
+                                .any(|&shot_at| now_gate - shot_at <= 20.0);
+                            if active_peer_live && (live_own_shots > 0 || !shot_history.is_empty()) {
+                                let enemies: Vec<(u32, Point)> = players
+                                    .iter()
+                                    .filter(|(pid, _)| {
+                                        Some(**pid) != own_id
+                                            && !awaiting_respawn.contains_key(*pid)
+                                    })
+                                    .map(|(&pid, &point)| (pid, point))
+                                    .collect();
+                                let active_flights = external_shots.active(now_gate);
+                                let (own_now, peers_now) = own_id.map_or_else(
+                                    || (HashSet::new(), HashSet::new()),
+                                    |oid| {
+                                        compute_contender_deconfliction(
+                                            oid,
+                                            &players,
+                                            &awaiting_respawn,
+                                            &enemies,
+                                            &active_flights,
+                                            options.min_slingshots,
+                                            effective_max_shots,
+                                        )
+                                    },
+                                );
+                                target_pid.is_some_and(|pid| {
+                                    peers_now.contains(&pid) && !own_now.contains(&pid)
+                                })
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if round_boundary_pending
+                            || intermission_suspected
+                            || ring_guard
+                            || !(_last_known_energy >= wire_spd)
+                            || slow_hidden_plan
+                            || peer_claim_invalid
+                        {
+                            waiting_for_energy = true;
+                            pending_context = None;
+                            energy_request_pending = false;
+                            energy_retry_at = Some(
+                                Instant::now() + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
+                            );
+                            continue;
+                        }
+                        let local_seq = next_local_shot_seq;
+                        next_local_shot_seq = next_local_shot_seq.wrapping_add(1).max(1);
+                        let remaining_interval = last_shot_sent_at
+                            .map(|sent_at| min_shot_interval - sent_at.elapsed().as_secs_f64())
+                            .unwrap_or(0.0);
+                        let needed_wait = remaining_interval
+                            .max(limiter.wait_time_for_bytes(payload.len(), CRITICAL_RESERVE));
+                        if needed_wait > 0.0 || has_pending_data(&connection)? {
+                            deferred_send = Some(DeferredSend {
+                                epoch: round_epoch,
+                                gravity_version: gravity.planet_version,
+                                local_seq,
+                                origin: ctx.origin,
+                                target_pid,
+                                generation,
+                                use_planets,
+                                context: ctx,
+                                plan: final_plan,
+                                wire_angle: wire_ang,
+                                wire_speed: wire_spd,
+                                aiming_mode,
+                                planning_ms,
+                                total_aim_ms,
+                                energy,
+                                obstacles,
+                                choice_reason,
+                                selected_wire_miss,
+                            });
+                            if needed_wait > 0.0 {
+                                let _ = wait_readable_or_timeout(
+                                    &connection,
+                                    Duration::from_secs_f64(needed_wait),
+                                )?;
+                            }
+                            pending_context = None;
+                            energy_request_pending = false;
+                            waiting_for_energy = false;
                             continue;
                         }
 
@@ -3319,6 +4288,7 @@ pub fn run(options: Options) -> io::Result<()> {
                             .and_then(|pid| players.get(&pid).copied())
                             .unwrap_or(final_plan.target);
                         shot_history.push_back(ShotRecord {
+                            seq: local_seq,
                             angle: wire_ang,
                             speed: wire_spd,
                             origin: ctx.origin,
@@ -3332,7 +4302,7 @@ pub fn run(options: Options) -> io::Result<()> {
                             server_shot_id: None,
                             server_round_id: None,
                         });
-                        launch_times.insert(launch_key(wire_ang, wire_spd, ctx.origin), now_send_inst);
+                        launch_times.insert(local_seq, now_send_inst);
                         feedback.record_shot(ctx.origin, wire_ang, wire_spd);
                         limiter.send(payload, CRITICAL_RESERVE, false)?;
                         print_launch_telemetry(
@@ -3347,15 +4317,15 @@ pub fn run(options: Options) -> io::Result<()> {
                             traces_seen,
                             choice_reason.as_deref(),
                             selected_wire_miss,
+                            (server_round_id > 0).then_some(server_round_id),
+                            round_epoch,
                         );
                         last_sent_speed = Some(wire_spd);
                         last_shot_sent_at = Some(Instant::now());
                         launch_number += 1;
                         started = true;
                         awaiting_launch_ack = true;
-                        if hidden_pipeline {
-                            pending_launch_acks.push_back((wire_ang, wire_spd));
-                        }
+                        pending_launch_acks.push_back((wire_ang, wire_spd, now_send_inst));
                         shot_started_at = Some(Instant::now());
                         active_shot = Some((final_plan.angle, final_plan.speed));
                         pending_context = None;
@@ -3378,10 +4348,16 @@ pub fn run(options: Options) -> io::Result<()> {
             }
             ServerMessage::Planets(new_planets) => {
                 let count = new_planets.len();
-                if protocol_version >= 10 && informed && planets != new_planets {
+                if protocol_version >= 10
+                    && informed
+                    && planets != new_planets
+                {
                     round_boundary_pending = true;
                 }
-                if informed && planets != new_planets && protocol_version < 10 {
+                if protocol_version < 10
+                    && informed
+                    && planets != new_planets
+                {
                     let before_snap = if options.audit_resets {
                         Some(capture_audit_snapshot(
                             &gravity,
@@ -3404,10 +4380,12 @@ pub fn run(options: Options) -> io::Result<()> {
                     own_ring_slots = vec![None; 16];
                     own_ring_cursor = 0;
                     _last_known_energy = 20.0;
+                    energy_stalled_below_10 = None;
                     gravity.clear();
                     last_sent_speed = None;
                     feedback.clear();
                     feedback.clear_recent_shots();
+                    compare_announced = false;
                     reported_regions.clear();
                     spawn_points.clear();
                     move_generations.clear();
@@ -3434,6 +4412,8 @@ pub fn run(options: Options) -> io::Result<()> {
                     round_epoch += 1;
                     intermission_suspected = false;
                     deferred_send = None;
+                    pending_volley.clear();
+                    peer_last_primary_shot.clear();
                     sim_launches.clear();
                     sim_launch_order.clear();
                     last_shotfin_at = Instant::now();
@@ -3489,18 +4469,36 @@ pub fn run(options: Options) -> io::Result<()> {
                         planets.len()
                     ));
                 }
-                planets = new_planets;
-                informed = true;
-                if options.hidden_planner {
-                    gravity.seed_known_planets(&planets);
+                if options.compare_real_planets {
+                    comparison_truth_planets = new_planets;
+                    comparison_truth_fresh = true;
+                    if let Some(ref viz) = visualizer {
+                        viz.set_truth_planets(&comparison_truth_planets);
+                    }
+                    if !compare_announced {
+                        println!(
+                            "blind planet comparison active: received {} ground-truth planets for telemetry only (planner remains blind)",
+                            comparison_truth_planets.len()
+                        );
+                        let _ = io::stdout().flush();
+                        compare_announced = true;
+                    }
+                    continue;
+                } else {
+                    planets = new_planets;
+                    informed = true;
+                    if options.hidden_planner {
+                        gravity.seed_known_planets(&planets);
+                    }
                 }
             }
             ServerMessage::RoundId(rid) => {
                 server_round_id = rid;
                 round_epoch += 1;
                 round_boundary_pending = false;
+                compare_announced = false;
                 gravity.clear();
-                if options.hidden_planner && !planets.is_empty() {
+                if options.hidden_planner && !options.compare_real_planets && !planets.is_empty() {
                     gravity.seed_known_planets(&planets);
                 }
                 last_sent_speed = None;
@@ -3544,10 +4542,26 @@ pub fn run(options: Options) -> io::Result<()> {
                 own_ring_slots = vec![None; 16];
                 own_ring_cursor = 0;
                 _last_known_energy = 20.0;
+                energy_stalled_below_10 = None;
                 intermission_suspected = false;
                 deferred_send = None;
+                pending_volley.clear();
+                peer_last_primary_shot.clear();
                 if let Some(ref viz) = visualizer {
                     viz.clear();
+                }
+                if options.compare_real_planets {
+                    if comparison_truth_fresh {
+                        if let Some(ref viz) = visualizer {
+                            viz.set_truth_planets(&comparison_truth_planets);
+                        }
+                        comparison_truth_fresh = false;
+                    } else {
+                        comparison_truth_planets.clear();
+                        if let Some(ref viz) = visualizer {
+                            viz.set_truth_planets(&[]);
+                        }
+                    }
                 }
                 println!("server announced round {server_round_id}; reset learned data");
                 let _ = io::stdout().flush();
@@ -3583,20 +4597,19 @@ pub fn run(options: Options) -> io::Result<()> {
         let now_m_inst = Instant::now();
         let now_m = mono_secs(now_m_inst);
         for slot in &mut own_ring_slots {
-            if let Some((_, _, exp)) = *slot {
-                if exp <= now_m {
-                    *slot = None;
-                }
+            if slot.is_some_and(|entry| entry.expiry <= now_m) {
+                *slot = None;
             }
         }
         let ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16].is_some();
-        let history_guard = shot_history.len() >= 2;
+        let history_guard = shot_history.len() >= effective_max_shots
+            || live_own_shots >= effective_max_shots;
         let live_informed_guard = live_informed_mode
-            && (if hidden_pipeline {
-                shot_history.len() >= 2 || live_own_shots >= 2
+            && ((if hidden_pipeline {
+                history_guard
             } else {
                 !shot_history.is_empty() || live_own_shots > 0
-            } || awaiting_launch_ack);
+            }) || awaiting_launch_ack);
         if own_id.is_none_or(|oid| !players.contains_key(&oid))
             || live_own_shots >= 14
             || ring_guard
@@ -3615,7 +4628,7 @@ pub fn run(options: Options) -> io::Result<()> {
             ordered.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let measured_sim_hz = ordered[ordered.len() / 2].max(10.0);
             for rec in &shot_history {
-                let Some(launched_at) = launch_times.get(&launch_key(rec.angle, rec.speed, rec.origin))
+                let Some(launched_at) = launch_times.get(&rec.seq)
                 else {
                     continue;
                 };
@@ -3631,8 +4644,10 @@ pub fn run(options: Options) -> io::Result<()> {
                     && since_fin > (exp_s * 1.35 + 0.35).max(1.0)
                 {
                     intermission_suspected = true;
+                    peer_last_primary_shot.clear();
                     energy_request_pending = false;
                     waiting_for_energy = false;
+                    pending_volley.clear();
                     logger.log(&format!(
                         "intermission detected (sim_hz={measured_sim_hz:.1}, no shotfin for {since_fin:.1}s); pausing fire"
                     ));
@@ -3645,6 +4660,37 @@ pub fn run(options: Options) -> io::Result<()> {
         }
 
         in_flight_targets.retain(|pid, lock| lock.1 > now_m && players.contains_key(pid));
+        let expired_history: Vec<(u64, Option<u64>, Option<u32>, f64, f64)> = shot_history
+            .iter()
+            .filter(|record| record.safety_expires_at <= now_m)
+            .map(|record| {
+                (
+                    record.seq,
+                    record.server_shot_id,
+                    record.server_round_id,
+                    record.angle,
+                    record.speed,
+                )
+            })
+            .collect();
+        for (seq, shot_id, round_id, angle, speed) in expired_history {
+            launch_times.remove(&seq);
+            clear_own_ring_slot(
+                &mut own_ring_slots,
+                own_ring_cursor,
+                shot_id,
+                round_id,
+                angle,
+                speed,
+            );
+            if let Some(pos) = pending_launch_acks
+                .iter()
+                .position(|ack| (ack.0 - angle).abs() <= 1e-6 && (ack.1 - speed).abs() <= 1e-6)
+            {
+                pending_launch_acks.remove(pos);
+            }
+        }
+        awaiting_launch_ack = !pending_launch_acks.is_empty();
         let before_hist_len = shot_history.len();
         shot_history.retain(|r| r.safety_expires_at > now_m);
         if shot_history.len() < before_hist_len {
@@ -3763,10 +4809,12 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     let mut mode = "auto".to_string();
     let mut name = "NewtonBot".to_string();
     let mut min_slingshots: usize = 0;
+    let mut max_multishot: usize = 4;
     let mut min_shot_interval: Option<f64> = None;
     let mut remote_byte_rate: Option<f64> = None;
     let mut dummy = false;
     let mut hidden_planner = false;
+    let mut compare_real_planets = false;
     let mut animate_name = false;
     let mut name_animation: Option<String> = None;
     let mut name_animation_frames: Option<Vec<String>> = None;
@@ -3786,8 +4834,8 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
             "-h" | "--help" => {
                 println!(
                     "Usage: {program} HOST [--port PORT] [--mode auto|informed|search] [--name NAME]\n\
-                     [--min-slingshots X] [--min-shot-interval S] [--remote-byte-rate B]\n\
-                     [--dummy] [--hidden-planner] [--animate-name] [--name-animation PRESET]\n\
+                     [--min-slingshots X] [--multishot N] [--min-shot-interval S] [--remote-byte-rate B]\n\
+                     [--dummy] [--hidden-planner] [--compare-real-planets] [--animate-name] [--name-animation PRESET]\n\
                      [--name-animation-frames F1|F2] [--name-animation-interval S]\n\
                      [--debug] [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
                      [--threads N] [--audit-resets] [--protocol-version N]"
@@ -3835,6 +4883,18 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                 }
                 min_slingshots = v as usize;
             }
+            "--multishot" => {
+                i += 1;
+                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                    eprintln!("error: --multishot requires an integer in 1..=8");
+                    return Err(2);
+                };
+                if !(1..=8).contains(&v) {
+                    eprintln!("error: --multishot must be between 1 and 8");
+                    return Err(2);
+                }
+                max_multishot = v;
+            }
             "--min-shot-interval" => {
                 i += 1;
                 let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<f64>() else {
@@ -3861,6 +4921,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
             }
             "--dummy" => dummy = true,
             "--hidden-planner" => hidden_planner = true,
+            "--compare-real-planets" => compare_real_planets = true,
             "--animate-name" => animate_name = true,
             "--name-animation" => {
                 i += 1;
@@ -3956,6 +5017,10 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
         eprintln!("error: --name-animation and --name-animation-frames are mutually exclusive");
         return Err(2);
     }
+    if hidden_planner && compare_real_planets {
+        eprintln!("error: --hidden-planner and --compare-real-planets cannot be combined");
+        return Err(2);
+    }
     if animate_name && name_animation_frames.is_some() {
         eprintln!("error: --animate-name and --name-animation-frames are mutually exclusive");
         return Err(2);
@@ -3981,10 +5046,12 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     opts.visualize_port = visualize_port;
     opts.export_viz = export_viz;
     opts.min_slingshots = min_slingshots;
+    opts.max_multishot = max_multishot;
     opts.min_shot_interval = min_shot_interval;
     opts.remote_byte_rate = remote_byte_rate;
     opts.dummy = dummy;
     opts.hidden_planner = hidden_planner;
+    opts.compare_real_planets = compare_real_planets;
     opts.protocol_version = protocol_version;
     opts.threads = threads;
     opts.audit_resets = audit_resets;
@@ -4008,7 +5075,12 @@ pub fn cli_main(audit_default: bool) -> i32 {
 
 #[cfg(test)]
 mod lifecycle_tests {
-    use super::invalidate_player_target;
+    use super::{
+        clear_own_ring_slot, compute_contender_deconfliction, invalidate_player_target,
+        update_energy_stall_below_10, OwnRingSlot,
+    };
+    use crate::flight_tracking::{Flight, ShotSignal};
+    use crate::protocol::Point;
     use std::collections::HashMap;
 
     #[test]
@@ -4024,5 +5096,224 @@ mod lifecycle_tests {
         // Then a same-coordinate return belongs to a new generation without the old lock.
         assert_eq!(generations.get(&player_id), Some(&4));
         assert!(!reservations.contains_key(&player_id));
+    }
+
+    #[test]
+    fn multishot_contender_with_one_flight_keeps_distinct_target_assignment() {
+        let own_id = 1;
+        let players = HashMap::from([
+            (1, Point::new(1500.0, 0.0)),
+            (3, Point::new(470.0, 0.0)),
+        ]);
+        let awaiting_respawn = HashMap::new();
+        let enemies = vec![
+            (2, Point::new(1450.0, 0.0)),
+            (4, Point::new(472.0, 0.0)),
+        ];
+        let active_flights = vec![Flight::new(
+            ShotSignal {
+                shooter: 3,
+                angle: 0.0,
+                speed: 10.0,
+                shot_id: Some(1),
+                round_id: Some(1),
+            },
+            players[&3],
+            1.0,
+        )];
+
+        let (own_assigned, peer_assigned) = compute_contender_deconfliction(
+            own_id,
+            &players,
+            &awaiting_respawn,
+            &enemies,
+            &active_flights,
+            0,
+            4,
+        );
+        assert!(peer_assigned.contains(&4));
+        assert!(!own_assigned.contains(&4));
+        assert!(own_assigned.contains(&2));
+
+        let (own_single_shot, peer_single_shot) = compute_contender_deconfliction(
+            own_id,
+            &players,
+            &awaiting_respawn,
+            &enemies,
+            &active_flights,
+            0,
+            1,
+        );
+        assert!(!peer_single_shot.contains(&4));
+        assert!(own_single_shot.contains(&2));
+    }
+
+    #[test]
+    fn one_enemy_contender_respects_own_shooter_cap() {
+        let own_id = 1;
+        let players = HashMap::from([
+            (1, Point::new(90.0, 0.0)),
+            (3, Point::new(0.0, 0.0)),
+        ]);
+        let enemy = vec![(2, Point::new(100.0, 0.0))];
+        let own_flight = Flight::new(
+            ShotSignal {
+                shooter: own_id,
+                angle: 0.0,
+                speed: 10.0,
+                shot_id: Some(1),
+                round_id: Some(1),
+            },
+            players[&own_id],
+            1.0,
+        );
+
+        let (capped_own, capped_peer) = compute_contender_deconfliction(
+            own_id,
+            &players,
+            &HashMap::new(),
+            &enemy,
+            &[own_flight.clone()],
+            0,
+            1,
+        );
+        assert!(!capped_own.contains(&2));
+        assert!(capped_peer.contains(&2));
+
+        let own_only = HashMap::from([(own_id, players[&own_id])]);
+        let (eligible_own, _) = compute_contender_deconfliction(
+            own_id,
+            &own_only,
+            &HashMap::new(),
+            &enemy,
+            &[own_flight],
+            0,
+            2,
+        );
+        assert!(eligible_own.contains(&2));
+    }
+
+    #[test]
+    fn idle_own_shooter_is_not_starved_by_closer_busy_peer() {
+        let own_id = 1;
+        let players = HashMap::from([
+            (own_id, Point::new(100.0, 0.0)),
+            (3, Point::new(1.0, 0.0)),
+        ]);
+        let enemy = vec![(2, Point::new(0.0, 0.0))];
+        let busy_peer_flight = Flight::new(
+            ShotSignal {
+                shooter: 3,
+                angle: 180.0,
+                speed: 10.0,
+                shot_id: Some(7),
+                round_id: Some(1),
+            },
+            players[&3],
+            1.0,
+        );
+
+        let (own_assigned, peer_assigned) = compute_contender_deconfliction(
+            own_id,
+            &players,
+            &HashMap::new(),
+            &enemy,
+            &[busy_peer_flight],
+            0,
+            2,
+        );
+
+        assert!(own_assigned.contains(&2));
+        assert!(!peer_assigned.contains(&2));
+    }
+
+    #[test]
+    fn slow_recharge_does_not_start_low_energy_stall_timer() {
+        let mut state = None;
+        for step in 0..=30 {
+            let now = step as f64 * 0.1;
+            let energy = 5.0 + step as f64 * 0.015;
+            state = update_energy_stall_below_10(state, now, energy);
+        }
+        let now = 3.0;
+        assert!(!state.is_some_and(|(since, _)| now - since >= 2.5));
+    }
+
+    #[test]
+    fn unchanged_low_energy_starts_stall_timer_after_two_and_a_half_seconds() {
+        let mut state = update_energy_stall_below_10(None, 0.0, 6.0);
+        for step in 1..=10 {
+            state = update_energy_stall_below_10(state, step as f64 * 0.3, 6.0);
+        }
+        assert!(state.is_some_and(|(since, _)| 3.0 - since >= 2.5));
+    }
+
+    #[test]
+    fn v10_ring_clear_uses_shot_and_round_identity_before_tuple_fallback() {
+        let mut slots = vec![None; 4];
+        slots[1] = Some(OwnRingSlot {
+            angle: 25.0,
+            speed: 20.0,
+            expiry: 100.0,
+            shot_id: Some(41),
+            round_id: Some(2),
+        });
+        slots[2] = Some(OwnRingSlot {
+            angle: 25.0,
+            speed: 20.0,
+            expiry: 120.0,
+            shot_id: Some(42),
+            round_id: Some(2),
+        });
+
+        assert!(clear_own_ring_slot(
+            &mut slots,
+            0,
+            Some(41),
+            Some(2),
+            25.0,
+            20.0,
+        ));
+        assert!(slots[1].is_none());
+        assert_eq!(slots[2].unwrap().shot_id, Some(42));
+        assert!(!clear_own_ring_slot(
+            &mut slots,
+            0,
+            Some(41),
+            Some(2),
+            25.0,
+            20.0,
+        ));
+        assert_eq!(slots[2].unwrap().shot_id, Some(42));
+    }
+
+    #[test]
+    fn v9_ring_clear_uses_oldest_matching_tuple_from_cursor() {
+        let mut slots = vec![None; 4];
+        slots[2] = Some(OwnRingSlot {
+            angle: 90.0,
+            speed: 15.0,
+            expiry: 100.0,
+            shot_id: None,
+            round_id: None,
+        });
+        slots[3] = Some(OwnRingSlot {
+            angle: 90.005,
+            speed: 15.00005,
+            expiry: 120.0,
+            shot_id: None,
+            round_id: None,
+        });
+
+        assert!(clear_own_ring_slot(
+            &mut slots,
+            1,
+            None,
+            None,
+            90.0,
+            15.0,
+        ));
+        assert!(slots[2].is_none());
+        assert!(slots[3].is_some());
     }
 }

@@ -227,6 +227,7 @@
       <div id="shot-list"></div>
     </div>
     <div id="tab-gravity" class="tab-content" style="display:none;">
+      <div id="planet-comparison-summary" style="display:none; margin-bottom:16px; padding:8px; border:1px solid #0f766e; border-radius:6px; background:rgba(16,185,129,0.08); font-size:0.78rem;"></div>
       <h3 style="font-size:0.85rem; margin-bottom:8px; color:var(--accent-blue)">Discovered Planets</h3>
       <div id="planet-list" style="margin-bottom:16px;"></div>
       <h3 style="font-size:0.85rem; margin-bottom:8px; color:var(--accent-yellow)">Impact Obstacles</h3>
@@ -244,6 +245,10 @@
       <div class="layer-toggle">
         <span>Discovered Planets (R & M)</span>
         <input type="checkbox" id="layer-planets" checked>
+      </div>
+      <div class="layer-toggle">
+        <label for="layer-truth-planets">Real Planets (Truth)</label>
+        <input type="checkbox" id="layer-truth-planets" checked>
       </div>
       <div class="layer-toggle">
         <span>Impact Surface Contacts</span>
@@ -265,6 +270,10 @@
         <span>Opponent Player Names</span>
         <input type="checkbox" id="layer-names" checked>
       </div>
+      <div class="layer-toggle">
+        <label for="layer-planner-grid">Planner Grid</label>
+        <input type="checkbox" id="layer-planner-grid">
+      </div>
     </div>
   </div>
 </main>
@@ -281,8 +290,11 @@ __STATE_JSON__
     round_id: 1,
     players: [],
     planets: [],
+    truth_planets: [],
+    planet_comparison: null,
     impacts: [],
     gravity_cells: [],
+    planner_grid: null,
     shots: [],
     opponent_shots: [],
     deaths: [],
@@ -303,11 +315,13 @@ __STATE_JSON__
     vectors: true,
     heatmap: true,
     planets: true,
+    truthPlanets: true,
     impacts: true,
     ownShots: true,
     opponentShots: true,
     allShots: true,
     names: true,
+    plannerGrid: false,
   };
 
   function loadEmbeddedState() {
@@ -367,7 +381,7 @@ __STATE_JSON__
       const s = shots[i];
       const card = document.createElement('div');
       card.className = 'shot-card' + (i === currentShotIndex ? ' active' : '');
-      const badge = s.hit ? '<span class="badge-hit">HIT!</span>' : (s.crashed ? '<span class="badge-crash">CRASH</span>' : (s.miss !== null ? `miss ${s.miss.toFixed(1)}` : ''));
+      const badge = s.hit ? '<span class="badge-hit">HIT!</span>' : (s.crash_evidence === 'confirmed' ? '<span class="badge-crash">PLANET HIT</span>' : (s.crash_evidence === 'suspected' || s.crashed ? '<span class="badge-crash">POSSIBLE PLANET</span>' : (s.miss !== null ? `miss ${s.miss.toFixed(1)}` : '')));
       card.innerHTML = `
         <div class="shot-header">
           <span>#${s.index + 1} &bull; ${s.mode}</span>
@@ -402,6 +416,26 @@ __STATE_JSON__
       `;
       pList.appendChild(div);
     });
+
+    const comparisonSummary = document.getElementById('planet-comparison-summary');
+    const comparison = state.planet_comparison;
+    if (comparisonSummary) {
+      if (comparison) {
+        const accError = comparison.mean_acc_rel_err == null
+          ? 'n/a'
+          : `${(comparison.mean_acc_rel_err * 100).toFixed(1)}%`;
+        comparisonSummary.style.display = 'block';
+        comparisonSummary.innerHTML = `
+          <div style="font-weight:700; color:#34d399; margin-bottom:5px">Blind Planet Comparison</div>
+          <div>Matched: ${comparison.matched}/${comparison.true_count} &bull; FP: ${comparison.false_positives}</div>
+          <div>Pos err: ${comparison.mean_pos_err.toFixed(1)}u &bull; Radius err: ${comparison.mean_radius_err.toFixed(1)}u</div>
+          <div>Mass err: ${(comparison.mean_mass_rel_err * 100).toFixed(1)}% &bull; Acc err: ${accError}</div>
+        `;
+      } else {
+        comparisonSummary.style.display = 'none';
+        comparisonSummary.innerHTML = '';
+      }
+    }
 
     // Impacts list
     const iList = document.getElementById('impact-list');
@@ -464,6 +498,159 @@ __STATE_JSON__
     };
   }
 
+  function drawPlannerGrid() {
+    const grid = state.planner_grid;
+    if (!layers.plannerGrid || !grid || typeof grid !== 'object') return;
+
+    const { x, y, step, columns, rows, tiles } = grid;
+    const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value);
+    if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(step) || step <= 0 ||
+        !Number.isSafeInteger(columns) || columns < 1 || columns > 10000 ||
+        !Number.isSafeInteger(rows) || rows < 1 || rows > 10000 ||
+        columns + rows > 10000 || !Array.isArray(tiles) || tiles.length > 10000) return;
+
+    const lastX = x + step * (columns - 1);
+    const lastY = y + step * (rows - 1);
+    if (!Number.isFinite(lastX) || !Number.isFinite(lastY)) return;
+
+    const p0 = worldToScreen(0, 0);
+    const p1 = worldToScreen(ARENA_W, ARENA_H);
+    const transform = viewTransform();
+    const scale = transform.scale;
+    let remainingLines = 10000;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+    ctx.clip();
+
+    // Columns and rows count sample nodes. Draw node-aligned lines only where
+    // both the line coordinate and its span intersect the arena.
+    const minX = Math.max(x, 0);
+    const maxX = Math.min(lastX, ARENA_W);
+    const minY = Math.max(y, 0);
+    const maxY = Math.min(lastY, ARENA_H);
+    if (minX <= maxX && minY <= maxY) {
+      const firstColumn = Math.max(0, Math.ceil((0 - x) / step));
+      const lastColumn = Math.min(columns - 1, Math.floor((ARENA_W - x) / step));
+      const firstRow = Math.max(0, Math.ceil((0 - y) / step));
+      const lastRow = Math.min(rows - 1, Math.floor((ARENA_H - y) / step));
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
+      ctx.lineWidth = Math.max(0.75, scale);
+      ctx.beginPath();
+      for (let column = firstColumn; column <= lastColumn; column++) {
+        const sx = transform.offsetX + (x + column * step) * scale;
+        const sy0 = transform.offsetY + minY * scale;
+        const sy1 = transform.offsetY + maxY * scale;
+        ctx.moveTo(sx, sy0);
+        ctx.lineTo(sx, sy1);
+      }
+      for (let row = firstRow; row <= lastRow; row++) {
+        const sy = transform.offsetY + (y + row * step) * scale;
+        const sx0 = transform.offsetX + minX * scale;
+        const sx1 = transform.offsetX + maxX * scale;
+        ctx.moveTo(sx0, sy);
+        ctx.lineTo(sx1, sy);
+      }
+      ctx.stroke();
+      remainingLines -= (lastColumn - firstColumn + 1) + (lastRow - firstRow + 1);
+    }
+
+    // Draw the supplied tile frames independently from their adaptive samples.
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+    ctx.lineWidth = Math.max(1, scale * 1.5);
+    ctx.beginPath();
+    for (const tile of tiles) {
+      if (!Array.isArray(tile) || tile.length < 5 ||
+          !isFiniteNumber(tile[0]) || !isFiniteNumber(tile[1]) ||
+          !isFiniteNumber(tile[2]) || !isFiniteNumber(tile[3]) ||
+          !isFiniteNumber(tile[4]) || tile[2] <= 0 || tile[3] <= 0) continue;
+      const tileX = tile[0];
+      const tileY = tile[1];
+      const tileSize = tile[2];
+      const tileStep = tile[3];
+      const offset = tile[4];
+      const tileRight = tileX + tileSize;
+      const tileBottom = tileY + tileSize;
+      if (!Number.isFinite(tileRight) || !Number.isFinite(tileBottom) ||
+          tileRight < 0 || tileBottom < 0 || tile[0] > ARENA_W || tile[1] > ARENA_H) continue;
+      const clippedLeft = Math.max(0, tileX);
+      const clippedTop = Math.max(0, tileY);
+      const clippedRight = Math.min(ARENA_W, tileRight);
+      const clippedBottom = Math.min(ARENA_H, tileBottom);
+      const screenLeft = transform.offsetX + clippedLeft * scale;
+      const screenTop = transform.offsetY + clippedTop * scale;
+      const screenRight = transform.offsetX + clippedRight * scale;
+      const screenBottom = transform.offsetY + clippedBottom * scale;
+      ctx.rect(screenLeft, screenTop, screenRight - screenLeft, screenBottom - screenTop);
+    }
+    ctx.stroke();
+
+    // Adaptive sample lines are a separate path from tile borders.
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.52)';
+    ctx.lineWidth = Math.max(0.75, scale);
+    ctx.beginPath();
+    for (const tile of tiles) {
+      if (!Array.isArray(tile) || tile.length < 5 ||
+          !isFiniteNumber(tile[0]) || !isFiniteNumber(tile[1]) ||
+          !isFiniteNumber(tile[2]) || !isFiniteNumber(tile[3]) ||
+          !isFiniteNumber(tile[4]) || tile[2] <= 0 || tile[3] <= 0) continue;
+      const tileX = tile[0];
+      const tileY = tile[1];
+      const tileSize = tile[2];
+      const tileStep = tile[3];
+      const offset = tile[4];
+      const tileRight = tileX + tileSize;
+      const tileBottom = tileY + tileSize;
+      if (!Number.isFinite(tileRight) || !Number.isFinite(tileBottom) ||
+          tileRight < 0 || tileBottom < 0 || tileX > ARENA_W || tileY > ARENA_H) continue;
+      const clippedLeft = Math.max(0, tileX);
+      const clippedTop = Math.max(0, tileY);
+      const clippedRight = Math.min(ARENA_W, tileRight);
+      const clippedBottom = Math.min(ARENA_H, tileBottom);
+      if (remainingLines <= 0) continue;
+      const firstSampleX = tileX + offset;
+      const firstSampleY = tileY + offset;
+      if (!Number.isFinite(firstSampleX) || !Number.isFinite(firstSampleY)) continue;
+      let firstXIndex = Math.max(0, Math.floor((tileX - firstSampleX) / tileStep) + 1);
+      let firstYIndex = Math.max(0, Math.floor((tileY - firstSampleY) / tileStep) + 1);
+      let lastXIndex = Math.ceil((tileRight - firstSampleX) / tileStep) - 1;
+      let lastYIndex = Math.ceil((tileBottom - firstSampleY) / tileStep) - 1;
+      if (![firstXIndex, firstYIndex, lastXIndex, lastYIndex].every(Number.isSafeInteger)) continue;
+      if (firstSampleX + firstXIndex * tileStep <= tileX) firstXIndex++;
+      if (firstSampleY + firstYIndex * tileStep <= tileY) firstYIndex++;
+      if (firstSampleX + firstXIndex * tileStep <= tileX) firstXIndex = lastXIndex + 1;
+      if (firstSampleY + firstYIndex * tileStep <= tileY) firstYIndex = lastYIndex + 1;
+      if (lastXIndex >= firstXIndex && firstSampleX + lastXIndex * tileStep >= tileRight) lastXIndex--;
+      if (lastYIndex >= firstYIndex && firstSampleY + lastYIndex * tileStep >= tileBottom) lastYIndex--;
+      if (lastXIndex >= firstXIndex && firstSampleX + lastXIndex * tileStep >= tileRight) lastXIndex = firstXIndex - 1;
+      if (lastYIndex >= firstYIndex && firstSampleY + lastYIndex * tileStep >= tileBottom) lastYIndex = firstYIndex - 1;
+      const verticalCount = Math.max(0, lastXIndex - firstXIndex + 1);
+      const horizontalCount = Math.max(0, lastYIndex - firstYIndex + 1);
+      if (verticalCount + horizontalCount > remainingLines) continue;
+      remainingLines -= verticalCount + horizontalCount;
+
+      // The offset is measured from the tile's top-left; only interior samples are shown.
+      for (let index = firstXIndex; index <= lastXIndex; index++) {
+        const sampleX = firstSampleX + index * tileStep;
+        if (sampleX >= 0 && sampleX <= ARENA_W) {
+          const sx = transform.offsetX + sampleX * scale;
+          ctx.moveTo(sx, transform.offsetY + clippedTop * scale);
+          ctx.lineTo(sx, transform.offsetY + clippedBottom * scale);
+        }
+      }
+      for (let index = firstYIndex; index <= lastYIndex; index++) {
+        const sampleY = firstSampleY + index * tileStep;
+        if (sampleY >= 0 && sampleY <= ARENA_H) {
+          const sy = transform.offsetY + sampleY * scale;
+          ctx.moveTo(transform.offsetX + clippedLeft * scale, sy);
+          ctx.lineTo(transform.offsetX + clippedRight * scale, sy);
+        }
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function render() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -498,6 +685,9 @@ __STATE_JSON__
       ctx.lineTo(p0.x + aw, sp.y);
       ctx.stroke();
     }
+
+    // 0. Optional planner grid (independent of observed gravity_cells).
+    drawPlannerGrid();
 
     // 1. Gravity Force Heatmap
     if (layers.heatmap && state.gravity_cells && state.gravity_cells.length > 0) {
@@ -584,6 +774,51 @@ __STATE_JSON__
         ctx.textAlign = 'center';
         ctx.fillText(`M=${p.mass.toFixed(0)}`, sp.x, sp.y + sr + 14 * sp.scale);
       });
+    }
+
+    // 3b. Ground-truth planets are a telemetry-only overlay.
+    if (layers.truthPlanets && Array.isArray(state.truth_planets)) {
+      const truth = state.truth_planets;
+      const inferred = state.planet_comparison?.inferred || state.planets || [];
+      const matchedPairs = state.planet_comparison?.matches || [];
+      ctx.save();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.88)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([2, 4]);
+      ctx.beginPath();
+      matchedPairs.forEach(match => {
+        const ip = inferred[match.inferred_index];
+        const tp = truth[match.truth_index];
+        if (!ip || !tp || Math.hypot(ip.x - tp.x, ip.y - tp.y) > 35) return;
+        const a = worldToScreen(ip.x, ip.y);
+        const b = worldToScreen(tp.x, tp.y);
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([5, 4]);
+      truth.forEach(p => {
+        const sp = worldToScreen(p.x, p.y);
+        const radius = Math.max(1.5, p.radius * sp.scale);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.08)';
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(167, 243, 208, 0.75)';
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, Math.max(1, 2 * sp.scale), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = `${Math.max(9, 10 * sp.scale)}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(`T M=${Number(p.mass).toFixed(0)}`, sp.x, sp.y - radius - 4 * sp.scale);
+        ctx.setLineDash([5, 4]);
+      });
+      ctx.restore();
     }
 
     // 4. Impact Surface Contacts
@@ -822,11 +1057,13 @@ __STATE_JSON__
   document.getElementById('layer-vectors').onchange = e => { layers.vectors = e.target.checked; render(); };
   document.getElementById('layer-heatmap').onchange = e => { layers.heatmap = e.target.checked; render(); };
   document.getElementById('layer-planets').onchange = e => { layers.planets = e.target.checked; render(); };
+  document.getElementById('layer-truth-planets').onchange = e => { layers.truthPlanets = e.target.checked; render(); };
   document.getElementById('layer-impacts').onchange = e => { layers.impacts = e.target.checked; render(); };
   document.getElementById('layer-own-shots').onchange = e => { layers.ownShots = e.target.checked; render(); };
   document.getElementById('layer-opponent-shots').onchange = e => { layers.opponentShots = e.target.checked; render(); };
   document.getElementById('layer-all-shots').onchange = e => { layers.allShots = e.target.checked; render(); };
   document.getElementById('layer-names').onchange = e => { layers.names = e.target.checked; render(); };
+  document.getElementById('layer-planner-grid').onchange = e => { layers.plannerGrid = e.target.checked; render(); };
 
   // Init
   loadEmbeddedState();

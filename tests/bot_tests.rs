@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,9 +30,10 @@ use newtonwars_bot::protocol::{
     ServerConfig, ServerMessage, BATTLEFIELD_H, BATTLEFIELD_W, PLAYER_RADIUS, PROTOCOL_VERSION,
 };
 use newtonwars_bot::strategy::{
-    choose_hidden_shot, choose_informed_shot, count_path_slingshots, eval_hidden_batch_par,
-    eval_informed_batch_par, known_trajectory_score, simulate_live_shot, sync_hidden_grid,
-    AimContext, ShotPlan, ShotTrajectory,
+    choose_hidden_shot, choose_informed_multishot, choose_informed_shot, count_path_slingshots,
+    eval_hidden_batch_par, eval_informed_batch_par,
+    known_trajectory_score, simulate_live_shot, sync_hidden_grid, AimContext, ShotPlan,
+    ShotTrajectory,
 };
 use newtonwars_bot::thread_pool::{global_pool, ThreadPool};
 use newtonwars_bot::trajectory_fit::{fit_planets_to_trajectories, PlanetFit, TrajectoryObservation};
@@ -149,7 +151,10 @@ fn read_energy_poll(reader: &mut impl BufRead) {
 }
 
 fn read_wire_launch(reader: &mut impl BufRead) -> (f64, f64) {
-    let mut speed = 10.0;
+    read_wire_launch_with_speed(reader, 10.0)
+}
+
+fn read_wire_launch_with_speed(reader: &mut impl BufRead, mut speed: f64) -> (f64, f64) {
     let mut line = String::new();
     loop {
         line.clear();
@@ -673,7 +678,7 @@ fn aim_feedback_hidden_wire_and_handout() {
     let outcome = fb.observe(&ctx, &plan, &miss_path, &[]).unwrap();
     assert!((outcome.distance - dist).abs() < 1e-6);
     assert_eq!(fb.engaged_key(&ctx), Some(key));
-    let (eng_plan, wait) = fb.engagement_plan(&ctx, 30.0, 0.0, None, &[]);
+    let (eng_plan, wait) = fb.engagement_plan(&ctx, 30.0, 0.0, 0.0, None, &[]);
     assert!(!wait);
     let corrected = eng_plan.unwrap();
     assert!(corrected.angle != plan.angle);
@@ -690,6 +695,7 @@ fn aim_feedback_hidden_wire_and_handout() {
         gravity: &mut g,
         obstacles: vec![],
         min_slingshots: 0,
+        min_speed: 0.0,
         observations: obs_list,
     };
     let mut orig_exact = ShotPlan::new(0.0, 20.0, false, target);
@@ -712,6 +718,7 @@ fn aim_feedback_hidden_wire_and_handout() {
         gravity: &mut g,
         obstacles: vec![],
         min_slingshots: 1,
+        min_speed: 0.0,
         observations: vec![],
     };
     assert!(!constrained_hidden_shot_safe(&ShotPlan::new(0.0, 20.0, true, target), &mut cwctx));
@@ -755,6 +762,7 @@ fn bot_matching_shot_and_animations() {
     let ctx = AimContext::new(origin, vec![target], 4, 0);
     let plan = ShotPlan::new(12.3456, 20.0, false, target);
     let rec = ShotRecord {
+        seq: 1,
         angle: 12.3456,
         speed: 20.0,
         origin,
@@ -1153,6 +1161,102 @@ fn live_tcp_v10_acknowledged_overlap_reserves_target_life() {
 }
 
 #[test]
+fn live_tcp_planet_comparison_keeps_planner_blind() {
+    fn first_launch_with_truth_planets(planets: Vec<Planet>) -> (f64, String) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            peer.write_all(b"Welcome> ").unwrap();
+            peer.flush().unwrap();
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "n BlindCompare\n");
+            peer.write_all(b"Ready> ").unwrap();
+            peer.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "b 10\n");
+
+            peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+            peer.write_all(&pack_planets_v10(&planets)).unwrap();
+            // Planets deliberately precede the initial RoundId, matching the v10 server.
+            peer.write_all(&pack_msg(12, 0, &1u32.to_le_bytes())).unwrap();
+            peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+            peer.write_all(&pack_pos(2, 400.0, 200.0)).unwrap();
+            peer.flush().unwrap();
+
+            read_energy_poll(&mut reader);
+            peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes())).unwrap();
+            peer.flush().unwrap();
+            let (angle, speed) = read_wire_launch(&mut reader);
+            peer.write_all(&pack_shot_begin_v10(1, angle, speed, 765))
+                .unwrap();
+            peer.write_all(&pack_shot_fin_v10(1, angle, speed, 765))
+                .unwrap();
+            peer.flush().unwrap();
+            read_energy_poll(&mut reader);
+            peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes()))
+                .unwrap();
+            peer.flush().unwrap();
+            let _ = read_wire_launch(&mut reader);
+            drop(reader);
+            drop(peer);
+            angle
+        });
+
+        let output = Command::new(env!("CARGO_BIN_EXE_newtonwars_bot"))
+            .args([
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--name",
+                "BlindCompare",
+                "--mode",
+                "search",
+                "--compare-real-planets",
+                "--protocol-version",
+                "10",
+                "--threads",
+                "2",
+            ])
+            .env("NW_REPLAY_CAPTURE", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let angle = server.join().unwrap();
+        (angle, String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    let (secret_angle, secret_output) = first_launch_with_truth_planets(vec![Planet::new(
+        220.0, 200.0, 35.0, 4287.5,
+    )]);
+    let (empty_angle, empty_output) = first_launch_with_truth_planets(Vec::new());
+
+    assert!(secret_output.contains("blind planet comparison active"));
+    assert!(!secret_output.contains("aiming with informed"));
+    assert!(!empty_output.contains("aiming with informed"));
+    assert!(secret_output.matches("NW_LAUNCH ").count() >= 2);
+    let launch = secret_output
+        .lines()
+        .find_map(|line| line.strip_prefix("NW_LAUNCH "))
+        .and_then(|line| JsonValue::parse(line).ok())
+        .expect("launch telemetry from the comparison run");
+    assert_eq!(
+        launch
+            .get("gravity_planets")
+            .and_then(JsonValue::as_array)
+            .map(|planets| planets.is_empty()),
+        Some(true)
+    );
+    assert!(angle_delta_deg(secret_angle, 0.0).abs() < 2.0);
+    assert!(angle_delta_deg(secret_angle, empty_angle).abs() < 1e-4);
+}
+
+#[test]
 fn live_tcp_v10_pipeline_opt_out_waits_for_shot_finish() {
     let _env_guard = PIPELINE_ENV_LOCK.lock().unwrap();
     let previous = std::env::var_os("NW_HIDDEN_PIPELINE");
@@ -1303,13 +1407,14 @@ fn live_tcp_v10_idle_peer_assignments_do_not_block_two_own_launches() {
         peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes()))
             .unwrap();
         peer.flush().unwrap();
-        let first = read_launch_or_timeout(&mut peer, &mut reader, Duration::from_secs(3));
+        // The first informed shot now completes its full-quality speed sweep.
+        let first = read_launch_or_timeout(&mut peer, &mut reader, Duration::from_secs(8));
         if let Some((angle, speed)) = first {
             peer.write_all(&pack_shot_begin_v10(1, angle, speed, 811))
                 .unwrap();
             peer.flush().unwrap();
         }
-        let second = read_launch_or_timeout(&mut peer, &mut reader, Duration::from_secs(3));
+        let second = read_launch_or_timeout(&mut peer, &mut reader, Duration::from_secs(8));
         (first, second)
     });
 
@@ -1331,4 +1436,155 @@ fn live_tcp_v10_idle_peer_assignments_do_not_block_two_own_launches() {
         second.is_some(),
         "idle peer assignments vetoed the next launch"
     );
+}
+
+#[test]
+fn multishot_informed_plans_distinct_targets_within_energy() {
+    let origin = Point::new(100.0, 200.0);
+    let enemies = vec![
+        Point::new(470.0, 200.0),
+        Point::new(100.0, 610.0),
+        Point::new(430.0, 500.0),
+        Point::new(360.0, 80.0),
+    ];
+    let context = AimContext::new(origin, enemies, 0, 0);
+    let plans = choose_informed_multishot(&context, &[], 80.0, 4, None, &[], None);
+    assert!((3..=4).contains(&plans.len()), "planned {} shots", plans.len());
+    assert!(plans.iter().map(|plan| plan.speed).sum::<f64>() <= 80.0);
+    let mut targets = Vec::new();
+    for plan in &plans {
+        let (hit_index, miss, _) = simulate_live_shot(
+            origin.x,
+            origin.y,
+            wire_angle_4dp(plan.angle),
+            plan.speed,
+            &[],
+            &context.enemies,
+            None,
+            None,
+        );
+        assert!(hit_index >= 0 && miss <= PLAYER_RADIUS + 0.1);
+        let target = context.enemies[hit_index as usize];
+        assert!(
+            targets
+                .iter()
+                .all(|prior: &Point| (prior.x - target.x).hypot(prior.y - target.y) > PLAYER_RADIUS),
+            "duplicate target {:?}",
+            target
+        );
+        targets.push(target);
+    }
+
+    let slingshot_context = AimContext::new(origin, context.enemies.clone(), 0, 1);
+    let slingshot_plans =
+        choose_informed_multishot(&slingshot_context, &[], 80.0, 4, None, &[], None);
+    assert!(slingshot_plans.len() <= 1);
+}
+
+#[test]
+fn live_tcp_v10_multishot_fires_three_distinct_targets_before_first_finish() {
+    let _env_guard = PIPELINE_ENV_LOCK.lock().unwrap();
+    let previous = std::env::var_os("NW_HIDDEN_PIPELINE");
+    std::env::set_var("NW_HIDDEN_PIPELINE", "1");
+
+    fn run_volley(move_second_enemy: bool) -> Vec<(f64, f64)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+            peer.write_all(b"Welcome> ").unwrap();
+            peer.flush().unwrap();
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "n MultiVolley\n");
+            peer.write_all(b"Ready> ").unwrap();
+            peer.flush().unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "b 10\n");
+
+            peer.write_all(&pack_msg(1, 1, &[])).unwrap();
+            peer.write_all(&pack_planets_v10(&[])).unwrap();
+            peer.write_all(&pack_msg(12, 0, &1u32.to_le_bytes())).unwrap();
+            peer.write_all(&pack_pos(1, 100.0, 200.0)).unwrap();
+            peer.write_all(&pack_pos(2, 470.0, 200.0)).unwrap();
+            peer.write_all(&pack_pos(3, 100.0, 610.0)).unwrap();
+            peer.write_all(&pack_pos(4, 430.0, 500.0)).unwrap();
+            peer.write_all(&pack_pos(5, 360.0, 80.0)).unwrap();
+            peer.flush().unwrap();
+
+            let limit = if move_second_enemy { 2 } else { 3 };
+            let mut launches = Vec::with_capacity(limit);
+            let mut server_energy: f64 = 80.0;
+            let mut last_wire_speed = 10.0;
+            let mut acknowledged = 0u64;
+            for index in 0..limit {
+                read_energy_poll(&mut reader);
+                peer.write_all(&pack_msg(8, 1, &server_energy.to_le_bytes()))
+                    .unwrap();
+                peer.flush().unwrap();
+                let (angle, speed) =
+                    read_wire_launch_with_speed(&mut reader, last_wire_speed);
+                launches.push((angle, speed));
+                last_wire_speed = speed;
+                server_energy -= speed;
+                acknowledged += 1;
+                peer.write_all(&pack_shot_begin_v10(1, angle, speed, 900 + acknowledged))
+                    .unwrap();
+                peer.flush().unwrap();
+
+                if move_second_enemy && index == 0 {
+                    // Move player #3 after ShotBegin #1 and before the next u\n response.
+                    peer.write_all(&pack_pos(3, 1450.0, 850.0)).unwrap();
+                    peer.flush().unwrap();
+                }
+            }
+            // Deliberately send no ShotFin before all asserted launches are received.
+            (launches, acknowledged)
+        });
+
+        let mut options = Options::new("127.0.0.1", port, "auto", "MultiVolley");
+        options.protocol_version = 10;
+        options.max_multishot = 4;
+        options.threads = Some(2);
+        let _ = run(options);
+        let (launches, acknowledgements) = server.join().unwrap();
+        assert_eq!(acknowledgements, launches.len() as u64);
+        launches
+    }
+
+    let volleys = run_volley(false);
+    assert_eq!(volleys.len(), 3, "only {} launches before finish", volleys.len());
+    assert!(volleys.windows(2).all(|pair| {
+        angle_delta_deg(pair[0].0, pair[1].0).abs() > 1.0
+    }));
+
+    let moved_enemy_volley = run_volley(true);
+    assert_eq!(moved_enemy_volley.len(), 2);
+    let old_enemy_three_angle = (200.0_f64 - 610.0)
+        .atan2(100.0_f64 - 100.0)
+        .to_degrees()
+        .rem_euclid(360.0);
+    assert!(
+        angle_delta_deg(moved_enemy_volley[1].0, old_enemy_three_angle).abs() > 5.0,
+        "stale queued shot fired at enemy #3's old coordinate: {:?}",
+        moved_enemy_volley[1]
+    );
+    let current_bearings = [
+        (470.0_f64 - 100.0, 200.0_f64 - 200.0),
+        (1450.0_f64 - 100.0, 850.0_f64 - 200.0),
+        (430.0_f64 - 100.0, 500.0_f64 - 200.0),
+        (360.0_f64 - 100.0, 80.0_f64 - 200.0),
+    ];
+    assert!(current_bearings.iter().any(|&(dx, dy)| {
+        let bearing = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
+        angle_delta_deg(moved_enemy_volley[1].0, bearing).abs() <= 5.0
+    }));
+
+    match previous {
+        Some(value) => std::env::set_var("NW_HIDDEN_PIPELINE", value),
+        None => std::env::remove_var("NW_HIDDEN_PIPELINE"),
+    }
 }

@@ -49,6 +49,7 @@ pub struct WireValidationContext<'a> {
     pub gravity: &'a mut GravityField,
     pub obstacles: Vec<(f64, f64, f64)>,
     pub min_slingshots: usize,
+    pub min_speed: f64,
     pub observations: Vec<ShotOutcome>,
 }
 
@@ -119,6 +120,24 @@ fn is_valid_wire_inputs(angle: f64, speed: f64, target: Point, flight_frames: f6
         && flight_frames.is_finite()
 }
 
+fn dynamic_wire_margin(min_slingshots: usize, gravity: &mut GravityField) -> f64 {
+    if min_slingshots > 0 {
+        return 2.0;
+    }
+    let high_support = gravity
+        .planet_regions(&[], &[])
+        .iter()
+        .filter(|region| region.hits >= 2)
+        .count();
+    if high_support < 12 {
+        9.5
+    } else if high_support < 20 {
+        6.5
+    } else {
+        3.5
+    }
+}
+
 fn evaluate_wire_plan(
     plan: &ShotPlan,
     context: &mut WireValidationContext<'_>,
@@ -162,7 +181,7 @@ fn evaluate_wire_plan(
         };
     }
 
-    let wire_margin = if context.min_slingshots > 0 { 2.0 } else { 4.0 };
+    let wire_margin = dynamic_wire_margin(context.min_slingshots, context.gravity);
     let obstacle_data: Vec<(f64, f64, f64, f64)> = context
         .obstacles
         .iter()
@@ -216,7 +235,7 @@ fn evaluate_plan_batch(
             && is_valid_wire_inputs(wire_angle(p.angle), p.speed, p.target, p.flight_frames)
     });
     if all_hidden_valid && plans.len() > 1 {
-        let wire_margin = if context.min_slingshots > 0 { 2.0 } else { 4.0 };
+        let wire_margin = dynamic_wire_margin(context.min_slingshots, context.gravity);
         let obstacle_data: Vec<(f64, f64, f64, f64)> = context
             .obstacles
             .iter()
@@ -547,9 +566,12 @@ pub fn retry_hidden_route(
 
     let mut speeds = Vec::with_capacity(3);
     for s in [original.speed, original.speed * 0.8, original.speed * 0.6] {
-        if !speeds.contains(&s) {
+        if s >= context.min_speed && !speeds.contains(&s) {
             speeds.push(s);
         }
+    }
+    if speeds.is_empty() {
+        return None;
     }
 
     let origin_x = context.origin.x;
@@ -581,11 +603,12 @@ pub fn retry_hidden_route(
         }
     }
 
+    let wire_margin = dynamic_wire_margin(context.min_slingshots, context.gravity);
     let obstacle_data: Vec<(f64, f64, f64, f64)> = context
         .obstacles
         .iter()
         .map(|&(x, y, raw_r)| {
-            let r = raw_r + 4.0;
+            let r = raw_r + wire_margin;
             (x, y, r, r * r)
         })
         .collect();

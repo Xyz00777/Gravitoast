@@ -9,7 +9,9 @@ static NEXT_GRAVITY_FIELD_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::protocol::{Point, Planet, BATTLEFIELD_H, BATTLEFIELD_W};
 use crate::thread_pool::global_pool;
-use crate::trajectory_fit::{fit_planets_to_trajectories, PlanetFit, TrajectoryObservation};
+use crate::trajectory_fit::{
+    fit_planets_with_contacts, holdout_accepts_planets, PlanetFit, TrajectoryObservation,
+};
 
 pub const CELL_SIZE: f64 = 100.0;
 pub const VOTE_BIN_SIZE: f64 = 60.0;
@@ -69,6 +71,61 @@ fn hidden_accuracy_enabled() -> bool {
     std::env::var("NW_HIDDEN_ACCURACY").ok().as_deref() != Some("0")
 }
 
+fn trajectory_focus_and_curvature(observation: &TrajectoryObservation) -> (Point, f64) {
+    let path = &observation.path;
+    if path.len() < 3 {
+        return (
+            path.get(path.len() / 2).copied().unwrap_or(Point::new(0.0, 0.0)),
+            0.0,
+        );
+    }
+    let mut focus = path[path.len() / 2];
+    let mut max_curvature = 0.0f64;
+    for i in 1..(path.len() - 1) {
+        let curvature = (path[i - 1].x - 2.0 * path[i].x + path[i + 1].x)
+            .hypot(path[i - 1].y - 2.0 * path[i].y + path[i + 1].y);
+        if curvature > max_curvature {
+            max_curvature = curvature;
+            focus = path[i];
+        }
+    }
+    (focus, max_curvature)
+}
+
+fn retain_diverse_trajectory_observations(observations: &mut Vec<TrajectoryObservation>) {
+    const MAX_OBSERVATIONS: usize = 48;
+    if observations.len() <= MAX_OBSERVATIONS {
+        return;
+    }
+    let metrics: Vec<(Point, f64)> = observations
+        .iter()
+        .map(trajectory_focus_and_curvature)
+        .collect();
+    let max_curvature = metrics
+        .iter()
+        .map(|(_, curvature)| *curvature)
+        .fold(0.0f64, f64::max)
+        .max(1e-9);
+    let mut drop_index = 0usize;
+    let mut lowest_priority = f64::INFINITY;
+    for (idx, (focus, curvature)) in metrics.iter().enumerate() {
+        let nearest = metrics
+            .iter()
+            .enumerate()
+            .filter(|(other_idx, _)| *other_idx != idx)
+            .map(|(_, (other, _))| (focus.x - other.x).hypot(focus.y - other.y))
+            .fold(f64::INFINITY, f64::min);
+        let spatial_diversity = (nearest / 500.0).min(1.0);
+        let curve_priority = (*curvature / max_curvature).sqrt();
+        let priority = 0.55 * curve_priority + 0.45 * spatial_diversity;
+        if priority < lowest_priority {
+            lowest_priority = priority;
+            drop_index = idx;
+        }
+    }
+    observations.remove(drop_index);
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanetRegion {
     pub x: f64,
@@ -109,6 +166,7 @@ pub struct AccelerationCell {
     pub center_y: f64,
     pub cached_consistency: f64,
     pub raw: Vec<(f64, f64, f64, f64)>,
+    pub raw_path_ids: Vec<usize>,
 }
 
 impl Default for AccelerationCell {
@@ -127,26 +185,30 @@ impl Default for AccelerationCell {
             center_y: 0.0,
             cached_consistency: 1.0,
             raw: Vec::new(),
+            raw_path_ids: Vec::new(),
         }
     }
 }
 
 impl AccelerationCell {
-    pub fn add(&mut self, position: Point, acceleration: Point) {
+    pub fn add(&mut self, position: Point, acceleration: Point, path_id: usize) {
         self.count += 1;
         if self.raw.len() < RAW_SAMPLES_PER_CELL {
             self.raw.push((position.x, position.y, acceleration.x, acceleration.y));
+            self.raw_path_ids.push(path_id);
         } else {
             let idx = self.count % RAW_SAMPLES_PER_CELL;
             let new_sq = acceleration.x * acceleration.x + acceleration.y * acceleration.y;
             let old = self.raw[idx];
             if new_sq >= old.2 * old.2 + old.3 * old.3 || new_sq >= 0.04 {
                 self.raw[idx] = (position.x, position.y, acceleration.x, acceleration.y);
+                self.raw_path_ids[idx] = path_id;
             } else {
                 let alt = (self.count * 7 + 3) % RAW_SAMPLES_PER_CELL;
                 let aold = self.raw[alt];
                 if aold.2 * aold.2 + aold.3 * aold.3 < 0.04 {
                     self.raw[alt] = (position.x, position.y, acceleration.x, acceleration.y);
+                    self.raw_path_ids[alt] = path_id;
                 }
             }
         }
@@ -199,6 +261,14 @@ pub struct GravityField {
     trajectory_observations: Vec<TrajectoryObservation>,
 }
 
+pub struct ReadonlyFieldEvaluator<'a> {
+    field: &'a GravityField,
+    planets: Vec<(f64, f64, f64, f64)>,
+    local_cells: HashMap<(i32, i32), (f64, f64, f64)>,
+    local_residuals: HashMap<(i32, i32), (f64, f64, f64)>,
+    local_accel: HashMap<(i32, i32), (f64, f64, f64)>,
+}
+
 impl Default for GravityField {
     fn default() -> Self {
         Self::new()
@@ -238,6 +308,66 @@ impl GravityField {
         &self.trajectory_observations
     }
 
+    pub fn readonly_evaluator(&self) -> ReadonlyFieldEvaluator<'_> {
+        ReadonlyFieldEvaluator::new(self, self.planet_tuple_readonly())
+    }
+
+    pub fn readonly_evaluator_with_regions(
+        &self,
+        regions: &[PlanetRegion],
+    ) -> ReadonlyFieldEvaluator<'_> {
+        ReadonlyFieldEvaluator::new(self, planet_tuple_from_regions(regions))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn residual_cache_sizes(&self) -> (usize, usize) {
+        (self.residual_cache.len(), self.residual_cells.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readonly_cache_state(&self) -> (usize, usize, usize, bool, bool) {
+        (
+            self.acceleration_cache.len(),
+            self.residual_cache.len(),
+            self.residual_cells.len(),
+            self.cached_planets.is_some(),
+            self.cached_planet_tuple.is_some(),
+        )
+    }
+
+    pub(crate) fn adaptive_residual_samples(
+        &mut self,
+    ) -> Vec<crate::adaptive_gravity::Observation> {
+        let planets = self.planet_tuple();
+        let mut observations = Vec::new();
+        for cell in self.cells.values() {
+            for (raw, &path_id) in cell.raw.iter().zip(&cell.raw_path_ids) {
+                if path_id == usize::MAX {
+                    continue;
+                }
+                let (x, y, observed_x, observed_y) = *raw;
+                let mut fixed_x = 0.0;
+                let mut fixed_y = 0.0;
+                for &(px, py, radius_sq, mass) in &planets {
+                    let dx = px - x;
+                    let dy = py - y;
+                    let distance_sq = (dx * dx + dy * dy).max(radius_sq).max(1e-6);
+                    let factor = mass / (distance_sq * distance_sq.sqrt());
+                    fixed_x += dx * factor;
+                    fixed_y += dy * factor;
+                }
+                observations.push(crate::adaptive_gravity::Observation {
+                    x,
+                    y,
+                    dx: observed_x - fixed_x,
+                    dy: observed_y - fixed_y,
+                    shot: path_id as u64,
+                });
+            }
+        }
+        observations
+    }
+
     pub fn impact_points(&self) -> Vec<Point> {
         self.impact_clusters
             .iter()
@@ -251,21 +381,7 @@ impl GravityField {
             || self.planet_tuple_version != self.planet_version as isize
         {
             let regions = self.planet_regions(&[], &[]);
-            let acc_flag = hidden_accuracy_enabled();
-            let new_tuple: Vec<(f64, f64, f64, f64)> = regions
-                .iter()
-                .map(|r| {
-                    let mass = if acc_flag && r.hits == 0 {
-                        let scale = (r.supporting_paths as f64 / 4.0)
-                            .min(r.ray_intersections as f64 / 6.0)
-                            .min(1.0);
-                        r.mass * scale
-                    } else {
-                        r.mass
-                    };
-                    (r.x, r.y, r.radius * r.radius, mass)
-                })
-                .collect();
+            let new_tuple = planet_tuple_from_regions(&regions);
             if self.cached_planet_tuple.as_ref() != Some(&new_tuple) {
                 self.cached_planet_tuple = Some(new_tuple);
                 self.residual_cells.clear();
@@ -273,6 +389,15 @@ impl GravityField {
             self.planet_tuple_version = self.planet_version as isize;
         }
         self.cached_planet_tuple.clone().unwrap_or_default()
+    }
+
+    fn planet_tuple_readonly(&self) -> Vec<(f64, f64, f64, f64)> {
+        if self.planet_tuple_version == self.planet_version as isize {
+            if let Some(cached) = &self.cached_planet_tuple {
+                return cached.clone();
+            }
+        }
+        planet_tuple_from_regions(&self.planet_regions_readonly(&[], &[]))
     }
 
     /// Return `(center_x, center_y, rx, ry, reliability, count)` on 50x50 sub-cells.
@@ -387,29 +512,32 @@ impl GravityField {
                 return (rx, ry, w);
             }
         }
+        let residual = Self::compute_cell_residual(sample, &planets);
+        self.residual_cells.insert(key, residual);
+        (residual.0, residual.1, residual.2)
+    }
+
+    fn compute_cell_residual(
+        sample: &AccelerationCell,
+        planets: &[(f64, f64, f64, f64)],
+    ) -> (f64, f64, f64, usize) {
         let mut residual_x = 0.0;
         let mut residual_y = 0.0;
         let mut residual_count = 0usize;
-        let mut far_planets = Vec::new();
+        let mut far_ax = 0.0;
+        let mut far_ay = 0.0;
         let mut near_planets = Vec::new();
-        for &(cx, cy, r_sq, mass) in &planets {
+        for &(cx, cy, r_sq, mass) in planets {
             let dx = cx - sample.center_x;
             let dy = cy - sample.center_y;
             if dx * dx + dy * dy > 440.0 * 440.0 {
-                far_planets.push((cx, cy, r_sq, mass));
+                let d_sq = (dx * dx + dy * dy).max(r_sq);
+                let factor = mass / (d_sq * d_sq.sqrt());
+                far_ax += dx * factor;
+                far_ay += dy * factor;
             } else {
                 near_planets.push((cx, cy, r_sq, mass));
             }
-        }
-        let mut far_ax = 0.0;
-        let mut far_ay = 0.0;
-        for &(cx, cy, r_sq, mass) in &far_planets {
-            let dx = cx - sample.center_x;
-            let dy = cy - sample.center_y;
-            let d_sq = (dx * dx + dy * dy).max(r_sq);
-            let factor = mass / (d_sq * d_sq.sqrt());
-            far_ax += dx * factor;
-            far_ay += dy * factor;
         }
         for &(px, py, ax, ay) in &sample.raw {
             let mut pax = far_ax;
@@ -428,24 +556,22 @@ impl GravityField {
                 pax += dx * factor;
                 pay += dy * factor;
             }
-            if overlaps {
-                continue;
+            if !overlaps {
+                residual_x += ax - pax;
+                residual_y += ay - pay;
+                residual_count += 1;
             }
-            residual_x += ax - pax;
-            residual_y += ay - pay;
-            residual_count += 1;
         }
-        let sample_count = sample.count;
-        let sample_consistency = sample.cached_consistency;
-        if residual_count == 0 {
-            self.residual_cells.insert(key, (0.0, 0.0, 0.0, sample_count));
-            return (0.0, 0.0, 0.0);
-        }
-        let rx = residual_x / residual_count as f64;
-        let ry = residual_y / residual_count as f64;
-        let weight = (residual_count as f64 / 6.0).min(1.0) * sample_consistency;
-        self.residual_cells.insert(key, (rx, ry, weight, sample_count));
-        (rx, ry, weight)
+        let (rx, ry, weight) = if residual_count == 0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            (
+                residual_x / residual_count as f64,
+                residual_y / residual_count as f64,
+                (residual_count as f64 / 6.0).min(1.0) * sample.cached_consistency,
+            )
+        };
+        (rx, ry, weight, sample.count)
     }
 
     pub fn residual_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
@@ -456,15 +582,21 @@ impl GravityField {
         if let Some(&cached) = self.residual_cache.get(&key) {
             return cached;
         }
+        let result = self.compute_residual_at_key(key);
+        self.residual_cache.insert(key, result);
+        result
+    }
+
+    pub fn residual_at_xy_readonly(&self, px: f64, py: f64) -> (f64, f64, f64) {
+        self.readonly_evaluator().residual_at_xy(px, py)
+    }
+
+    fn compute_residual_at_key(&mut self, key: (i32, i32)) -> (f64, f64, f64) {
         let qx = (key.0 as f64 + 0.5) * RESIDUAL_GRID;
         let qy = (key.1 as f64 + 0.5) * RESIDUAL_GRID;
         let cell_x = (qx / CELL_SIZE).floor() as i32;
         let cell_y = (qy / CELL_SIZE).floor() as i32;
-        let inv_cell_sq = 1.0 / (CELL_SIZE * CELL_SIZE);
-        let mut wx = 0.0;
-        let mut wy = 0.0;
-        let mut wt = 0.0;
-        let mut cov = 0.0;
+        let mut samples = Vec::with_capacity(25);
         for xi in (cell_x - 2)..=(cell_x + 2) {
             for yi in (cell_y - 2)..=(cell_y + 2) {
                 let (center_x, center_y, count) = match self.cells.get(&(xi, yi)) {
@@ -472,14 +604,30 @@ impl GravityField {
                     None => continue,
                 };
                 let (rx, ry, rel) = self.cell_residual((xi, yi));
-                let d_sq = (qx - center_x).powi(2) + (qy - center_y).powi(2);
-                let kernel = 1.0 / (1.0 + 2.0 * d_sq * inv_cell_sq);
-                let w = kernel * rel;
-                wx += rx * w;
-                wy += ry * w;
-                wt += kernel;
-                cov += kernel * (count as f64 / 8.0).min(1.0);
+                samples.push((center_x, center_y, count, rx, ry, rel));
             }
+        }
+        Self::combine_residual_samples(qx, qy, &samples)
+    }
+
+    fn combine_residual_samples(
+        qx: f64,
+        qy: f64,
+        samples: &[(f64, f64, usize, f64, f64, f64)],
+    ) -> (f64, f64, f64) {
+        let inv_cell_sq = 1.0 / (CELL_SIZE * CELL_SIZE);
+        let mut wx = 0.0;
+        let mut wy = 0.0;
+        let mut wt = 0.0;
+        let mut cov = 0.0;
+        for &(center_x, center_y, count, rx, ry, rel) in samples {
+            let d_sq = (qx - center_x).powi(2) + (qy - center_y).powi(2);
+            let kernel = 1.0 / (1.0 + 2.0 * d_sq * inv_cell_sq);
+            let w = kernel * rel;
+            wx += rx * w;
+            wy += ry * w;
+            wt += kernel;
+            cov += kernel * (count as f64 / 8.0).min(1.0);
         }
         let result = if wt > 0.0 {
             let shrink = wt + 0.6;
@@ -487,7 +635,6 @@ impl GravityField {
         } else {
             (0.0, 0.0, 0.0)
         };
-        self.residual_cache.insert(key, result);
         result
     }
 
@@ -556,7 +703,7 @@ impl GravityField {
         self.cells
             .entry(cell_key)
             .or_default()
-            .add(origin, acceleration);
+            .add(origin, acceleration, usize::MAX);
         self.samples += 1;
         self.residual_cells.remove(&cell_key);
         self.invalidate_cache_around(origin.x, origin.y);
@@ -1113,6 +1260,13 @@ impl GravityField {
     }
 
     fn cluster_fit_valid(cluster: &ImpactCluster) -> bool {
+        if !cluster.center_x.is_finite()
+            || !cluster.center_y.is_finite()
+            || !cluster.radius.is_finite()
+            || !(20.0..=40.0).contains(&cluster.radius)
+        {
+            return false;
+        }
         let contacts = &cluster.contacts[cluster.contacts.len().saturating_sub(24)..];
         let pre_points = &cluster.pre_points[cluster.pre_points.len().saturating_sub(24)..];
         let k = contacts.len();
@@ -1131,7 +1285,11 @@ impl GravityField {
         let r = cluster.radius;
         let dists: Vec<f64> = contacts.iter().map(|p| (p.x - cx).hypot(p.y - cy)).collect();
         let rms = (dists.iter().map(|d| (d - r).powi(2)).sum::<f64>() / k as f64).sqrt();
-        if rms > 3.8 || dists.iter().any(|d| (d - r).abs() > 6.5) {
+        if (k >= 3
+            && (!(rms <= 2.2) || dists.iter().any(|d| !((d - r).abs() <= 3.8))))
+            || (k == 2
+                && (!(rms <= 3.8) || dists.iter().any(|d| !((d - r).abs() <= 6.5))))
+        {
             return false;
         }
         for (q, &d) in pre_points.iter().zip(dists.iter()) {
@@ -1141,6 +1299,16 @@ impl GravityField {
             }
         }
         true
+    }
+
+    fn cluster_separated_from_others(&self, candidate: &ImpactCluster, excluded: &[usize]) -> bool {
+        self.max_clear_radius(candidate.center_x, candidate.center_y) >= 20.0
+            && self.impact_clusters.iter().enumerate().all(|(index, other)| {
+                excluded.contains(&index)
+                    || (candidate.center_x - other.center_x)
+                        .hypot(candidate.center_y - other.center_y)
+                        > candidate.radius + other.radius
+            })
     }
 
     fn merge_overlapping_clusters(&mut self) {
@@ -1156,14 +1324,14 @@ impl GravityField {
                     && ((c2.contacts[0].x - c1.center_x).hypot(c2.contacts[0].y - c1.center_y)
                         - c1.radius)
                         .abs()
-                        <= 5.5)
+                        <= 3.5)
                     || (c1.contacts.len() == 1
                         && c2.contacts.len() >= 2
                         && ((c1.contacts[0].x - c2.center_x)
                             .hypot(c1.contacts[0].y - c2.center_y)
                             - c2.radius)
                             .abs()
-                            <= 5.5);
+                            <= 3.5);
                 if dist < (c1.radius + c2.radius - 1.5) || contact_on_surface {
                     let c1_tail = &c1.contacts[c1.contacts.len().saturating_sub(12)..];
                     let c2_tail = &c2.contacts[c2.contacts.len().saturating_sub(12)..];
@@ -1198,15 +1366,28 @@ impl GravityField {
                             c2 as *const ImpactCluster,
                         ];
                         self.refit_cluster_with_exclude(&mut trial, &excl, false);
-                        if Self::cluster_fit_valid(&trial) {
+                        if Self::cluster_fit_valid(&trial)
+                            && self.max_clear_radius(trial.center_x, trial.center_y) >= 20.0
+                        {
+                            let original_c1 = self.impact_clusters[i].clone();
+                            let original_c2 = self.impact_clusters[j].clone();
                             self.impact_clusters[i] = trial;
                             self.impact_clusters.remove(j);
                             let mut refitted = self.impact_clusters[i].clone();
                             let excl_i = [&self.impact_clusters[i] as *const ImpactCluster];
                             self.refit_cluster_with_exclude(&mut refitted, &excl_i, true);
                             self.impact_clusters[i] = refitted;
-                            merged = true;
-                            break;
+                            if Self::cluster_fit_valid(&self.impact_clusters[i])
+                                && self.cluster_separated_from_others(
+                                    &self.impact_clusters[i],
+                                    &[i],
+                                )
+                            {
+                                merged = true;
+                                break;
+                            }
+                            self.impact_clusters[i] = original_c1;
+                            self.impact_clusters.insert(j, original_c2);
                         }
                     }
                     if dist >= 40.0 {
@@ -1563,7 +1744,7 @@ impl GravityField {
         let mut cy = 30.0;
         while cy <= BATTLEFIELD_H - 30.0 {
             cy_vals.push(cy);
-            cy += 24.0;
+            cy += 18.0;
         }
 
         struct ScanCtx {
@@ -1587,11 +1768,11 @@ impl GravityField {
             let mut cx = 30.0;
             while cx <= BATTLEFIELD_W - 30.0 {
                 let blocked_known = ctx.known.iter().any(|&(kx, ky, kr)| {
-                    let md = kr + 24.0;
+                    let md = kr + 19.5;
                     (cx - kx).powi(2) + (cy - ky).powi(2) < md * md
                 });
                 if blocked_known {
-                    cx += 24.0;
+                    cx += 18.0;
                     continue;
                 }
                 let blocked_excl = ctx
@@ -1599,7 +1780,7 @@ impl GravityField {
                     .iter()
                     .any(|p| (cx - p.x).powi(2) + (cy - p.y).powi(2) < 25.0 * 25.0);
                 if blocked_excl {
-                    cx += 24.0;
+                    cx += 18.0;
                     continue;
                 }
                 let mut num = 0.0;
@@ -1637,13 +1818,13 @@ impl GravityField {
                     den += 1.0 / (d2 * d2);
                     null_e += a2;
                 }
-                if inward < 4 || inward <= outward * 2 || den <= 1e-12 || null_e < 0.08 {
-                    cx += 24.0;
+                if inward < 3 || inward <= outward * 2 || den <= 1e-12 || null_e < 0.08 {
+                    cx += 18.0;
                     continue;
                 }
                 let m_est = num / den;
                 if !(720.0..=6700.0).contains(&m_est) {
-                    cx += 24.0;
+                    cx += 18.0;
                     continue;
                 }
                 let r_est = (10.0 * m_est).cbrt().clamp(20.0, 40.0);
@@ -1663,7 +1844,7 @@ impl GravityField {
                     }
                 }
                 if clear_sq < (r_est - 0.5).powi(2) {
-                    cx += 24.0;
+                    cx += 18.0;
                     continue;
                 }
                 let excl_hit = ctx.exclusions.iter().any(|p| {
@@ -1671,7 +1852,7 @@ impl GravityField {
                     (cx - p.x).powi(2) + (cy - p.y).powi(2) < md * md
                 });
                 if excl_hit {
-                    cx += 24.0;
+                    cx += 18.0;
                     continue;
                 }
                 let m_fit = r_est.powi(3) * 0.1;
@@ -1695,11 +1876,11 @@ impl GravityField {
                     fit_e += ex * ex + ey * ey;
                 }
                 let reduction = (null_e - fit_e) / null_e;
-                if reduction >= 0.58 && (null_e - fit_e) >= 0.08 {
+                if reduction >= 0.55 && (null_e - fit_e) >= 0.08 {
                     let score = (null_e - fit_e) * reduction;
                     row_cands.push((score, cx, cy, r_est));
                 }
-                cx += 24.0;
+                cx += 18.0;
             }
             row_cands
         });
@@ -1709,7 +1890,7 @@ impl GravityField {
             for (score, cx, cy, r_est) in cands {
                 let mut replaced = false;
                 for item in &mut best {
-                    if (cx - item.1).powi(2) + (cy - item.2).powi(2) < 75.0 * 75.0 {
+                    if (cx - item.1).powi(2) + (cy - item.2).powi(2) < 42.0 * 42.0 {
                         if score > item.0 {
                             *item = (score, cx, cy, r_est);
                         }
@@ -1718,7 +1899,7 @@ impl GravityField {
                     }
                 }
                 if !replaced {
-                    if best.len() < 4 {
+                    if best.len() < 6 {
                         best.push((score, cx, cy, r_est));
                     } else if let Some((w_idx, w_val)) = best
                         .iter()
@@ -1756,7 +1937,9 @@ impl GravityField {
                 hits: 1,
             };
             self.refit_cluster_with_exclude(&mut cand, &[], true);
-            if self.max_clear_radius(cand.center_x, cand.center_y) < cand.radius - 1.0 {
+            if !Self::cluster_fit_valid(&cand)
+                || !self.cluster_separated_from_others(&cand, &[])
+            {
                 continue;
             }
             if exclusions.iter().any(|p| {
@@ -1797,8 +1980,19 @@ impl GravityField {
         speed: Option<f64>,
         possible_player_hit: bool,
     ) -> usize {
+        if !path.iter().all(|point| point.x.is_finite() && point.y.is_finite())
+            || angle.is_some_and(|value| !value.is_finite())
+            || speed.is_some_and(|value| !value.is_finite())
+        {
+            return 0;
+        }
         let before = self.samples;
         let path_id = self.paths_seen;
+        let adaptive_path_id = if path.len() >= 4 && path.iter().all(|point| point.is_finite()) {
+            path_id
+        } else {
+            usize::MAX
+        };
         self.paths_seen += 1;
 
         if let (Some(ang), Some(spd)) = (angle, speed) {
@@ -1809,9 +2003,32 @@ impl GravityField {
                     speed: spd,
                     terminal_sample: true,
                 });
-                if self.trajectory_observations.len() > 32 {
-                    let excess = self.trajectory_observations.len() - 32;
-                    self.trajectory_observations.drain(0..excess);
+                retain_diverse_trajectory_observations(&mut self.trajectory_observations);
+            }
+        } else if angle.is_none() && speed.is_none() && path.len() >= 10 && path.len() < 1999 {
+            let first_five = &path[..5];
+            let smooth = first_five.iter().all(|point| point.is_finite())
+                && (1..4).all(|i| {
+                    let previous = first_five[i - 1];
+                    let current = first_five[i];
+                    let following = first_five[i + 1];
+                    let ax = following.x - 2.0 * current.x + previous.x;
+                    let ay = following.y - 2.0 * current.y + previous.y;
+                    ax.hypot(ay) <= MAX_ACCELERATION
+                });
+            if smooth {
+                let vx = (8.0 * (path[3].x - path[1].x) - (path[4].x - path[0].x)) / 12.0;
+                let vy = (8.0 * (path[3].y - path[1].y) - (path[4].y - path[0].y)) / 12.0;
+                let spd = vx.hypot(vy);
+                if spd.is_finite() && (1.0..=15.0).contains(&spd) {
+                    let ang = (-vy).atan2(vx).to_degrees().rem_euclid(360.0);
+                    self.trajectory_observations.push(TrajectoryObservation {
+                        path: path[2..].to_vec(),
+                        angle: ang,
+                        speed: spd,
+                        terminal_sample: true,
+                    });
+                    retain_diverse_trajectory_observations(&mut self.trajectory_observations);
                 }
             }
         }
@@ -1838,7 +2055,7 @@ impl GravityField {
                         (path[0].y / CELL_SIZE).floor() as i32,
                     );
                     let cell = self.cells.entry(cell_key).or_default();
-                    cell.add(path[0], Point::new(ax0, ay0));
+                    cell.add(path[0], Point::new(ax0, ay0), adaptive_path_id);
                     cell.path_ids.insert(path_id);
                     self.samples += 1;
                     touched_cells.insert(cell_key);
@@ -1855,7 +2072,7 @@ impl GravityField {
                 let following = path[i + 1];
                 let ax = following.x - 2.0 * current.x + previous.x;
                 let ay = following.y - 2.0 * current.y + previous.y;
-                if ax.hypot(ay) > MAX_ACCELERATION {
+                if !(ax.hypot(ay) <= MAX_ACCELERATION) {
                     self.dropped += 1;
                     continue;
                 }
@@ -1863,8 +2080,17 @@ impl GravityField {
                     (current.x / CELL_SIZE).floor() as i32,
                     (current.y / CELL_SIZE).floor() as i32,
                 );
+                let adaptive_sample_path_id = if adaptive_path_id != usize::MAX
+                    && current.is_finite()
+                    && ax.is_finite()
+                    && ay.is_finite()
+                {
+                    path_id
+                } else {
+                    usize::MAX
+                };
                 let cell = self.cells.entry(cell_key).or_default();
-                cell.add(current, Point::new(ax, ay));
+                cell.add(current, Point::new(ax, ay), adaptive_sample_path_id);
                 cell.path_ids.insert(path_id);
                 self.samples += 1;
                 touched_cells.insert(cell_key);
@@ -2088,7 +2314,7 @@ impl GravityField {
                 let following = path[i + 1];
                 let mut rax = following.x - 2.0 * current.x + previous.x;
                 let mut ray = following.y - 2.0 * current.y + previous.y;
-                if rax.abs() > MAX_ACCELERATION || ray.abs() > MAX_ACCELERATION {
+                if !(rax.abs() <= MAX_ACCELERATION) || !(ray.abs() <= MAX_ACCELERATION) {
                     res_accs.push((current.x, current.y, 0.0, 0.0, 0.0));
                     continue;
                 }
@@ -2273,9 +2499,11 @@ impl GravityField {
             }
         }
 
-        if self.paths_seen >= 6
-            && self.paths_seen.is_multiple_of(6)
+        if self.paths_seen >= 3
             && self.impact_clusters.len() < 24
+            && ((self.paths_seen <= 24 && self.paths_seen.is_multiple_of(3))
+                || ((25..=48).contains(&self.paths_seen) && self.paths_seen.is_multiple_of(6))
+                || (self.paths_seen > 48 && self.paths_seen.is_multiple_of(15)))
             && self.discover_matched_filter_planets(player_positions)
         {
             self.merge_overlapping_clusters();
@@ -2291,9 +2519,11 @@ impl GravityField {
             cluster_changed = true;
         }
 
-        if self.paths_seen % 8 == 4
-            && !self.impact_clusters.is_empty()
-            && self.trajectory_observations.len() >= 4
+        if !self.impact_clusters.is_empty()
+            && self.trajectory_observations.len() >= 3
+            && ((self.paths_seen <= 24 && self.paths_seen.is_multiple_of(3))
+                || ((25..=48).contains(&self.paths_seen) && self.paths_seen.is_multiple_of(6))
+                || (self.paths_seen > 48 && self.paths_seen.is_multiple_of(15)))
         {
             let initial: Vec<PlanetFit> = self
                 .impact_clusters
@@ -2305,24 +2535,125 @@ impl GravityField {
                     mass: c.mass,
                 })
                 .collect();
-            let fitted = fit_planets_to_trajectories(&self.trajectory_observations, &initial);
+            let contacts: Vec<Vec<Point>> = self
+                .impact_clusters
+                .iter()
+                .map(|cluster| cluster.contacts.clone())
+                .collect();
+            let fitted = fit_planets_with_contacts(
+                &self.trajectory_observations,
+                &initial,
+                &contacts,
+            );
             if fitted.final_loss < fitted.initial_loss {
-                for (cluster, planet) in self.impact_clusters.iter_mut().zip(fitted.planets.iter())
-                {
-                    cluster.center_x = planet.x;
-                    cluster.center_y = planet.y;
-                    cluster.radius = planet.radius;
-                    cluster.mass = planet.mass;
+                let candidate_clusters: Vec<ImpactCluster> = fitted
+                    .planets
+                    .iter()
+                    .zip(self.impact_clusters.iter())
+                    .map(|(planet, previous)| ImpactCluster {
+                        center_x: planet.x,
+                        center_y: planet.y,
+                        radius: planet.radius,
+                        mass: planet.mass,
+                        contacts: previous.contacts.clone(),
+                        pre_points: previous.pre_points.clone(),
+                        normals: previous.normals.clone(),
+                        hits: previous.hits,
+                    })
+                    .collect();
+                let candidate_regions: Vec<PlanetRegion> = candidate_clusters
+                    .iter()
+                    .map(|cluster| PlanetRegion {
+                        x: cluster.center_x,
+                        y: cluster.center_y,
+                        supporting_paths: cluster.hits,
+                        ray_intersections: cluster.hits * 2,
+                        near_spawn: false,
+                        mass: cluster.mass,
+                        radius: cluster.radius,
+                        contacts: cluster.contacts.clone(),
+                        hits: cluster.hits,
+                    })
+                    .collect();
+                let filtered_regions = self.filter_planet_geometry(candidate_regions.clone());
+                let filtered_planets: Vec<PlanetFit> = filtered_regions
+                    .iter()
+                    .map(|region| PlanetFit {
+                        x: region.x,
+                        y: region.y,
+                        radius: region.radius,
+                        mass: region.mass,
+                    })
+                    .collect();
+                let filtering_changed = filtered_planets.len() != fitted.planets.len()
+                    || fitted.planets.iter().any(|planet| {
+                        !filtered_planets.iter().any(|filtered| {
+                            (planet.x - filtered.x).abs() <= 1e-9
+                                && (planet.y - filtered.y).abs() <= 1e-9
+                                && (planet.radius - filtered.radius).abs() <= 1e-9
+                        })
+                    });
+                let filter_accepted = !filtering_changed
+                    || holdout_accepts_planets(
+                        &self.trajectory_observations,
+                        &initial,
+                        &filtered_planets,
+                        fitted.final_loss < fitted.initial_loss * 0.98,
+                    );
+                if filter_accepted && !filtered_regions.is_empty() {
+                    let installed: Vec<ImpactCluster> = if filtering_changed {
+                        filtered_regions
+                            .iter()
+                            .map(|region| {
+                                let source_idx = candidate_regions
+                                    .iter()
+                                    .enumerate()
+                                    .min_by(|(_, left), (_, right)| {
+                                        (left.x - region.x)
+                                            .hypot(left.y - region.y)
+                                            .total_cmp(
+                                                &(right.x - region.x)
+                                                    .hypot(right.y - region.y),
+                                            )
+                                    })
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(0);
+                                let mut cluster = candidate_clusters[source_idx].clone();
+                                cluster.center_x = region.x;
+                                cluster.center_y = region.y;
+                                cluster.radius = region.radius;
+                                cluster.mass = region.mass;
+                                cluster
+                            })
+                            .collect()
+                    } else {
+                        candidate_clusters.clone()
+                    };
+                    let fitted_changed = installed.len() != self.impact_clusters.len()
+                        || installed
+                            .iter()
+                            .zip(&self.impact_clusters)
+                            .any(|(new, old)| {
+                                new.center_x != old.center_x
+                                    || new.center_y != old.center_y
+                                    || new.radius != old.radius
+                                    || new.mass != old.mass
+                            });
+                    if fitted_changed {
+                        self.impact_clusters = installed;
+                        self.merge_overlapping_clusters();
+                        self.acceleration_cache.clear();
+                        self.residual_cache.clear();
+                        self.residual_cells.clear();
+                        cluster_changed = true;
+                    }
                 }
-                self.acceleration_cache.clear();
-                self.residual_cache.clear();
-                cluster_changed = true;
             }
         }
 
         if cluster_changed || self.paths_seen <= 16 || self.paths_seen.is_multiple_of(4) {
             self.cached_planets = None;
-            self.planet_version += 1;
+            self.bump_planet_version();
         }
         if !touched_cells.is_empty()
             && (!self.acceleration_cache.is_empty()
@@ -2364,7 +2695,14 @@ impl GravityField {
         self.cached_residuals_samples = -1;
         self.cached_residuals_version = -1;
         self.trajectory_observations.clear();
+        self.bump_planet_version();
+    }
+
+    fn bump_planet_version(&mut self) {
         self.planet_version += 1;
+        self.acceleration_cache.clear();
+        self.residual_cache.clear();
+        self.residual_cells.clear();
     }
 
     pub fn seed_known_planets(&mut self, planets: &[Planet]) {
@@ -2384,11 +2722,11 @@ impl GravityField {
                 })
                 .collect(),
         );
-        self.cached_planet_tuple = None;
-        self.residual_cells.clear();
-        self.acceleration_cache.clear();
-        self.residual_cache.clear();
-        self.planet_version += 1;
+            self.cached_planet_tuple = None;
+            self.residual_cells.clear();
+            self.acceleration_cache.clear();
+            self.residual_cache.clear();
+        self.bump_planet_version();
     }
 
     pub fn obstacles(
@@ -2438,22 +2776,38 @@ impl GravityField {
         player_positions: &[Point],
         spawn_points: &[Point],
     ) -> Vec<PlanetRegion> {
-        let exclusions = dedup_points(player_positions, spawn_points);
         if self.cached_planets.is_none() {
             self.refresh_planets();
         }
+        self.filter_planet_regions(player_positions, spawn_points)
+    }
+
+    pub fn planet_regions_readonly(
+        &self,
+        player_positions: &[Point],
+        spawn_points: &[Point],
+    ) -> Vec<PlanetRegion> {
+        self.filter_planet_regions(player_positions, spawn_points)
+    }
+
+    fn filter_planet_regions(
+        &self,
+        player_positions: &[Point],
+        spawn_points: &[Point],
+    ) -> Vec<PlanetRegion> {
+        let exclusions = dedup_points(player_positions, spawn_points);
         let regions = self
             .cached_planets
             .as_deref()
-            .unwrap_or_default()
-            .iter()
+            .map(<[PlanetRegion]>::to_vec)
+            .unwrap_or_else(|| self.compute_planets(self.impact_clusters.clone()).0)
+            .into_iter()
             .filter(|region| {
                 exclusions.iter().all(|point| {
                     (region.x - point.x).hypot(region.y - point.y)
                         >= region.radius + PLANET_PLAYER_CLEARANCE
                 })
             })
-            .cloned()
             .map(|mut region| {
                 region.near_spawn = exclusions.iter().any(|point| {
                     (region.x - point.x).hypot(region.y - point.y)
@@ -2466,17 +2820,26 @@ impl GravityField {
     }
 
     fn refresh_planets(&mut self) {
+        let (regions, clusters) = self.compute_planets(self.impact_clusters.clone());
+        self.impact_clusters = clusters;
+        self.cached_planets = Some(regions);
+    }
+
+    fn compute_planets(
+        &self,
+        mut clusters: Vec<ImpactCluster>,
+    ) -> (Vec<PlanetRegion>, Vec<ImpactCluster>) {
         let mut final_regions: Vec<PlanetRegion> = Vec::new();
         let mut cell_keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
         cell_keys.sort_unstable();
 
-        let n_clusters = self.impact_clusters.len();
+        let n_clusters = clusters.len();
         for c_idx in 0..n_clusters {
-            let cl_x = self.impact_clusters[c_idx].center_x;
-            let cl_y = self.impact_clusters[c_idx].center_y;
-            let mut cl_r = self.impact_clusters[c_idx].radius.clamp(20.0, 40.0);
-            let cl_hits = self.impact_clusters[c_idx].hits;
-            let cl_contacts = self.impact_clusters[c_idx].contacts.clone();
+            let cl_x = clusters[c_idx].center_x;
+            let cl_y = clusters[c_idx].center_y;
+            let mut cl_r = clusters[c_idx].radius.clamp(20.0, 40.0);
+            let cl_hits = clusters[c_idx].hits;
+            let cl_contacts = clusters[c_idx].contacts.clone();
 
             let mut cell_masses: Vec<f64> = Vec::new();
             let mut supporting_paths: HashSet<usize> = HashSet::new();
@@ -2489,7 +2852,7 @@ impl GravityField {
                     if d > cl_r + 5.0 && d < 180.0 {
                         let mut sax = sample.mean_ax;
                         let mut say = sample.mean_ay;
-                        for (o_idx, other) in self.impact_clusters.iter().enumerate() {
+                        for (o_idx, other) in clusters.iter().enumerate() {
                             if o_idx == c_idx {
                                 continue;
                             }
@@ -2522,8 +2885,8 @@ impl GravityField {
             }
             cl_r = cl_r.clamp(20.0, 40.0);
             let est_m = cl_r.powi(3) / 10.0;
-            self.impact_clusters[c_idx].radius = cl_r;
-            self.impact_clusters[c_idx].mass = est_m;
+            clusters[c_idx].radius = cl_r;
+            clusters[c_idx].mass = est_m;
             final_regions.push(PlanetRegion {
                 x: cl_x,
                 y: cl_y,
@@ -2549,8 +2912,7 @@ impl GravityField {
         }
 
         if final_regions.len() >= 24 {
-            self.cached_planets = Some(final_regions.clone());
-            return;
+            return (self.filter_planet_geometry(final_regions), clusters);
         }
 
         let mut sources: Vec<(Point, f64, f64, f64, &HashSet<usize>)> = Vec::new();
@@ -2561,7 +2923,7 @@ impl GravityField {
             }
             let mut rax = sample.mean_ax;
             let mut ray = sample.mean_ay;
-            for cluster in &self.impact_clusters {
+            for cluster in &clusters {
                 let cdx = cluster.center_x - sample.center_x;
                 let cdy = cluster.center_y - sample.center_y;
                 let cd_sq = cdx * cdx + cdy * cdy;
@@ -2711,7 +3073,45 @@ impl GravityField {
                 }
             }
         }
-        self.cached_planets = Some(final_regions.clone());
+        (self.filter_planet_geometry(final_regions), clusters)
+    }
+
+    fn filter_planet_geometry(&self, mut regions: Vec<PlanetRegion>) -> Vec<PlanetRegion> {
+        regions.sort_by(|a, b| {
+            (b.hits >= 2, b.hits, b.supporting_paths, b.ray_intersections)
+                .cmp(&(a.hits >= 2, a.hits, a.supporting_paths, a.ray_intersections))
+                .then_with(|| a.x.total_cmp(&b.x))
+                .then_with(|| a.y.total_cmp(&b.y))
+        });
+        let mut accepted: Vec<PlanetRegion> = Vec::with_capacity(regions.len());
+        for mut region in regions {
+            if !region.x.is_finite()
+                || !region.y.is_finite()
+                || !region.radius.is_finite()
+                || !region.mass.is_finite()
+            {
+                continue;
+            }
+            let clear_r = self.max_clear_radius(region.x, region.y);
+            if clear_r < 20.0 {
+                continue;
+            }
+            if clear_r < region.radius {
+                let radius_delta = region.radius - clear_r;
+                let allowed_delta = if region.contacts.is_empty() { 0.8 } else { 4.0 };
+                if radius_delta > allowed_delta {
+                    continue;
+                }
+                region.radius = clear_r.clamp(20.0, 40.0);
+                region.mass = region.radius.powi(3) / 10.0;
+            }
+            if accepted.iter().all(|other| {
+                (region.x - other.x).hypot(region.y - other.y) > region.radius + other.radius
+            }) {
+                accepted.push(region);
+            }
+        }
+        accepted
     }
 
     fn filter_handout_spawn_regions(
@@ -2746,23 +3146,170 @@ impl GravityField {
         val
     }
 
+    pub fn acceleration_at_xy_readonly(&self, px: f64, py: f64) -> (f64, f64, f64) {
+        self.readonly_evaluator().acceleration_at_xy(px, py)
+    }
+
     pub fn estimate_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
         let planets = self.planet_tuple();
-        let mut pax = 0.0;
-        let mut pay = 0.0;
-        for &(cx, cy, r_sq, m) in &planets {
-            let dx = cx - px;
-            let dy = cy - py;
-            let d_sq = (dx * dx + dy * dy).max(r_sq);
-            let f = m / (d_sq * d_sq.sqrt());
-            pax += dx * f;
-            pay += dy * f;
-        }
+        let (pax, pay) = analytic_acceleration(px, py, &planets);
         let (rax, ray, cov) = self.residual_at_xy(px, py);
-        let base_conf = (0.024 * planets.len() as f64).min(0.55);
-        let confidence = (base_conf + (1.0 - base_conf) * cov).min(1.0);
-        (pax + rax, pay + ray, confidence)
+        with_residual_confidence(pax, pay, rax, ray, cov, planets.len())
     }
+
+}
+
+fn planet_tuple_from_regions(regions: &[PlanetRegion]) -> Vec<(f64, f64, f64, f64)> {
+    let acc_flag = hidden_accuracy_enabled();
+    regions
+        .iter()
+        .map(|region| {
+            let mass = if acc_flag && region.hits == 0 {
+                let scale = (region.supporting_paths as f64 / 4.0)
+                    .min(region.ray_intersections as f64 / 6.0)
+                    .min(1.0);
+                region.mass * scale
+            } else {
+                region.mass
+            };
+            (
+                region.x,
+                region.y,
+                region.radius * region.radius,
+                mass,
+            )
+        })
+        .collect()
+}
+
+impl<'a> ReadonlyFieldEvaluator<'a> {
+    fn new(field: &'a GravityField, planets: Vec<(f64, f64, f64, f64)>) -> Self {
+        Self {
+            field,
+            planets,
+            local_cells: HashMap::new(),
+            local_residuals: HashMap::new(),
+            local_accel: HashMap::new(),
+        }
+    }
+
+    fn field_caches_current(&self) -> bool {
+        self.field.residual_version == self.field.planet_version as isize
+            && self.field.planet_tuple_version == self.field.planet_version as isize
+    }
+
+    fn cell_residual(&mut self, key: (i32, i32)) -> (f64, f64, f64) {
+        if let Some(&cached) = self.local_cells.get(&key) {
+            return cached;
+        }
+        let Some(sample) = self.field.cells.get(&key) else {
+            return (0.0, 0.0, 0.0);
+        };
+        if self.field_caches_current() {
+            if let Some(&(rx, ry, weight, count)) = self.field.residual_cells.get(&key) {
+                if count == sample.count {
+                    let value = (rx, ry, weight);
+                    self.local_cells.insert(key, value);
+                    return value;
+                }
+            }
+        }
+        let (rx, ry, weight, _) = GravityField::compute_cell_residual(sample, &self.planets);
+        let value = (rx, ry, weight);
+        self.local_cells.insert(key, value);
+        value
+    }
+
+    pub fn residual_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
+        let key = (
+            (px / RESIDUAL_GRID).floor() as i32,
+            (py / RESIDUAL_GRID).floor() as i32,
+        );
+        if let Some(&cached) = self.local_residuals.get(&key) {
+            return cached;
+        }
+        if self.field_caches_current() {
+            if let Some(&cached) = self.field.residual_cache.get(&key) {
+                self.local_residuals.insert(key, cached);
+                return cached;
+            }
+        }
+        let qx = (key.0 as f64 + 0.5) * RESIDUAL_GRID;
+        let qy = (key.1 as f64 + 0.5) * RESIDUAL_GRID;
+        let cell_x = (qx / CELL_SIZE).floor() as i32;
+        let cell_y = (qy / CELL_SIZE).floor() as i32;
+        let mut samples = Vec::with_capacity(25);
+        for xi in (cell_x - 2)..=(cell_x + 2) {
+            for yi in (cell_y - 2)..=(cell_y + 2) {
+                let Some((center_x, center_y, count)) = self
+                    .field
+                    .cells
+                    .get(&(xi, yi))
+                    .map(|sample| (sample.center_x, sample.center_y, sample.count))
+                else {
+                    continue;
+                };
+                let (rx, ry, reliability) = self.cell_residual((xi, yi));
+                samples.push((center_x, center_y, count, rx, ry, reliability));
+            }
+        }
+        let result = GravityField::combine_residual_samples(qx, qy, &samples);
+        self.local_residuals.insert(key, result);
+        result
+    }
+
+    pub fn acceleration_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
+        let key = ((px * 0.05).floor() as i32, (py * 0.05).floor() as i32);
+        if let Some(&cached) = self.local_accel.get(&key) {
+            return cached;
+        }
+        if self.field_caches_current() {
+            if let Some(&cached) = self.field.acceleration_cache.get(&key) {
+                self.local_accel.insert(key, cached);
+                return cached;
+            }
+        }
+        let (gx, gy) = ((key.0 as f64 + 0.5) * 20.0, (key.1 as f64 + 0.5) * 20.0);
+        let (pax, pay) = analytic_acceleration(gx, gy, &self.planets);
+        let (rax, ray, coverage) = self.residual_at_xy(gx, gy);
+        let result = with_residual_confidence(
+            pax,
+            pay,
+            rax,
+            ray,
+            coverage,
+            self.planets.len(),
+        );
+        self.local_accel.insert(key, result);
+        result
+    }
+}
+
+fn analytic_acceleration(px: f64, py: f64, planets: &[(f64, f64, f64, f64)]) -> (f64, f64) {
+    let mut pax = 0.0;
+    let mut pay = 0.0;
+    for &(cx, cy, r_sq, mass) in planets {
+        let dx = cx - px;
+        let dy = cy - py;
+        let d_sq = (dx * dx + dy * dy).max(r_sq);
+        let factor = mass / (d_sq * d_sq.sqrt());
+        pax += dx * factor;
+        pay += dy * factor;
+    }
+    (pax, pay)
+}
+
+fn with_residual_confidence(
+    planet_x: f64,
+    planet_y: f64,
+    residual_x: f64,
+    residual_y: f64,
+    coverage: f64,
+    planet_count: usize,
+) -> (f64, f64, f64) {
+    let base_conf = (0.024 * planet_count as f64).min(0.55);
+    let confidence = (base_conf + (1.0 - base_conf) * coverage).min(1.0);
+    (planet_x + residual_x, planet_y + residual_y, confidence)
 }
 
 fn dedup_points(a: &[Point], b: &[Point]) -> Vec<Point> {
@@ -2931,4 +3478,52 @@ fn eval_planet_obj(
         loss += gw * (g_sum / g_cnt as f64);
     }
     loss
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GravityField;
+    use crate::protocol::Point;
+
+    #[test]
+    fn observe_path_rejects_nonfinite_paths_without_mutating_learning_state() {
+        let mut gravity = GravityField::new();
+        for invalid in [
+            Point::new(f64::NAN, 12.0),
+            Point::new(12.0, f64::INFINITY),
+        ] {
+            let before_cells = gravity.cells.clone();
+            let before_samples = gravity.samples;
+            let before_paths = gravity.paths_seen;
+            let before_observations = gravity.trajectory_observations().to_vec();
+
+            let learned = gravity.observe_path(
+                &[Point::new(0.0, 0.0), invalid, Point::new(20.0, 5.0)],
+                &[],
+                Some(0.0),
+                Some(10.0),
+                false,
+            );
+
+            assert_eq!(learned, 0);
+            assert_eq!(gravity.cells.len(), before_cells.len());
+            assert_eq!(gravity.samples, before_samples);
+            assert_eq!(gravity.paths_seen, before_paths);
+            assert_eq!(gravity.trajectory_observations(), before_observations);
+        }
+    }
+
+    #[test]
+    fn bump_planet_version_clears_all_field_caches() {
+        let mut gravity = GravityField::new();
+        gravity.acceleration_cache.insert((1, 2), (1.0, 2.0, 0.5));
+        gravity.residual_cache.insert((3, 4), (0.1, 0.2, 0.3));
+        gravity.residual_cells.insert((5, 6), (0.4, 0.5, 0.6, 7));
+
+        gravity.bump_planet_version();
+
+        assert!(gravity.acceleration_cache.is_empty());
+        assert!(gravity.residual_cache.is_empty());
+        assert!(gravity.residual_cells.is_empty());
+    }
 }
