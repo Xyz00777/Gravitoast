@@ -4,6 +4,7 @@ use newtonwars_bot::protocol::{Planet, Point};
 use newtonwars_bot::visualizer::{
     classify_visual_planet_contact, CrashEvidence, VisualPlanetGeometry,
 };
+use std::time::Instant;
 
 #[path = "hidden_gravity_oracle.rs"]
 mod oracle;
@@ -172,6 +173,7 @@ fn multi_planet_discovery_and_debris_traces_recover_twelve_planets() {
     let mut field = GravityField::new();
     let mut launch_id = 1;
     let secondary_targets = [8usize, 9, 10, 11, 0, 4];
+    let fit_started = Instant::now();
     for planet_index in 0..18 {
         let target_index = if planet_index < planets.len() {
             planet_index
@@ -210,13 +212,52 @@ fn multi_planet_discovery_and_debris_traces_recover_twelve_planets() {
         if path.len() > 2 {
             field.observe_path(&path[1..], &[], None, None, false);
         }
+        if (planet_index + 1) % 3 == 0 {
+            let regions = field.planet_regions(&[], &[]);
+            let report = compare_planets(&regions, &planets, 35.0);
+            println!(
+                "NW_MAP_BENCH checkpoint={} matched={}/{} inferred={} fp={} missed={} pos_err={:.6} radius_err={:.6} mass_rel_err={:.6} elapsed_ms={:.3}",
+                planet_index + 1,
+                report.matched,
+                report.true_count,
+                report.inferred_count,
+                report.false_positives,
+                report.missed,
+                report.mean_pos_err,
+                report.mean_radius_err,
+                report.mean_mass_rel_err,
+                fit_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+        }
     }
 
     let regions = field.planet_regions(&[], &[]);
     let report = compare_planets(&regions, &planets, 35.0);
-    assert!(report.matched >= 10, "expected >=10 matches, got {report:?}");
-    assert_eq!(report.false_positives, 0, "unexpected false positives: {report:?}");
-    assert!(report.mean_pos_err < 1.5, "position error too high: {report:?}");
+    println!(
+        "NW_MAP_BENCH whole matched={}/{} inferred={} fp={} missed={} pos_err={:.6} radius_err={:.6} mass_rel_err={:.6} elapsed_ms={:.3} flag={}",
+        report.matched,
+        report.true_count,
+        report.inferred_count,
+        report.false_positives,
+        report.missed,
+        report.mean_pos_err,
+        report.mean_radius_err,
+        report.mean_mass_rel_err,
+        fit_started.elapsed().as_secs_f64() * 1_000.0,
+        std::env::var("NW_GRAVITY_SUBCELL_DISCOVERY").unwrap_or_else(|_| "unset".to_string()),
+    );
+    assert!(
+        report.matched >= 10,
+        "expected >=10 matches, got {report:?}"
+    );
+    assert_eq!(
+        report.false_positives, 0,
+        "unexpected false positives: {report:?}"
+    );
+    assert!(
+        report.mean_pos_err < 1.5,
+        "position error too high: {report:?}"
+    );
     assert!(
         report.mean_mass_rel_err < 0.06,
         "mass error too high: {report:?}"
