@@ -13,6 +13,8 @@ use crate::trajectory_fit::{
     fit_planets_with_contacts, holdout_accepts_planets, PlanetFit, TrajectoryObservation,
 };
 
+mod discovery;
+
 pub const CELL_SIZE: f64 = 100.0;
 pub const VOTE_BIN_SIZE: f64 = 60.0;
 pub const FREE_SPACE_BIN: f64 = 20.0;
@@ -69,6 +71,10 @@ fn handout_spawn_filter_enabled() -> bool {
 
 fn hidden_accuracy_enabled() -> bool {
     std::env::var("NW_HIDDEN_ACCURACY").ok().as_deref() != Some("0")
+}
+
+fn subcell_discovery_enabled() -> bool {
+    std::env::var("NW_GRAVITY_SUBCELL_DISCOVERY").ok().as_deref() == Some("1")
 }
 
 fn trajectory_focus_and_curvature(observation: &TrajectoryObservation) -> (Point, f64) {
@@ -1696,37 +1702,16 @@ impl GravityField {
         }
         let mut keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
         keys.sort_unstable();
-        let mut res_samples = Vec::new();
-        for k in keys {
-            let cell = &self.cells[&k];
-            if cell.count < 2 || cell.cached_consistency < 0.55 {
-                continue;
+        let res_samples = if subcell_discovery_enabled() {
+            let samples = discovery::subcell_residual_samples(&self.cells, &self.impact_clusters);
+            if samples.len() >= 4 {
+                samples
+            } else {
+                discovery::cell_residual_samples(&self.cells, &self.impact_clusters, &keys)
             }
-            let sx = cell.center_x;
-            let sy = cell.center_y;
-            let mut rax = cell.mean_ax;
-            let mut ray = cell.mean_ay;
-            let mut inside = false;
-            for cl in &self.impact_clusters {
-                let dx = cl.center_x - sx;
-                let dy = cl.center_y - sy;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= cl.radius * cl.radius * 0.90 {
-                    inside = true;
-                    break;
-                }
-                let d = d2.max(cl.radius * cl.radius).sqrt();
-                let f = cl.mass / (d * d * d);
-                rax -= dx * f;
-                ray -= dy * f;
-            }
-            if inside {
-                continue;
-            }
-            if rax * rax + ray * ray >= 0.0064 {
-                res_samples.push((sx, sy, rax, ray));
-            }
-        }
+        } else {
+            discovery::cell_residual_samples(&self.cells, &self.impact_clusters, &keys)
+        };
         if res_samples.len() < 4 {
             return false;
         }
