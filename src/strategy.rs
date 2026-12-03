@@ -2862,6 +2862,7 @@ fn choose_hidden_mature_shot(
             planets: &planets,
             grid: Arc::clone(&grid),
             obstacle_data: &obstacle_data,
+            crashed_angles,
             speeds: &speeds,
             clean_miss,
             clean_flight,
@@ -3257,7 +3258,94 @@ fn choose_hidden_shot_impl(
         }
     }
 
+    let mature_field = regions.len() >= HIDDEN_EXPECTED_PLANETS.saturating_sub(1)
+        && high_support_planets >= HIDDEN_EXPECTED_PLANETS * 5 / 6;
+    if direct_root::midgame_enabled(
+        direct_root::enabled(
+            std::env::var("NW_EXPERIMENT_MIDGAME_DIRECT_ROOT")
+                .ok()
+                .as_deref(),
+        ),
+        gravity.paths_seen,
+        min_slingshots,
+        mature_field,
+    ) {
+        let midgame_speeds: Vec<f64> = speeds
+            .iter()
+            .copied()
+            .filter(|&speed| speed >= 10.0 && speed <= energy)
+            .take(3)
+            .collect();
+        if !midgame_speeds.is_empty() {
+            let (planets, grid) = sync_hidden_grid(gravity);
+            let clearance = if high_support_planets < 12 {
+                9.5
+            } else if high_support_planets < 20 {
+                6.5
+            } else {
+                3.5
+            };
+            let obstacle_data: Vec<(f64, f64, f64, f64)> = obstacles
+                .iter()
+                .map(|&(x, y, radius)| {
+                    let radius = radius + clearance;
+                    (x, y, radius, radius * radius)
+                })
+                .collect();
+            let midgame_request = direct_root::Search {
+                context,
+                planets: &planets,
+                grid,
+                obstacle_data: &obstacle_data,
+                crashed_angles,
+                speeds: &midgame_speeds,
+                clean_miss: 1.2,
+                clean_flight: 45.0,
+            };
+            if let Some(plan) = midgame_request.run_midgame() {
+                return Some(plan);
+            }
+        }
+    }
+
     let (planets_tuple, hid_grid) = sync_hidden_grid(gravity);
+    if direct_root::early_enabled(
+        direct_root::enabled(
+            std::env::var("NW_EXPERIMENT_EARLY_DIRECT_ROOT")
+                .ok()
+                .as_deref(),
+        ),
+        gravity.paths_seen,
+        min_slingshots,
+    ) {
+        let clearance = if high_support_planets < 12 {
+            9.5
+        } else if high_support_planets < 20 {
+            6.5
+        } else {
+            3.5
+        };
+        let obstacle_data: Vec<(f64, f64, f64, f64)> = obstacles
+            .iter()
+            .map(|&(x, y, radius)| {
+                let radius = radius + clearance;
+                (x, y, radius, radius * radius)
+            })
+            .collect();
+        let early_request = direct_root::Search {
+            context,
+            planets: &planets_tuple,
+            grid: Arc::clone(&hid_grid),
+            obstacle_data: &obstacle_data,
+            crashed_angles,
+            speeds: &speeds,
+            clean_miss: 1.2,
+            clean_flight: 45.0,
+        };
+        if let Some(plan) = early_request.run() {
+            return Some(plan);
+        }
+    }
     if gravity.paths_seen == 0 && obstacles.is_empty() {
         return Some(exploration_shot(
             context,

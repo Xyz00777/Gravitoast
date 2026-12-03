@@ -1,16 +1,22 @@
 use std::sync::Arc;
 
 use super::{eval_hidden_batch_par, AimContext, HiddenGrid, ShotPlan};
-use crate::protocol::{wire_angle_4dp, PLAYER_RADIUS};
+use crate::protocol::{angle_delta_deg, wire_angle_4dp, PLAYER_RADIUS};
 
-const MAX_ROOT_STEPS: usize = 10;
-const ROOT_MISS_TOLERANCE: f64 = 0.05;
+#[path = "direct_root/root.rs"]
+mod root;
+use root::signed_miss_root;
+
+const MIDGAME_SPEED_LIMIT: usize = 3;
+const MIDGAME_TARGET_LIMIT: usize = 4;
+const MIDGAME_MIN_CONFIDENCE: f64 = 0.45;
 
 pub(super) struct Search<'a> {
     pub context: &'a AimContext,
     pub planets: &'a [(f64, f64, f64, f64)],
     pub grid: Arc<HiddenGrid>,
     pub obstacle_data: &'a [(f64, f64, f64, f64)],
+    pub crashed_angles: &'a [(f64, f64)],
     pub speeds: &'a [f64],
     pub clean_miss: f64,
     pub clean_flight: f64,
@@ -18,6 +24,25 @@ pub(super) struct Search<'a> {
 
 impl Search<'_> {
     pub fn run(self) -> Option<ShotPlan> {
+        self.run_with_limits(usize::MAX, usize::MAX, 0.30, false)
+    }
+
+    pub fn run_midgame(self) -> Option<ShotPlan> {
+        self.run_with_limits(
+            MIDGAME_SPEED_LIMIT,
+            MIDGAME_TARGET_LIMIT,
+            MIDGAME_MIN_CONFIDENCE,
+            true,
+        )
+    }
+
+    fn run_with_limits(
+        self,
+        speed_limit: usize,
+        target_limit: usize,
+        minimum_confidence: f64,
+        rank_targets_by_evidence: bool,
+    ) -> Option<ShotPlan> {
         let origin_x = self.context.origin.x;
         let origin_y = self.context.origin.y;
         let enemy_coords: Vec<(f64, f64)> = self
@@ -26,10 +51,24 @@ impl Search<'_> {
             .iter()
             .map(|enemy| (enemy.x, enemy.y))
             .collect();
+        let mut target_indices: Vec<usize> = (0..self.context.enemies.len()).collect();
+        if rank_targets_by_evidence {
+            target_indices.sort_by(|&left, &right| {
+                self.context
+                    .enemy_weights
+                    .get(right)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .partial_cmp(&self.context.enemy_weights.get(left).copied().unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        target_indices.truncate(target_limit);
         let offsets = [-8.0, -4.0, 0.0, 4.0, 8.0];
 
-        for &speed in self.speeds {
-            for (target_index, enemy) in self.context.enemies.iter().enumerate() {
+        for &speed in self.speeds.iter().take(speed_limit) {
+            for &target_index in &target_indices {
+                let enemy = &self.context.enemies[target_index];
                 let distance = (enemy.x - origin_x).hypot(enemy.y - origin_y);
                 if !distance.is_finite() || distance > 550.0 || distance <= PLAYER_RADIUS {
                     continue;
@@ -38,10 +77,8 @@ impl Search<'_> {
                     .atan2(enemy.x - origin_x)
                     .to_degrees()
                     .rem_euclid(360.0);
-                let sample_angles: Vec<f64> = offsets
-                    .iter()
-                    .map(|offset| bearing + offset)
-                    .collect();
+                let sample_angles: Vec<f64> =
+                    offsets.iter().map(|offset| bearing + offset).collect();
                 let max_frames = (2.5 * distance / speed + 60.0).clamp(120.0, 600.0);
                 let max_steps = (max_frames / 0.5).ceil() as usize;
                 let max_enemy_frames = vec![max_frames + 10.0; enemy_coords.len()];
@@ -104,8 +141,8 @@ impl Search<'_> {
                 let fine_steps = ((max_frames + 30.0) / 0.04).ceil() as usize;
                 let fine_enemy_frames = vec![fine_steps as f64 * 0.04 + 10.0; enemy_coords.len()];
                 let center = wire_angle_4dp(root);
-                let verify_angles = [center - 0.03, center, center + 0.03]
-                    .map(|angle| angle.rem_euclid(360.0));
+                let verify_angles =
+                    [center - 0.03, center, center + 0.03].map(|angle| angle.rem_euclid(360.0));
                 let verified = eval_hidden_batch_par(
                     origin_x,
                     origin_y,
@@ -137,9 +174,12 @@ impl Search<'_> {
                     || !center_result.confidence.is_finite()
                     || !center_result.flight_frames.is_finite()
                     || center_result.miss > self.clean_miss
-                    || center_result.confidence < 0.30
+                    || center_result.confidence < minimum_confidence
                     || center_result.flight_frames > self.clean_flight
                 {
+                    continue;
+                }
+                if !avoids_crashed_angle(speed, center, self.crashed_angles) {
                     continue;
                 }
                 let mut plan = ShotPlan::new(center, speed, true, *enemy);
@@ -155,100 +195,28 @@ pub(super) fn enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-pub(super) fn signed_miss_root(
-    samples: &[(f64, f64, usize)],
-    target_index: usize,
-    mut evaluate: impl FnMut(f64) -> Option<(f64, usize)>,
-) -> Option<f64> {
-    if samples.len() < 2
-        || samples.iter().any(|(angle, miss, target)| {
-            !angle.is_finite() || !miss.is_finite() || *target != target_index
+pub(super) const fn early_enabled(enabled: bool, paths_seen: usize, min_slingshots: usize) -> bool {
+    enabled && paths_seen > 0 && paths_seen < 4 && min_slingshots == 0
+}
+
+pub(super) const fn midgame_enabled(
+    enabled: bool,
+    paths_seen: usize,
+    min_slingshots: usize,
+    mature: bool,
+) -> bool {
+    enabled && paths_seen >= 4 && min_slingshots == 0 && !mature
+}
+
+pub(super) fn avoids_crashed_angle(speed: f64, angle: f64, crashed_angles: &[(f64, f64)]) -> bool {
+    !crashed_angles
+        .iter()
+        .any(|&(crashed_speed, crashed_angle)| {
+            (crashed_speed - speed).abs() < 0.1
+                && angle_delta_deg(angle, crashed_angle).abs() <= 1.4 + 1e-9
         })
-        || samples.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-    {
-        return None;
-    }
-
-    let increasing = samples.windows(2).all(|pair| pair[0].1 <= pair[1].1);
-    let decreasing = samples.windows(2).all(|pair| pair[0].1 >= pair[1].1);
-    if !increasing && !decreasing {
-        return None;
-    }
-
-    let (mut low, mut high) = samples
-        .windows(2)
-        .find(|pair| pair[0].1 == 0.0 || pair[1].1 == 0.0 || pair[0].1.signum() != pair[1].1.signum())
-        .map(|pair| (pair[0], pair[1]))?;
-    if low.1 == 0.0 {
-        return Some(low.0);
-    }
-    if high.1 == 0.0 {
-        return Some(high.0);
-    }
-
-    for _ in 0..MAX_ROOT_STEPS {
-        let angle = (low.0 + high.0) * 0.5;
-        let (miss, target) = evaluate(angle)?;
-        if !miss.is_finite() || target != target_index {
-            return None;
-        }
-        if miss.abs() <= ROOT_MISS_TOLERANCE {
-            return Some(angle);
-        }
-        if miss.signum() == low.1.signum() {
-            low = (angle, miss, target);
-        } else {
-            high = (angle, miss, target);
-        }
-    }
-    Some((low.0 + high.0) * 0.5)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::signed_miss_root;
-
-    #[test]
-    fn signed_miss_root_finds_bracketed_same_target_route() {
-        // Given finite, monotone samples bracketing the target's signed miss
-        let samples = [(-2.0, -4.0, 3), (0.0, 0.0, 3), (2.0, 4.0, 3)];
-
-        // When the continuation solver refines the bracket
-        let root = signed_miss_root(&samples, 3, |angle| Some((angle * 2.0, 3)));
-
-        // Then it returns an angle on the target's zero-miss crossing
-        assert!(root.is_some_and(|angle| angle.abs() < 0.01));
-    }
-
-    #[test]
-    fn direct_root_toggle_requires_exact_opt_in_value() {
-        // Given absent or alternate toggle values
-        let values = [None, Some("0"), Some("true"), Some("")];
-
-        // When each value is checked
-        let enabled = values.map(super::enabled);
-
-        // Then none enables the experimental solver
-        assert_eq!(enabled, [false; 4]);
-        assert!(super::enabled(Some("1")));
-    }
-
-    #[test]
-    fn signed_miss_root_falls_back_for_invalid_target_and_nonmonotone_branch() {
-        // Given samples from a nonmonotone or mismatched route
-        let nonmonotone = [(-2.0, -1.0, 3), (0.0, 2.0, 3), (2.0, -1.0, 3)];
-        let wrong_target = [(-2.0, -1.0, 3), (2.0, 1.0, 4)];
-
-        // When the continuation solver attempts to refine either branch
-        let nonmonotone_root = signed_miss_root(&nonmonotone, 3, |angle| Some((angle, 3)));
-        let wrong_target_root = signed_miss_root(&wrong_target, 3, |angle| Some((angle, 3)));
-        let invalid_result = signed_miss_root(&[(-2.0, -1.0, 3), (2.0, 1.0, 3)], 3, |_| {
-            Some((f64::NAN, 3))
-        });
-
-        // Then neither branch is eligible for the fast path
-        assert!(nonmonotone_root.is_none());
-        assert!(wrong_target_root.is_none());
-        assert!(invalid_result.is_none());
-    }
-}
+#[path = "direct_root/tests.rs"]
+mod tests;
