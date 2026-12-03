@@ -11,6 +11,7 @@ pub mod json;
 pub mod protocol;
 pub mod planet_eval;
 pub mod strategy;
+pub mod simd_gravity;
 pub mod thread_pool;
 pub mod trajectory_fit;
 #[cfg(feature = "trials")]

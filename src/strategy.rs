@@ -44,6 +44,12 @@ const HID_XMIN: f64 = -500.0;
 const HID_YMIN: f64 = -500.0;
 const HID_INV: f64 = 0.05;
 
+const HIDDEN_EXPECTED_PLANETS: usize = 24;
+const HIDDEN_MATURE_FAST_SPEEDS: &[f64] =
+    &[20.0, 25.0, 15.0, 30.0, 12.0, 10.0, 40.0, 50.0];
+const HIDDEN_MATURE_PLANET_TOLERANCE: f64 = 0.05;
+const HIDDEN_MATURE_MASS_REL_TOLERANCE: f64 = 0.002;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AimContext {
     pub origin: Point,
@@ -257,6 +263,7 @@ mod planner_grid_snapshot_tests {
 
 static INFORMED_GRID_CACHE: OnceLock<Mutex<Option<Arc<InformedGrid>>>> = OnceLock::new();
 static HIDDEN_GRID_CACHE: OnceLock<Mutex<Option<Arc<HiddenGrid>>>> = OnceLock::new();
+static HIDDEN_MATURE_GRID_CACHE: OnceLock<Mutex<Option<MatureHiddenGridCache>>> = OnceLock::new();
 
 #[allow(clippy::type_complexity)]
 static SLINGSHOT_CORRIDOR_CACHE: OnceLock<
@@ -269,6 +276,80 @@ fn informed_grid_cache() -> &'static Mutex<Option<Arc<InformedGrid>>> {
 
 fn hidden_grid_cache() -> &'static Mutex<Option<Arc<HiddenGrid>>> {
     HIDDEN_GRID_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone)]
+struct MatureHiddenGridCache {
+    field_id: u64,
+    samples: usize,
+    cells_len: usize,
+    planets: Vec<(f64, f64, f64, f64)>,
+    grid: Arc<HiddenGrid>,
+}
+
+fn hidden_mature_grid_cache() -> &'static Mutex<Option<MatureHiddenGridCache>> {
+    HIDDEN_MATURE_GRID_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn mature_planet_key_matches(
+    cached: &[(f64, f64, f64, f64)],
+    current: &[(f64, f64, f64, f64)],
+) -> bool {
+    cached.len() == current.len()
+        && cached.iter().zip(current).all(|(old, new)| {
+            let old_radius = old.2.max(0.0).sqrt();
+            let new_radius = new.2.max(0.0).sqrt();
+            let mass_scale = old.3.abs().max(new.3.abs()).max(1.0);
+            (old.0 - new.0).abs() <= HIDDEN_MATURE_PLANET_TOLERANCE
+                && (old.1 - new.1).abs() <= HIDDEN_MATURE_PLANET_TOLERANCE
+                && (old_radius - new_radius).abs() <= HIDDEN_MATURE_PLANET_TOLERANCE
+                && (old.3 - new.3).abs() <= mass_scale * HIDDEN_MATURE_MASS_REL_TOLERANCE
+        })
+}
+
+fn hidden_mature_speed_order(energy: f64, min_slingshots: usize) -> Vec<f64> {
+    let affordable = if min_slingshots == 0 {
+        available_speeds(energy)
+    } else {
+        affordable_speed_tiers(energy, min_slingshots)
+    };
+    HIDDEN_MATURE_FAST_SPEEDS
+        .iter()
+        .copied()
+        .filter(|speed| affordable.iter().any(|allowed| allowed == speed))
+        .collect()
+}
+
+fn sync_mature_hidden_grid(
+    gravity: &mut GravityField,
+) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    let current_planets = gravity.planet_tuple();
+    let adaptive_enabled = std::env::var("NW_HIDDEN_ADAPTIVE_GRID").ok().as_deref() == Some("1");
+    {
+        let guard = hidden_mature_grid_cache().lock().unwrap();
+        if let Some(cached) = guard.as_ref() {
+            if cached.field_id == gravity.id
+                && cached.cells_len == gravity.cells.len()
+                && gravity.samples == cached.samples
+                && cached.grid.adaptive_enabled == adaptive_enabled
+                && cached.grid.total_samples == gravity.samples
+                && mature_planet_key_matches(&cached.planets, &current_planets)
+            {
+                return (current_planets, Arc::clone(&cached.grid));
+            }
+        }
+    }
+
+    let (planets, grid) = sync_hidden_grid(gravity);
+    let mut guard = hidden_mature_grid_cache().lock().unwrap();
+    *guard = Some(MatureHiddenGridCache {
+        field_id: gravity.id,
+        samples: gravity.samples,
+        cells_len: gravity.cells.len(),
+        planets: planets.clone(),
+        grid: Arc::clone(&grid),
+    });
+    (planets, grid)
 }
 
 fn slingshot_corridor_cache(
@@ -438,6 +519,18 @@ pub fn sync_hidden_grid_with_mode(
 
         let qy = HID_YMIN + (gy as f64 + 0.5) * 20.0;
         let cy_i = (qy / 50.0).floor() as i32;
+        let qxs: [f64; HID_GW] =
+            std::array::from_fn(|gx| HID_XMIN + (gx as f64 + 0.5) * 20.0);
+        let qys = [qy; HID_GW];
+        let mut planet_ax = [0.0; HID_GW];
+        let mut planet_ay = [0.0; HID_GW];
+        crate::simd_gravity::gravity_accelerations(
+            &qxs,
+            &qys,
+            &ctx.planets,
+            &mut planet_ax,
+            &mut planet_ay,
+        );
 
         let mut r_rax = Vec::with_capacity(HID_GW);
         let mut r_ray = Vec::with_capacity(HID_GW);
@@ -447,7 +540,7 @@ pub fn sync_hidden_grid_with_mode(
         let mut r_conf = Vec::with_capacity(HID_GW);
 
         for gx in 0..HID_GW {
-            let qx = HID_XMIN + (gx as f64 + 0.5) * 20.0;
+            let qx = qxs[gx];
             let cx_i = (qx / 50.0).floor() as i32;
             let mut wx = 0.0;
             let mut wy = 0.0;
@@ -517,23 +610,12 @@ pub fn sync_hidden_grid_with_mode(
                 rax += blend * wide_wx / wide_wt;
                 ray += blend * wide_wy / wide_wt;
             }
-            let mut pax = 0.0;
-            let mut pay = 0.0;
-            for &(pcx, pcy, r_sq, pm) in &ctx.planets {
-                let dx = pcx - qx;
-                let dy = pcy - qy;
-                let d2 = (dx * dx + dy * dy).max(r_sq).max(1e-6);
-                let inv_d = 1.0 / d2.sqrt();
-                let f = pm * inv_d * inv_d * inv_d;
-                pax += dx * f;
-                pay += dy * f;
-            }
             let c = (base_conf + conf_scale * rcov).min(1.0);
             r_rax.push(rax as f32);
             r_ray.push(ray as f32);
             r_cov.push(rcov as f32);
-            r_tax.push((pax + rax) as f32);
-            r_tay.push((pay + ray) as f32);
+            r_tax.push((planet_ax[gx] + rax) as f32);
+            r_tay.push((planet_ay[gx] + ray) as f32);
             r_conf.push(c as f32);
         }
         (r_rax, r_ray, r_cov, r_tax, r_tay, r_conf)
@@ -2588,6 +2670,7 @@ pub fn exploration_shot(
 #[derive(Debug, Clone)]
 struct HiddenCorridorChoice {
     not_hit: bool,
+    miss: f64,
     cost: f64,
     speed: f64,
     angle: f64,
@@ -2602,8 +2685,15 @@ fn select_hidden_finalists(
     min_slingshots: usize,
     enemies: &[Point],
     collect_alternates: bool,
+    fast_multishot: bool,
 ) -> Vec<HiddenCorridorChoice> {
-    let max_finalists = if collect_alternates { 6 } else { 4 };
+    let max_finalists = if fast_multishot {
+        2
+    } else if collect_alternates {
+        6
+    } else {
+        4
+    };
     let mut finalists: Vec<HiddenCorridorChoice> = Vec::new();
     let distinct = |choice: &HiddenCorridorChoice, fins: &[HiddenCorridorChoice]| -> bool {
         for f in fins {
@@ -2697,6 +2787,241 @@ where
     None
 }
 
+#[derive(Clone, Copy)]
+struct MatureHiddenCandidate {
+    angle: f64,
+    result: SimEvalResult,
+    target_index: usize,
+    cost: f64,
+}
+
+fn choose_hidden_mature_shot(
+    context: &AimContext,
+    gravity: &mut GravityField,
+    regions: &[PlanetRegion],
+    detected_planets: &[Planet],
+    high_support_planets: usize,
+    energy: f64,
+    obstacles: &[(f64, f64, f64)],
+    crashed_angles: &[(f64, f64)],
+    fast_multishot: bool,
+) -> Option<ShotPlan> {
+    if context.enemies.is_empty() {
+        return None;
+    }
+
+    let min_slingshots = context.min_slingshots;
+    let speeds = hidden_mature_speed_order(energy, min_slingshots);
+    if speeds.is_empty() {
+        return None;
+    }
+
+    let (planets, grid) = sync_mature_hidden_grid(gravity);
+    let clearance_extra = if min_slingshots > 0 {
+        0.0
+    } else if high_support_planets < 12 {
+        9.5
+    } else if high_support_planets < 20 {
+        6.5
+    } else {
+        3.5
+    };
+    let obstacle_data: Vec<(f64, f64, f64, f64)> = obstacles
+        .iter()
+        .map(|&(x, y, radius)| {
+            let radius = radius + clearance_extra;
+            (x, y, radius, radius * radius)
+        })
+        .collect();
+    let angles = focused_direct_angles(context, detected_planets);
+    if angles.is_empty() {
+        return None;
+    }
+
+    let origin_x = context.origin.x;
+    let origin_y = context.origin.y;
+    let enemy_coords: Vec<(f64, f64)> = context.enemies.iter().map(|e| (e.x, e.y)).collect();
+    let max_distance = context
+        .enemies
+        .iter()
+        .map(|enemy| (enemy.x - origin_x).hypot(enemy.y - origin_y))
+        .fold(0.0, f64::max);
+    let finalist_cap = if fast_multishot { 2 } else { 4 };
+    let clean_miss = if fast_multishot { 1.5 } else { 1.2 };
+    let clean_flight = if fast_multishot { 65.0 } else { 45.0 };
+    let enemy_weights = &context.enemy_weights;
+
+    for speed in speeds {
+        let valid_angles = filter_blocked_angles(&angles, speed, crashed_angles);
+        if valid_angles.is_empty() {
+            continue;
+        }
+        let coarse_dt = 0.5;
+        let max_frames = (2.5 * max_distance / speed + 60.0).clamp(120.0, 600.0);
+        let max_steps = (max_frames / coarse_dt).ceil() as usize;
+        let max_enemy_frames = vec![max_frames + 10.0; enemy_coords.len()];
+        let coarse_results = eval_hidden_batch_par(
+            origin_x,
+            origin_y,
+            &planets,
+            Arc::clone(&grid),
+            &obstacle_data,
+            &enemy_coords,
+            &max_enemy_frames,
+            &valid_angles,
+            speed,
+            coarse_dt,
+            max_steps,
+            min_slingshots,
+            true,
+        );
+        let mut coarse: Vec<MatureHiddenCandidate> = coarse_results
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, result)| {
+                let target_index = usize::try_from(result.target_index).ok()?;
+                if target_index >= context.enemies.len()
+                    || !result.miss.is_finite()
+                    || result.miss > 24.0
+                    || result.slingshots < min_slingshots as i32
+                {
+                    return None;
+                }
+                let (_, _, physics_risk) = hidden_physics_risk(
+                    regions,
+                    speed,
+                    result.confidence,
+                    result.flight_frames,
+                    min_slingshots,
+                    energy,
+                );
+                let target_bonus = enemy_weights.get(target_index).copied().unwrap_or(0.0);
+                let cost = (result.miss - PLAYER_RADIUS).max(0.0)
+                    + 0.35 * result.miss.min(PLAYER_RADIUS)
+                    + physics_risk
+                    + result.flight_frames * 0.05
+                    - target_bonus;
+                Some(MatureHiddenCandidate {
+                    angle: valid_angles[index],
+                    result,
+                    target_index,
+                    cost,
+                })
+            })
+            .collect();
+        coarse.sort_by(|a, b| {
+            a.cost
+                .partial_cmp(&b.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut finalists = Vec::with_capacity(finalist_cap);
+        for candidate in coarse {
+            if finalists.iter().all(|other: &MatureHiddenCandidate| {
+                other.target_index != candidate.target_index
+                    || angle_delta_deg(other.angle, candidate.angle).abs() > 1.2
+            }) {
+                finalists.push(candidate);
+            }
+            if finalists.len() >= finalist_cap {
+                break;
+            }
+        }
+
+        for candidate in finalists {
+            let fine_offsets = [-0.12, -0.06, -0.03, 0.0, 0.03, 0.06, 0.12];
+            let fine_angles: Vec<f64> = fine_offsets
+                .iter()
+                .map(|offset| (candidate.angle + offset).rem_euclid(360.0))
+                .collect();
+            let fine_steps = ((candidate.result.flight_frames + 30.0) / 0.04)
+                .ceil()
+                .clamp(120.0, (max_frames / 0.04).ceil()) as usize;
+            let fine_max_enemy_frames = vec![fine_steps as f64 * 0.04 + 10.0; enemy_coords.len()];
+            let fine_results = eval_hidden_batch_par(
+                origin_x,
+                origin_y,
+                &planets,
+                Arc::clone(&grid),
+                &obstacle_data,
+                &enemy_coords,
+                &fine_max_enemy_frames,
+                &fine_angles,
+                speed,
+                0.04,
+                fine_steps,
+                min_slingshots,
+                true,
+            );
+            let Some((best_index, best_result)) = fine_results
+                .iter()
+                .enumerate()
+                .filter(|(_, result)| {
+                    result.target_index == candidate.target_index as i32
+                        && result.miss.is_finite()
+                        && result.slingshots >= min_slingshots as i32
+                })
+                .min_by(|(_, left), (_, right)| {
+                    left.miss
+                        .partial_cmp(&right.miss)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(index, result)| (index, *result))
+            else {
+                continue;
+            };
+            if best_result.miss > PLAYER_RADIUS || best_result.confidence < 0.30 {
+                continue;
+            }
+
+            let verified_center = wire_angle_4dp(fine_angles[best_index]);
+            let neighbor_angles = [
+                (verified_center - 0.03).rem_euclid(360.0),
+                verified_center,
+                (verified_center + 0.03).rem_euclid(360.0),
+            ];
+            let neighbor_results = eval_hidden_batch_par(
+                origin_x,
+                origin_y,
+                &planets,
+                Arc::clone(&grid),
+                &obstacle_data,
+                &enemy_coords,
+                &fine_max_enemy_frames,
+                &neighbor_angles,
+                speed,
+                0.04,
+                fine_steps,
+                min_slingshots,
+                true,
+            );
+            let neighbor_robust = neighbor_results.iter().all(|result| {
+                result.target_index == candidate.target_index as i32
+                    && result.miss.is_finite()
+                    && result.miss <= PLAYER_RADIUS + 0.25
+                    && result.slingshots >= min_slingshots as i32
+            });
+            if !neighbor_robust
+                || best_result.miss > clean_miss
+                || best_result.flight_frames > clean_flight
+            {
+                continue;
+            }
+
+            let mut plan = ShotPlan::new(
+                verified_center,
+                speed,
+                true,
+                context.enemies[candidate.target_index],
+            );
+            plan.slingshots = best_result.slingshots.max(0) as usize;
+            plan.flight_frames = best_result.flight_frames;
+            return Some(plan);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn choose_hidden_shot(
     context: &AimContext,
@@ -2707,9 +3032,36 @@ pub fn choose_hidden_shot(
     exhausted_targets: &HashSet<(Point, u64)>,
     crashed_angles: &[(f64, f64)],
     recent_trajectories: &[(f64, f64, f64, f64)],
-    mut alternate_plans: Option<&mut Vec<ShotPlan>>,
+    alternate_plans: Option<&mut Vec<ShotPlan>>,
 ) -> Option<ShotPlan> {
-    let collect_alternates = alternate_plans.is_some();
+    choose_hidden_shot_impl(
+        context,
+        gravity,
+        energy,
+        obstacles,
+        engaged_target,
+        exhausted_targets,
+        crashed_angles,
+        recent_trajectories,
+        alternate_plans,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_hidden_shot_impl(
+    context: &AimContext,
+    gravity: &mut GravityField,
+    energy: f64,
+    obstacles: &[(f64, f64, f64)],
+    engaged_target: Option<Point>,
+    exhausted_targets: &HashSet<(Point, u64)>,
+    crashed_angles: &[(f64, f64)],
+    recent_trajectories: &[(f64, f64, f64, f64)],
+    mut alternate_plans: Option<&mut Vec<ShotPlan>>,
+    fast_multishot: bool,
+) -> Option<ShotPlan> {
+    let collect_alternates = alternate_plans.is_some() && !fast_multishot;
     if let Some(ref mut alts) = alternate_plans {
         alts.clear();
     }
@@ -2734,7 +3086,25 @@ pub fn choose_hidden_shot(
         .map(|r| Planet::new(r.x, r.y, r.radius, r.mass))
         .collect();
     let high_support_planets = regions.iter().filter(|r| r.hits >= 2).count();
-    if regions.len() >= 23 && high_support_planets >= 20 {
+    if regions.len() >= HIDDEN_EXPECTED_PLANETS.saturating_sub(1)
+        && high_support_planets >= HIDDEN_EXPECTED_PLANETS * 5 / 6
+    {
+        if let Some(mature_plan) = choose_hidden_mature_shot(
+            context,
+            gravity,
+            &regions,
+            &detected_planets,
+            high_support_planets,
+            energy,
+            obstacles,
+            crashed_angles,
+            fast_multishot,
+        ) {
+            return Some(mature_plan);
+        }
+
+        // Keep the established informed-style hidden solver as a conservative
+        // fallback when the bounded hidden search cannot certify a clean lane.
         let col_radii: Vec<f64> = regions
             .iter()
             .map(|r| {
@@ -3019,6 +3389,7 @@ pub fn choose_hidden_shot(
     let mut direct_hit_count = 0usize;
     let mut checked_speeds_with_hit = 0usize;
     let mut best_hit_hazard = f64::INFINITY;
+    let mut stop_fast_search = false;
 
     let stage1_speeds: &[f64] = if min_slingshots > 0 && planets_tuple.len() < min_slingshots {
         &[]
@@ -3125,6 +3496,7 @@ pub fn choose_hidden_shot(
                 }
                 choices.push(HiddenCorridorChoice {
                     not_hit: !is_hit_cand,
+                    miss: r.miss,
                     cost,
                     speed,
                     angle: valid_angs[i],
@@ -3146,11 +3518,22 @@ pub fn choose_hidden_shot(
             {
                 break;
             }
+            if fast_multishot
+                && choices.iter().any(|choice| {
+                    !choice.not_hit && choice.miss <= 1.5 && choice.flight_frames <= 65.0
+                })
+            {
+                stop_fast_search = true;
+                break;
+            }
             if phase == 1
                 && (choices.iter().any(|c| !c.not_hit) || direct_hit_count > 0)
             {
                 break;
             }
+        }
+        if stop_fast_search {
+            break;
         }
     }
 
@@ -3182,6 +3565,7 @@ pub fn choose_hidden_shot(
         min_slingshots,
         &context.enemies,
         collect_alternates,
+        fast_multishot,
     );
 
     let mut s2_offsets: Vec<f64> = (-15..=15).map(|k| k as f64 * 0.04).collect();
@@ -3338,7 +3722,13 @@ pub fn choose_hidden_shot(
         -0.26, 0.26,
     ];
 
-    let stage3_limit = if min_slingshots == 0 { 4 } else { 6 };
+    let stage3_limit = if fast_multishot {
+        2
+    } else if min_slingshots == 0 {
+        4
+    } else {
+        6
+    };
     for mut w in stage2_winners.into_iter().take(stage3_limit) {
         if min_slingshots == 0
             && !collect_alternates
@@ -3557,7 +3947,12 @@ pub fn choose_hidden_shot(
         let mut worst_neighbor_miss = f64::INFINITY;
         if hit_robustness_enabled && best_miss.is_finite() && best_miss <= PLAYER_RADIUS {
             let max_ef1 = vec![fine_steps as f64 * fine_dt + 10.0; enemy_coords.len()];
-            let nb_angs: Vec<f64> = if min_slingshots == 0 {
+            let nb_angs: Vec<f64> = if fast_multishot {
+                [-0.03, 0.03]
+                    .into_iter()
+                    .map(|offset| (best_ang + offset).rem_euclid(360.0))
+                    .collect()
+            } else if min_slingshots == 0 {
                 [-0.08, -0.05, 0.05, 0.08]
                     .into_iter()
                     .map(|offset| (best_ang + offset).rem_euclid(360.0))
@@ -5764,44 +6159,23 @@ pub fn choose_hidden_multishot(
             &blocked,
             shot_number,
         );
-        let shot_energy = if rem_enemies.len() >= 2 && remaining_energy >= 26.0 {
-            remaining_energy.min(25.0)
-        } else {
-            remaining_energy
-        };
         let alternate = if plans.is_empty() {
             alternate_plans.as_deref_mut()
         } else {
             None
         };
-        let candidate = choose_hidden_shot(
+        let candidate = choose_hidden_shot_impl(
             &plan_context,
             gravity,
-            shot_energy,
+            remaining_energy,
             obstacles,
             engaged_target,
             exhausted_targets,
             crashed_angles,
             recent_trajectories,
             alternate,
-        )
-        .or_else(|| {
-            if plans.is_empty() && rem_enemies.len() >= 2 && remaining_energy >= 26.0 {
-                choose_hidden_shot(
-                    &plan_context,
-                    gravity,
-                    remaining_energy,
-                    obstacles,
-                    engaged_target,
-                    exhausted_targets,
-                    crashed_angles,
-                    recent_trajectories,
-                    alternate_plans.as_deref_mut(),
-                )
-            } else {
-                None
-            }
-        });
+            !plans.is_empty(),
+        );
         let Some(plan) = candidate else {
             break;
         };
