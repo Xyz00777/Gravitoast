@@ -1,7 +1,55 @@
 use super::{
-    avoids_crashed_angle, early_enabled, enabled, midgame_enabled, signed_miss_root,
+    avoids_crashed_angle, early_enabled, enabled, midgame_enabled, signed_miss_root, Search,
     MIDGAME_MIN_CONFIDENCE, MIDGAME_SPEED_LIMIT, MIDGAME_TARGET_LIMIT,
 };
+use crate::gravity::GravityField;
+use crate::protocol::{Planet, Point};
+use crate::strategy::{sync_hidden_grid_with_mode, AimContext, HiddenGridMode, ShotPlan};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct SearchFixture {
+    context: AimContext,
+    planets: Vec<(f64, f64, f64, f64)>,
+    grid: Arc<super::super::HiddenGrid>,
+    speeds: Vec<f64>,
+}
+
+impl SearchFixture {
+    fn new() -> Self {
+        let mut gravity = GravityField::new();
+        let confidence_planets: Vec<Planet> = (0..13)
+            .map(|index| Planet::new(1_000.0 + index as f64 * 30.0, 800.0, 5.0, 0.0))
+            .collect();
+        gravity.seed_known_planets(&confidence_planets);
+        let (planets, grid) = sync_hidden_grid_with_mode(&mut gravity, HiddenGridMode::Fixed);
+        Self {
+            context: AimContext::new(
+                Point::new(100.0, 100.0),
+                vec![Point::new(400.0, 100.0), Point::new(450.0, 300.0)],
+                0,
+                0,
+            ),
+            planets,
+            grid,
+            speeds: vec![20.0, 15.0],
+        }
+    }
+
+    fn search(&self, allow_parallel: bool, clean_miss: f64) -> Option<ShotPlan> {
+        Search {
+            context: &self.context,
+            planets: &self.planets,
+            grid: Arc::clone(&self.grid),
+            obstacle_data: &[],
+            crashed_angles: &[],
+            speeds: &self.speeds,
+            clean_miss,
+            clean_flight: 1_000.0,
+        }
+        .run_with_limits(usize::MAX, usize::MAX, 0.30, false, allow_parallel)
+    }
+}
 
 #[test]
 fn signed_miss_root_finds_bracketed_same_target_route() {
@@ -13,6 +61,88 @@ fn signed_miss_root_finds_bracketed_same_target_route() {
 
     // Then it returns an angle on the target's zero-miss crossing
     assert!(root.is_some_and(|angle| angle.abs() < 0.01));
+}
+
+#[test]
+fn fixed_input_serial_and_parallel_search_return_identical_first_shot() {
+    // Given identical fixed physics inputs with multiple viable candidates
+    let fixture = SearchFixture::new();
+
+    // When the same search is scheduled serially and in bounded parallel batches
+    let serial = fixture.search(false, 20.0).expect("serial candidate");
+    let parallel = fixture.search(true, 20.0).expect("parallel candidate");
+
+    // Then both return the exact first-priority ShotPlan
+    assert_eq!(serial, parallel);
+    assert_eq!(serial.target, fixture.context.enemies[0]);
+    assert_eq!(serial.speed, fixture.speeds[0]);
+}
+
+#[test]
+fn fixed_input_serial_and_parallel_search_both_fall_back_without_accepted_plan() {
+    // Given identical fixed inputs and a miss threshold no candidate can satisfy
+    let fixture = SearchFixture::new();
+
+    // When serial and parallel candidate scheduling apply that threshold
+    let serial = fixture.search(false, -1.0);
+    let parallel = fixture.search(true, -1.0);
+
+    // Then both reject the direct-root fast path for caller fallback
+    assert_eq!(serial, None);
+    assert_eq!(parallel, None);
+}
+
+#[test]
+#[ignore = "repeatable optimized direct-root scheduling benchmark"]
+fn benchmark_fixed_input_serial_vs_parallel_direct_root() {
+    // Given one cached fixed search fixture for both scheduling modes
+    let fixture = SearchFixture::new();
+    const ROUNDS: usize = 5;
+    let worker_count = crate::thread_pool::global_pool().num_threads();
+    let mut serial = Vec::with_capacity(ROUNDS);
+    let mut parallel = Vec::with_capacity(ROUNDS);
+    let mut serial_fallback = Vec::with_capacity(ROUNDS);
+    let mut parallel_fallback = Vec::with_capacity(ROUNDS);
+    assert_eq!(fixture.search(false, 20.0), fixture.search(true, 20.0));
+    assert_eq!(fixture.search(false, -1.0), fixture.search(true, -1.0));
+
+    // When the same fixture is run repeatedly under one- and multi-worker scheduling
+    for _ in 0..ROUNDS {
+        let started = Instant::now();
+        let serial_plan = fixture.search(false, 20.0);
+        serial.push(started.elapsed());
+        let started = Instant::now();
+        let parallel_plan = fixture.search(true, 20.0);
+        parallel.push(started.elapsed());
+        assert_eq!(serial_plan, parallel_plan);
+
+        let started = Instant::now();
+        let serial_plan = fixture.search(false, -1.0);
+        serial_fallback.push(started.elapsed());
+        let started = Instant::now();
+        let parallel_plan = fixture.search(true, -1.0);
+        parallel_fallback.push(started.elapsed());
+        assert_eq!(serial_plan, parallel_plan);
+    }
+
+    // Then report medians and total times without asserting a machine-dependent speedup
+    let median = |samples: &mut [Duration]| {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    };
+    let serial_median = median(&mut serial);
+    let parallel_median = median(&mut parallel);
+    let serial_fallback_median = median(&mut serial_fallback);
+    let parallel_fallback_median = median(&mut parallel_fallback);
+    eprintln!(
+        "direct_root fixed-input benchmark: pool_threads={worker_count}, rounds={ROUNDS}, winner_serial_median={serial_median:?}, winner_parallel_median={parallel_median:?}, winner_ratio={:.3}x, fallback_serial_median={serial_fallback_median:?}, fallback_parallel_median={parallel_fallback_median:?}, fallback_ratio={:.3}x, winner_totals=({:?},{:?}), fallback_totals=({:?},{:?})",
+        serial_median.as_secs_f64() / parallel_median.as_secs_f64(),
+        serial_fallback_median.as_secs_f64() / parallel_fallback_median.as_secs_f64(),
+        serial.iter().sum::<Duration>(),
+        parallel.iter().sum::<Duration>(),
+        serial_fallback.iter().sum::<Duration>(),
+        parallel_fallback.iter().sum::<Duration>(),
+    );
 }
 
 #[test]
