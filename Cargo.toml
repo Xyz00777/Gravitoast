@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2021"
 default-run = "newtonwars_bot"
 
+[features]
+default = ["trials"]
+trials = []
+
 [lib]
 name = "newtonwars_bot"
 path = "src/lib.rs"
@@ -15,6 +19,7 @@ path = "src/main.rs"
 [[bin]]
 name = "run_bot_trials"
 path = "src/bin/run_bot_trials.rs"
+required-features = ["trials"]
 
 [[bin]]
 name = "round_audit_bot"
@@ -27,10 +32,12 @@ path = "src/bin/handout_trial_bot.rs"
 [[bin]]
 name = "run_handout_comparison"
 path = "src/bin/run_handout_comparison.rs"
+required-features = ["trials"]
 
 [[bin]]
 name = "handout_scorecard"
 path = "src/bin/handout_scorecard.rs"
+required-features = ["trials"]
 
 [[bin]]
 name = "server_check"
@@ -40,3 +47,9 @@ path = "src/bin/server_check.rs"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

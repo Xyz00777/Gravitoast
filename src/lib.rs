@@ -13,6 +13,7 @@ pub mod planet_eval;
 pub mod strategy;
 pub mod thread_pool;
 pub mod trajectory_fit;
+#[cfg(feature = "trials")]
 pub mod trials;
 pub mod visible_refinement;
 pub mod visualizer;
