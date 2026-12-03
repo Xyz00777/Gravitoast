@@ -17,6 +17,9 @@ use crate::visible_refinement::{
     EvaluationInput, EvaluationResult, RefinementRequest,
 };
 
+#[path = "strategy/direct_root.rs"]
+mod direct_root;
+
 pub const SHOT_SPEEDS: &[f64] = &[5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0];
 pub const LEARNED_MIN_PATHS: usize = 12;
 pub const LEARNED_MIN_CONFIDENCE: f64 = 0.65;
@@ -2850,6 +2853,23 @@ fn choose_hidden_mature_shot(
     let clean_miss = if fast_multishot { 1.5 } else { 1.2 };
     let clean_flight = if fast_multishot { 65.0 } else { 45.0 };
     let enemy_weights = &context.enemy_weights;
+
+    if direct_root::enabled(std::env::var("NW_EXPERIMENT_DIRECT_ROOT").ok().as_deref())
+        && min_slingshots == 0
+    {
+        let request = direct_root::Search {
+            context,
+            planets: &planets,
+            grid: Arc::clone(&grid),
+            obstacle_data: &obstacle_data,
+            speeds: &speeds,
+            clean_miss,
+            clean_flight,
+        };
+        if let Some(plan) = request.run() {
+            return Some(plan);
+        }
+    }
 
     for speed in speeds {
         let valid_angles = filter_blocked_angles(&angles, speed, crashed_angles);
