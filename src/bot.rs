@@ -2628,20 +2628,22 @@ pub fn run(options: Options) -> io::Result<()> {
                             .any(|p| (end.x - p.x).hypot(end.y - p.y) <= 8.0)
                     });
                     if is_debris {
-                        gravity.observe_path(
+                        gravity.observe_path_with_primary(
                             &path[1..],
                             &player_snapshot,
                             None,
                             None,
                             possible_hit,
+                            false,
                         )
                     } else {
-                        gravity.observe_path(
+                        gravity.observe_path_with_primary(
                             &path,
                             &player_snapshot,
                             Some(angle),
                             Some(speed),
                             possible_hit,
+                            true,
                         )
                     }
                 } else {

@@ -259,6 +259,7 @@ pub struct GravityField {
     cached_residuals_samples: isize,
     cached_residuals_version: isize,
     trajectory_observations: Vec<TrajectoryObservation>,
+    primary_traces_seen: usize,
 }
 
 pub struct ReadonlyFieldEvaluator<'a> {
@@ -297,6 +298,7 @@ impl GravityField {
             cached_residuals_samples: -1,
             cached_residuals_version: -1,
             trajectory_observations: Vec::new(),
+            primary_traces_seen: 0,
         }
     }
 
@@ -1980,6 +1982,47 @@ impl GravityField {
         speed: Option<f64>,
         possible_player_hit: bool,
     ) -> usize {
+        self.observe_path_impl(
+            path,
+            player_positions,
+            angle,
+            speed,
+            possible_player_hit,
+            true,
+            true,
+        )
+    }
+
+    pub fn observe_path_with_primary(
+        &mut self,
+        path: &[Point],
+        player_positions: &[Point],
+        angle: Option<f64>,
+        speed: Option<f64>,
+        possible_player_hit: bool,
+        is_primary: bool,
+    ) -> usize {
+        self.observe_path_impl(
+            path,
+            player_positions,
+            angle,
+            speed,
+            possible_player_hit,
+            is_primary,
+            false,
+        )
+    }
+
+    fn observe_path_impl(
+        &mut self,
+        path: &[Point],
+        player_positions: &[Point],
+        angle: Option<f64>,
+        speed: Option<f64>,
+        possible_player_hit: bool,
+        is_primary: bool,
+        legacy_fit_cadence: bool,
+    ) -> usize {
         if !path.iter().all(|point| point.x.is_finite() && point.y.is_finite())
             || angle.is_some_and(|value| !value.is_finite())
             || speed.is_some_and(|value| !value.is_finite())
@@ -1994,9 +2037,14 @@ impl GravityField {
             usize::MAX
         };
         self.paths_seen += 1;
+        let mut accepted_primary_advanced = false;
 
         if let (Some(ang), Some(spd)) = (angle, speed) {
             if path.len() >= 2 && path.len() < 1999 {
+                if is_primary {
+                    self.primary_traces_seen += 1;
+                    accepted_primary_advanced = true;
+                }
                 self.trajectory_observations.push(TrajectoryObservation {
                     path: path.to_vec(),
                     angle: ang,
@@ -2021,6 +2069,10 @@ impl GravityField {
                 let vy = (8.0 * (path[3].y - path[1].y) - (path[4].y - path[0].y)) / 12.0;
                 let spd = vx.hypot(vy);
                 if spd.is_finite() && (1.0..=15.0).contains(&spd) {
+                    if is_primary {
+                        self.primary_traces_seen += 1;
+                        accepted_primary_advanced = true;
+                    }
                     let ang = (-vy).atan2(vx).to_degrees().rem_euclid(360.0);
                     self.trajectory_observations.push(TrajectoryObservation {
                         path: path[2..].to_vec(),
@@ -2032,7 +2084,6 @@ impl GravityField {
                 }
             }
         }
-
         if path.len() >= 2 {
             for pt in &path[..path.len() - 1] {
                 self.record_free_point(pt.x, pt.y);
@@ -2521,9 +2572,11 @@ impl GravityField {
 
         if !self.impact_clusters.is_empty()
             && self.trajectory_observations.len() >= 3
-            && ((self.paths_seen <= 24 && self.paths_seen.is_multiple_of(3))
-                || ((25..=48).contains(&self.paths_seen) && self.paths_seen.is_multiple_of(6))
-                || (self.paths_seen > 48 && self.paths_seen.is_multiple_of(15)))
+            && if legacy_fit_cadence {
+                fit_cadence_due(self.paths_seen)
+            } else {
+                primary_fit_due(accepted_primary_advanced, self.primary_traces_seen)
+            }
         {
             let initial: Vec<PlanetFit> = self
                 .impact_clusters
@@ -2683,6 +2736,7 @@ impl GravityField {
         self.cells.clear();
         self.samples = 0;
         self.paths_seen = 0;
+        self.primary_traces_seen = 0;
         self.dropped = 0;
         self.acceleration_cache.clear();
         self.residual_cache.clear();
@@ -3482,8 +3536,37 @@ fn eval_planet_obj(
 
 #[cfg(test)]
 mod tests {
-    use super::GravityField;
+    use super::{primary_fit_due, GravityField};
     use crate::protocol::Point;
+
+    #[test]
+    fn debris_observations_do_not_advance_primary_fit_cadence() {
+        // Given a fresh field and an accepted debris trajectory.
+        let mut gravity = GravityField::new();
+        let path: Vec<Point> = (0..12).map(|x| Point::new(x as f64, 0.0)).collect();
+
+        // When debris and then a primary trajectory are observed.
+        gravity.observe_path_with_primary(&path, &[], None, None, false, false);
+        assert_eq!(gravity.paths_seen, 1);
+        assert_eq!(gravity.primary_traces_seen, 0);
+        gravity.observe_path_with_primary(&path, &[], Some(0.0), Some(1.0), false, true);
+
+        // Then only the accepted primary advances the fit cadence.
+        assert_eq!(gravity.paths_seen, 2);
+        assert_eq!(gravity.primary_traces_seen, 1);
+    }
+
+    #[test]
+    fn primary_fit_cadence_requires_a_new_accepted_primary_milestone() {
+        // Given a cadence count at or around a scheduled milestone.
+        // When debris, rejected observations, or a valid primary reach the fit gate.
+        // Then only the valid primary observation at the milestone is eligible.
+        assert!(!primary_fit_due(false, 0));
+        assert!(!primary_fit_due(false, 3));
+        assert!(!primary_fit_due(true, 0));
+        assert!(!primary_fit_due(true, 2));
+        assert!(primary_fit_due(true, 3));
+    }
 
     #[test]
     fn observe_path_rejects_nonfinite_paths_without_mutating_learning_state() {
@@ -3526,4 +3609,16 @@ mod tests {
         assert!(gravity.residual_cache.is_empty());
         assert!(gravity.residual_cells.is_empty());
     }
+}
+
+fn primary_fit_due(accepted_primary_advanced: bool, primary_traces_seen: usize) -> bool {
+    accepted_primary_advanced
+        && fit_cadence_due(primary_traces_seen)
+}
+
+fn fit_cadence_due(traces_seen: usize) -> bool {
+    traces_seen > 0
+        && ((traces_seen <= 24 && traces_seen.is_multiple_of(3))
+            || ((25..=48).contains(&traces_seen) && traces_seen.is_multiple_of(6))
+            || (traces_seen > 48 && traces_seen.is_multiple_of(15)))
 }
