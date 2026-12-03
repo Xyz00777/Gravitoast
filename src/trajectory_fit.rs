@@ -5,6 +5,8 @@ use std::sync::Arc;
 use crate::protocol::{Point, BATTLEFIELD_H, BATTLEFIELD_W};
 use crate::thread_pool::global_pool;
 
+mod coupled;
+
 const DT: f64 = 1.0 / 25.0;
 const MAX_PATH_POINTS: usize = 120;
 const MAX_TRAINING_TRACES: usize = 12;
@@ -843,38 +845,53 @@ pub fn fit_planets_with_contacts(
     add_geometric_regularization(&mut normal, &fitted, contacts, &sorted_indices);
     let mut evaluations = 1usize;
 
+    let coupled_enabled = std::env::var("NW_EXPERIMENT_COUPLED_FIT").ok().as_deref() == Some("1");
     let mut proposed = fitted.clone();
-    for &index in &sorted_indices {
-        if let Some(delta) = solve_normal_equations(normal[index]) {
-            proposed[index] = make_planet(
-                fitted[index].x + delta[0],
-                fitted[index].y + delta[1],
-                fitted[index].radius + delta[2],
-            );
+    let mut legacy_staged = || {
+        for &index in &sorted_indices {
+            if let Some(delta) = solve_normal_equations(normal[index]) {
+                proposed[index] = make_planet(
+                    fitted[index].x + delta[0],
+                    fitted[index].y + delta[1],
+                    fitted[index].radius + delta[2],
+                );
+            }
         }
-    }
 
-    let refinement_steps = [(4.0, 2.0), (1.5, 0.6), (0.4, 0.18), (0.12, 0.0)];
-    let mut staged = fitted.clone();
-    for &index in &sorted_indices {
-        let mut remaining_x = proposed[index].x - fitted[index].x;
-        let mut remaining_y = proposed[index].y - fitted[index].y;
-        let mut remaining_r = proposed[index].radius - fitted[index].radius;
-        let (mut x, mut y, mut radius) =
-            (fitted[index].x, fitted[index].y, fitted[index].radius);
-        for (position_step, radius_step) in refinement_steps {
-            let dx = remaining_x.clamp(-position_step, position_step);
-            let dy = remaining_y.clamp(-position_step, position_step);
-            let dr = remaining_r.clamp(-radius_step, radius_step);
-            x += dx;
-            y += dy;
-            radius += dr;
-            remaining_x -= dx;
-            remaining_y -= dy;
-            remaining_r -= dr;
+        let refinement_steps = [(4.0, 2.0), (1.5, 0.6), (0.4, 0.18), (0.12, 0.0)];
+        let mut staged = fitted.clone();
+        for &index in &sorted_indices {
+            let mut remaining_x = proposed[index].x - fitted[index].x;
+            let mut remaining_y = proposed[index].y - fitted[index].y;
+            let mut remaining_r = proposed[index].radius - fitted[index].radius;
+            let (mut x, mut y, mut radius) =
+                (fitted[index].x, fitted[index].y, fitted[index].radius);
+            for (position_step, radius_step) in refinement_steps {
+                let dx = remaining_x.clamp(-position_step, position_step);
+                let dy = remaining_y.clamp(-position_step, position_step);
+                let dr = remaining_r.clamp(-radius_step, radius_step);
+                x += dx;
+                y += dy;
+                radius += dr;
+                remaining_x -= dx;
+                remaining_y -= dy;
+                remaining_r -= dr;
+            }
+            staged[index] = make_planet(x, y, radius);
         }
-        staged[index] = make_planet(x, y, radius);
-    }
+        staged
+    };
+    let staged = if coupled_enabled {
+        coupled::propose(
+            &selected,
+            &fitted,
+            &sorted_indices[..sorted_indices.len().min(8)],
+            contacts,
+        )
+        .unwrap_or_else(legacy_staged)
+    } else {
+        legacy_staged()
+    };
 
     if staged != fitted {
         let affected_window_indices: Vec<usize> = selected
