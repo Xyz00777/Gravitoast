@@ -231,6 +231,78 @@ struct DeferredSend {
     selected_wire_miss: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HiddenSearchStamp {
+    epoch: usize,
+    gravity_version: usize,
+    origin: Point,
+}
+
+struct HiddenSearchResult {
+    stamp: HiddenSearchStamp,
+    target: Point,
+    target_id: u32,
+    target_generation: usize,
+    plans: Vec<ShotPlan>,
+    alternate_plans: Vec<ShotPlan>,
+}
+
+type HiddenSearchJob = (Point, JoinHandle<HiddenSearchResult>);
+
+fn hidden_search_result_is_current(
+    result: &HiddenSearchResult,
+    stamp: HiddenSearchStamp,
+    enemies: &[(u32, Point, usize)],
+) -> bool {
+    result.stamp == stamp
+        && enemies.contains(&(result.target_id, result.target, result.target_generation))
+}
+
+#[cfg(test)]
+mod hidden_search_tests {
+    use super::{hidden_search_result_is_current, HiddenSearchResult, HiddenSearchStamp};
+    use crate::protocol::Point;
+
+    #[test]
+    fn hidden_search_results_reject_stale_snapshot_or_path() {
+        // Given a result tagged with the search snapshot, When validating a newer
+        // gravity version or moved target, Then it cannot be consumed.
+        let origin = Point::new(10.0, 20.0);
+        let target = Point::new(80.0, 90.0);
+        let stamp = HiddenSearchStamp {
+            epoch: 3,
+            gravity_version: 7,
+            origin,
+        };
+        let result = HiddenSearchResult {
+            stamp,
+            target,
+            target_id: 2,
+            target_generation: 5,
+            plans: Vec::new(),
+            alternate_plans: Vec::new(),
+        };
+
+        assert!(hidden_search_result_is_current(
+            &result,
+            stamp,
+            &[(2, target, 5)]
+        ));
+        assert!(!hidden_search_result_is_current(
+            &result,
+            HiddenSearchStamp { gravity_version: 8, ..stamp },
+            &[(2, target, 5)]
+        ));
+        assert!(!hidden_search_result_is_current(
+            &result,
+            stamp,
+            &[(2, Point::new(81.0, 90.0), 5)]
+        ));
+        assert!(!hidden_search_result_is_current(&result, stamp, &[(2, target, 6)]));
+        assert!(!hidden_search_result_is_current(&result, stamp, &[(3, target, 5)]));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditSnapshot {
     pub gravity_cells: usize,
@@ -1384,6 +1456,10 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut round_epoch: usize = 0;
     let mut deferred_send: Option<DeferredSend> = None;
     let mut pending_volley: VecDeque<DeferredSend> = VecDeque::new();
+    let mut hidden_search_jobs: Vec<HiddenSearchJob> = Vec::with_capacity(2);
+    let mut hidden_search_ready: Vec<HiddenSearchResult> = Vec::with_capacity(4);
+    let mut hidden_search_recent: HashMap<Point, Instant> = HashMap::new();
+    let mut hidden_search_epoch = round_epoch;
     let mut peer_last_primary_shot: HashMap<u32, f64> = HashMap::new();
     let mut awaiting_launch_ack = false;
     let mut pending_launch_acks: VecDeque<(f64, f64, Instant)> = VecDeque::new();
@@ -3539,22 +3615,134 @@ pub fn run(options: Options) -> io::Result<()> {
                                     .collect();
                                 let crashed_angles = feedback.crashed_for_origin(ctx.origin);
                                 let recent_trajs = feedback.recent_trajectories();
-                                let mut volley = choose_hidden_multishot(
-                                    &ctx,
-                                    &mut gravity,
-                                    energy,
-                                    volley_budget,
-                                    &obstacles,
-                                    last_target_pt,
-                                    &exhausted,
-                                    &crashed_angles,
-                                    &recent_trajs,
-                                    if collect_alternates {
-                                        Some(&mut alternate_plans)
-                                    } else {
-                                        None
-                                    },
-                                );
+                                 let mut volley = if gravity.paths_seen < 4 || handout_enabled || !hidden_pipeline || ctx.min_slingshots > 0 {
+                                     choose_hidden_multishot(
+                                         &ctx, &mut gravity, energy, volley_budget, &obstacles,
+                                         last_target_pt, &exhausted, &crashed_angles, &recent_trajs,
+                                         collect_alternates.then_some(&mut alternate_plans),
+                                     )
+                                 } else {
+                                     let stamp = HiddenSearchStamp {
+                                         epoch: round_epoch,
+                                         gravity_version: gravity.planet_version,
+                                         origin: ctx.origin,
+                                     };
+                                     let now = Instant::now();
+                                     if hidden_search_epoch != round_epoch {
+                                         hidden_search_epoch = round_epoch;
+                                         hidden_search_recent.clear();
+                                     }
+                                     hidden_search_recent.retain(|_, until| *until > now);
+                                     let targets: Vec<_> = current_enemies.iter().map(|&(id, position)| {
+                                         (id, position, move_generations.get(&id).copied().unwrap_or(0))
+                                     }).collect();
+                                     hidden_search_ready.retain(|result| {
+                                         hidden_search_result_is_current(result, stamp, &targets)
+                                     });
+                                     while let Some(index) = hidden_search_jobs.iter().position(|(_, job)| job.is_finished()) {
+                                         let (target, job) = hidden_search_jobs.swap_remove(index);
+                                         hidden_search_recent.insert(target, now + Duration::from_millis(750));
+                                         if let Ok(result) = job.join() {
+                                             if !result.plans.is_empty() && hidden_search_ready.len() < 4
+                                                 && hidden_search_result_is_current(&result, stamp, &targets)
+                                             {
+                                                 logger.log("hidden search completed; candidate cached");
+                                                 hidden_search_ready.push(result);
+                                             }
+                                         }
+                                     }
+                                     let mut ranked_targets: Vec<(usize, Point)> = ctx
+                                        .enemies
+                                        .iter()
+                                        .copied()
+                                        .enumerate()
+                                        .collect();
+                                    ranked_targets.sort_by(|(_, a), (_, b)| {
+                                        (a.x - ctx.origin.x)
+                                            .hypot(a.y - ctx.origin.y)
+                                            .total_cmp(
+                                                &(b.x - ctx.origin.x)
+                                                    .hypot(b.y - ctx.origin.y),
+                                            )
+                                    });
+                                     for (index, target) in ranked_targets {
+                                         if hidden_search_jobs.len() == 2 || hidden_search_ready.len() + hidden_search_jobs.len() == 4 {
+                                             break;
+                                         }
+                                         if hidden_search_recent.contains_key(&target)
+                                             || hidden_search_ready.iter().any(|result| result.target == target)
+                                             || hidden_search_jobs.iter().any(|(pending, _)| *pending == target)
+                                         {
+                                             continue;
+                                         }
+                                         let (target_id, _, target_generation) = targets[index];
+                                        let mut search_context = ctx.clone();
+                                        search_context.enemies = vec![target];
+                                        search_context.enemy_weights = vec![ctx
+                                            .enemy_weights
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(0.0)];
+                                        search_context.blocked_enemies = ctx.blocked_enemies.clone();
+                                        let mut search_gravity = gravity.clone();
+                                        let search_obstacles = obstacles.clone();
+                                        let search_exhausted = exhausted.clone();
+                                        let search_crashed = crashed_angles.clone();
+                                        let search_trajectories = recent_trajs.clone();
+                                         let search_collect_alternates = collect_alternates;
+                                         hidden_search_jobs.push((target, thread::spawn(move || {
+                                            let mut alternate_plans = Vec::new();
+                                            let plans = choose_hidden_multishot(
+                                                &search_context,
+                                                &mut search_gravity,
+                                                energy,
+                                                volley_budget.min(1),
+                                                &search_obstacles,
+                                                last_target_pt,
+                                                &search_exhausted,
+                                                &search_crashed,
+                                                &search_trajectories,
+                                                if search_collect_alternates {
+                                                    Some(&mut alternate_plans)
+                                                } else {
+                                                    None
+                                                },
+                                            );
+                                            HiddenSearchResult {
+                                                 stamp,
+                                                 target,
+                                                 target_id,
+                                                 target_generation,
+                                                plans,
+                                                alternate_plans,
+                                            }
+                                         })));
+                                         logger.log(&format!("hidden search queued: target=({:.1},{:.1}) running={} ready={}", target.x, target.y, hidden_search_jobs.len(), hidden_search_ready.len()));
+                                     }
+                                     hidden_search_ready.sort_by(|a, b| {
+                                        (a.target.x - ctx.origin.x)
+                                            .hypot(a.target.y - ctx.origin.y)
+                                            .total_cmp(
+                                                &(b.target.x - ctx.origin.x)
+                                                    .hypot(b.target.y - ctx.origin.y),
+                                            )
+                                    });
+                                     if let Some(index) = hidden_search_ready.iter().position(|result| {
+                                         result.plans.first().is_some_and(|plan| plan.speed <= energy)
+                                     }) {
+                                         let result = hidden_search_ready.remove(index);
+                                         hidden_search_recent.insert(result.target, now + Duration::from_millis(750));
+                                         alternate_plans.extend(result.alternate_plans);
+                                         result.plans
+                                     } else {
+                                         fire_debug.note("background_search");
+                                         waiting_for_energy = true;
+                                         pending_context = None;
+                                         energy_request_pending = false;
+                                         energy_retry_at = Some(now + Duration::from_millis(200));
+                                         continue;
+                                     }
+                                 };
                                 if !volley.is_empty() {
                                     plan = Some(volley.remove(0));
                                     extra_plans = volley;

@@ -244,7 +244,7 @@ impl AccelerationCell {
 
 pub type CellResidualEntry = (f64, f64, f64, f64, f64, usize);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GravityField {
     pub id: u64,
     pub cells: HashMap<(i32, i32), AccelerationCell>,
