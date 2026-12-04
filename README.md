@@ -61,8 +61,10 @@ Common options:
 - `--animate-name`, `--name-animation PRESET`, `--name-animation-frames FRAMES`, `--name-animation-interval SECONDS`: animated player name presets (`spinner`, `marquee`, `typewriter`, `scanner`, `bounce`, `glitch`)
 - `--dummy`: passive target mode (connects and drains packets without planning or firing)
 - `--hidden-planner`: run the hidden planner even when authoritative planet records are provided
-- `--debug`: write per-shot diagnostics to `nwbot-debug-NAME-PID.log`
-- `--debug-fire`: print a once-per-second `fire debug:` line explaining the most recent reason no shot was launched (`planner_no_candidate`, `wire_unverified`, `speed_gate`, `insufficient_energy`, `round_pending`, `intermission`, `ring_guard`, `peer_claim`, `concurrency_cap`, `await_ack`, `no_unclaimed_enemies`, `shot_fired`), with energy, in-flight count, and byte budget. Also enabled by `NW_DEBUG_FIRE=1`.
+- `--debug-level off|info|debug|trace`: single verbosity option (env `NW_DEBUG_LEVEL`; legacy `--debug`, `--debug-fire`, `NW_DEBUG_FIRE=1`, `NW_DEBUG=1` still work and map onto it):
+  - `info`: once-per-second `fire debug:` line with the most recent firing reason, reason age, energy, in-flight count, and byte budget.
+  - `debug`: also writes per-shot diagnostics to `nwbot-debug-NAME-PID.log` and records every firing-gate reason (`planner_no_candidate`, `wire_unverified`, `speed_gate`, `insufficient_energy`, `round_pending`, `intermission`, `ring_guard`, `history_guard`, `peer_claim`, `concurrency_cap`, `await_ack`, `no_unengaged_opponent`, `byte_budget`, `shot_fired`).
+  - `trace`: also prints `fire gate:` lines when a firing gate blocks and includes `hist`, `ring`, `unengaged`, and `locks` in the `fire debug:` line.
 - `--visualize`, `--visualize-port PORT`, `--export-viz PATH`: interactive tactical browser visualizer
 - `--audit-resets`: enforce clean state snapshots across round boundaries
 
