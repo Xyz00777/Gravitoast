@@ -96,7 +96,7 @@ impl FireDebug {
     }
 
     pub fn note(&mut self, reason: &'static str) {
-        if !self.level.verbose_log() || self.reason == reason {
+        if !self.level.fire_report() || self.reason == reason {
             return;
         }
         self.reason = reason;
@@ -105,7 +105,7 @@ impl FireDebug {
     }
 
     pub fn note_gate(&mut self, gate: GateSnapshot) {
-        if !self.level.verbose_log() {
+        if !self.level.fire_report() {
             return;
         }
         let changed = self.reason != gate.reason;
@@ -173,6 +173,13 @@ mod tests {
         assert!(DebugLevel::Debug < DebugLevel::Trace);
         assert_eq!(DebugLevel::parse("trace"), Some(DebugLevel::Trace));
         assert_eq!(DebugLevel::parse("verbose"), None);
+    }
+
+    #[test]
+    fn info_level_records_firing_reasons() {
+        let mut debug = FireDebug::new(DebugLevel::Info);
+        debug.note("planner_no_candidate");
+        assert_eq!(debug.reason, "planner_no_candidate");
     }
 
     #[test]
