@@ -211,6 +211,18 @@ fn early_candidate_is_rejected_when_its_speed_angle_crashed() {
 }
 
 #[test]
+fn signed_miss_root_uses_one_probe_on_linear_branch() {
+    let samples = [(-4.0, -5.5, 0), (0.0, -1.5, 0), (4.0, 2.5, 0)];
+    let mut probes = 0;
+    let root = signed_miss_root(&samples, 0, |angle| {
+        probes += 1;
+        Some((angle - 1.5, 0))
+    });
+    assert_eq!(root, Some(1.5));
+    assert_eq!(probes, 1);
+}
+
+#[test]
 fn signed_miss_root_falls_back_for_invalid_target_and_nonmonotone_branch() {
     // Given samples from a nonmonotone or mismatched route
     let nonmonotone = [(-2.0, -1.0, 3), (0.0, 2.0, 3), (2.0, -1.0, 3)];

@@ -34,8 +34,14 @@ pub(super) fn signed_miss_root(
         return Some(high.0);
     }
 
-    for _ in 0..MAX_ROOT_STEPS {
-        let angle = (low.0 + high.0) * 0.5;
+    for step in 0..MAX_ROOT_STEPS {
+        let span = high.0 - low.0;
+        let fraction = -low.1 / (high.1 - low.1);
+        let angle = if step % 2 == 0 && (0.0625..=0.9375).contains(&fraction) {
+            low.0 + span * fraction
+        } else {
+            (low.0 + high.0) * 0.5
+        };
         let (miss, target) = evaluate(angle)?;
         if !miss.is_finite() || target != target_index {
             return None;
