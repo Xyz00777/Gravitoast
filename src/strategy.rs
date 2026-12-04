@@ -1510,7 +1510,12 @@ fn eval_hidden_single_impl<const TRACK_POSITIONS: bool>(
         let ny = y + vy * dt + ay * dt_sq_half;
         if dt <= 0.1 {
             for p in 0..n_planets {
-                let clearance = (nx - l_px[p]).hypot(ny - l_py[p]) - l_pr[p];
+                let dx = nx - l_px[p];
+                let dy = ny - l_py[p];
+                if dx.abs().max(dy.abs()) - l_pr[p] > min_planet_clearance + 1e-9 {
+                    continue;
+                }
+                let clearance = dx.hypot(dy) - l_pr[p];
                 if clearance < min_planet_clearance {
                     min_planet_clearance = clearance;
                 }
@@ -1555,6 +1560,13 @@ fn eval_hidden_single_impl<const TRACK_POSITIONS: bool>(
         conf_total += step_c;
         if !hit_obs {
             for p in 0..n_planets {
+                // Reject outside the segment's expanded bounds before projecting.
+                let pad = l_pr[p] + 1e-9;
+                if (nx - l_px[p]).abs() > pad + abs_dx
+                    || (ny - l_py[p]).abs() > pad + abs_dy
+                {
+                    continue;
+                }
                 let d_planet_sq = if seg_sq == 0.0 {
                     (nx - l_px[p]).powi(2) + (ny - l_py[p]).powi(2)
                 } else {
