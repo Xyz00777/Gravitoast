@@ -12,7 +12,8 @@ use newtonwars_bot::aim_feedback::{
     evaluate_miss, miss_geometry, AimFeedback, ShotKey, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS,
 };
 use newtonwars_bot::bot::{
-    matching_shot_index, name_animation_frames, name_animation_interval, run, Options, ShotRecord,
+    fire_debug::DebugLevel, matching_shot_index, name_animation_frames, name_animation_interval,
+    run, Options, ShotRecord,
 };
 use newtonwars_bot::flight_tracking::{Flight, FlightTracker, ShotSignal, TargetLock};
 use newtonwars_bot::gravity::{spawn_band_ok, spawn_potential, GravityField, ImpactCluster};
@@ -876,7 +877,7 @@ fn live_tcp_v9_protocol_roundtrip_and_reset_audit() {
     });
 
     let mut opts = Options::new("127.0.0.1", port, "search", "TestV9");
-    opts.debug = true;
+    opts.debug_level = DebugLevel::Debug;
     opts.audit_resets = true;
     opts.debug_log_path = Some(log_path);
     opts.threads = Some(2);
@@ -1066,7 +1067,7 @@ fn live_tcp_v10_protocol_config_and_round_reset() {
 
     let mut opts = Options::new("127.0.0.1", port, "search", "TestV10");
     opts.protocol_version = 10;
-    opts.debug = true;
+    opts.debug_level = DebugLevel::Debug;
     opts.debug_log_path = Some(log_path);
     opts.threads = Some(2);
     let _ = run(opts);

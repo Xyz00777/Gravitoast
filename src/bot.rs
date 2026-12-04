@@ -40,7 +40,7 @@ use crate::visualizer::{
     classify_visual_planet_contact, BotVisualizer, VisualPlanetGeometry,
 };
 
-mod fire_debug;
+pub mod fire_debug;
 mod telemetry;
 
 pub const NAME_MAX_LENGTH: usize = 15;
@@ -66,8 +66,7 @@ pub struct Options {
     pub port: u16,
     pub mode: String,
     pub name: String,
-    pub debug: bool,
-    pub debug_fire: bool,
+    pub debug_level: fire_debug::DebugLevel,
     pub name_animation: Option<String>,
     pub name_animation_frames: Option<Vec<String>>,
     pub name_animation_interval: Option<f64>,
@@ -94,8 +93,7 @@ impl Options {
             port,
             mode: mode.into(),
             name: name.into(),
-            debug: false,
-            debug_fire: false,
+            debug_level: fire_debug::DebugLevel::Off,
             name_animation: None,
             name_animation_frames: None,
             name_animation_interval: None,
@@ -174,6 +172,31 @@ pub fn matching_shot_index(
         }
     }
     None
+}
+
+fn shot_history_blocks_firing(history_len: usize, live_shots: usize, cap: usize) -> bool {
+    history_len >= cap || live_shots >= cap
+}
+
+fn take_finished_shot_record(
+    history: &mut VecDeque<ShotRecord>,
+    shot_id: Option<u64>,
+    round_id: Option<u32>,
+    angle: f64,
+    speed: f64,
+) -> Option<ShotRecord> {
+    let index = shot_id
+        .and_then(|id| {
+            history.iter().position(|record| {
+                record.server_shot_id == Some(id) && record.server_round_id == round_id
+            })
+        })
+        .or_else(|| {
+            history.iter().position(|record| {
+                (record.angle - angle).abs() <= 1e-2 && (record.speed - speed).abs() <= 1e-4
+            })
+        })?;
+    history.remove(index)
 }
 
 fn invalidate_player_target(
@@ -283,7 +306,7 @@ impl DebugLogger {
                 path: Some(custom.clone()),
             };
         }
-        if options.debug {
+        if options.debug_level.verbose_log() {
             let slug: String = options
                 .name
                 .chars()
@@ -1326,7 +1349,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut telemetry_energy: Option<f64> = None;
     let mut next_telemetry_at = Instant::now() + Duration::from_secs(1);
     let mut telemetry_window_at = Instant::now();
-    let mut fire_debug = fire_debug::FireDebug::new(options.debug_fire);
+    let mut fire_debug = fire_debug::FireDebug::new(options.debug_level);
     let mut fire_debug_line_at = Instant::now();
     let mut energy_stalled_below_10: Option<(f64, f64)> = None;
     let mut last_shot_sent_at: Option<Instant> = None;
@@ -1449,21 +1472,21 @@ pub fn run(options: Options) -> io::Result<()> {
                 telemetry_energy.map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
             );
             let _ = io::stdout().flush();
-            if options.debug_fire && fire_debug_line_at <= now_inst {
+            if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
                 println!(
                     "{}",
-                    fire_debug.report(
+                    fire_debug.report(&fire_debug::FireReport {
                         now_s,
-                        telemetry_energy.unwrap_or(_last_known_energy),
-                        live_own_shots,
-                        effective_max_shots,
-                        waiting_for_energy,
-                        awaiting_launch_ack,
-                        round_boundary_pending,
-                        intermission_suspected,
-                        deferred_send.is_some(),
-                        &remaining_budget,
-                    )
+                        energy: telemetry_energy.unwrap_or(_last_known_energy),
+                        live_shots: live_own_shots,
+                        cap: effective_max_shots,
+                        waiting: waiting_for_energy,
+                        ack: awaiting_launch_ack,
+                        round_pending: round_boundary_pending,
+                        intermission: intermission_suspected,
+                        deferred: deferred_send.is_some(),
+                        budget: &remaining_budget,
+                    })
                 );
                 let _ = io::stdout().flush();
                 fire_debug_line_at = now_inst + Duration::from_secs(1);
@@ -2564,6 +2587,17 @@ pub fn run(options: Options) -> io::Result<()> {
                             };
                         if matches_current {
                             live_own_shots -= 1;
+                            if path.is_empty() {
+                                if let Some(finished) = take_finished_shot_record(
+                                    &mut shot_history,
+                                    shot_id.filter(|&id| id > 0),
+                                    round_id,
+                                    angle,
+                                    speed,
+                                ) {
+                                    launch_times.remove(&finished.seq);
+                                }
+                            }
                         }
                     }
                 }
@@ -4679,6 +4713,16 @@ pub fn run(options: Options) -> io::Result<()> {
             || round_boundary_pending
             || (live_informed_mode && has_pending_data(&connection)?)
         {
+            fire_debug.note_gate(fire_debug::GateSnapshot {
+                reason: "deferred_or_round",
+                history: shot_history.len(),
+                ring: own_ring_slots[(own_ring_cursor + 1) % 16].is_some(),
+                unengaged: players
+                    .keys()
+                    .filter(|&&pid| Some(pid) != own_id && !in_flight_targets.contains_key(&pid))
+                    .count(),
+                locks: in_flight_targets.len(),
+            });
             continue;
         }
         let now_m_inst = Instant::now();
@@ -4689,8 +4733,11 @@ pub fn run(options: Options) -> io::Result<()> {
             }
         }
         let ring_guard = own_ring_slots[(own_ring_cursor + 1) % 16].is_some();
-        let history_guard = shot_history.len() >= effective_max_shots
-            || live_own_shots >= effective_max_shots;
+        let history_guard = shot_history_blocks_firing(
+            shot_history.len(),
+            live_own_shots,
+            effective_max_shots,
+        );
         let live_informed_guard = live_informed_mode
             && ((if hidden_pipeline {
                 history_guard
@@ -4707,6 +4754,24 @@ pub fn run(options: Options) -> io::Result<()> {
                 started || !shot_history.is_empty() || live_own_shots > 0
             }
         {
+            fire_debug.note_gate(fire_debug::GateSnapshot {
+                reason: if ring_guard {
+                    "ring_guard"
+                } else if history_guard {
+                    "history_guard"
+                } else if awaiting_launch_ack {
+                    "await_ack"
+                } else {
+                    "firing_guard"
+                },
+                history: shot_history.len(),
+                ring: ring_guard,
+                unengaged: players
+                    .keys()
+                    .filter(|&&pid| Some(pid) != own_id && !in_flight_targets.contains_key(&pid))
+                    .count(),
+                locks: in_flight_targets.len(),
+            });
             continue;
         }
 
@@ -4743,6 +4808,7 @@ pub fn run(options: Options) -> io::Result<()> {
             }
         }
         if intermission_suspected {
+            fire_debug.note("intermission");
             continue;
         }
 
@@ -4804,6 +4870,13 @@ pub fn run(options: Options) -> io::Result<()> {
         let unengaged: Vec<Point> = unengaged_pairs.iter().map(|&(_, pt)| pt).collect();
 
         if unengaged.is_empty() {
+            fire_debug.note_gate(fire_debug::GateSnapshot {
+                reason: "no_unengaged_opponent",
+                history: shot_history.len(),
+                ring: ring_guard,
+                unengaged: 0,
+                locks: in_flight_targets.len(),
+            });
             pending_context = None;
             energy_request_pending = false;
             waiting_for_energy = false;
@@ -4864,6 +4937,7 @@ pub fn run(options: Options) -> io::Result<()> {
             if limiter.effective_rate() > 0.0
                 && limiter.remaining_byte_budget() < 2.0 + POLL_RESERVE
             {
+                fire_debug.note("byte_budget");
                 energy_retry_at = Some(Instant::now() + delay);
                 waiting_for_energy = true;
                 continue;
@@ -4906,8 +4980,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     let mut name_animation: Option<String> = None;
     let mut name_animation_frames: Option<Vec<String>> = None;
     let mut name_animation_interval: Option<f64> = None;
-    let mut debug = false;
-    let mut debug_fire = false;
+    let mut debug_level = fire_debug::DebugLevel::Off;
     let mut visualize = false;
     let mut visualize_port: u16 = 8080;
     let mut export_viz: Option<PathBuf> = None;
@@ -4926,7 +4999,8 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                      (legacy alias: --remote-byte-rate B)\n\
                      [--dummy] [--hidden-planner] [--compare-real-planets] [--animate-name] [--name-animation PRESET]\n\
                      [--name-animation-frames F1|F2] [--name-animation-interval S]\n\
-                     [--debug] [--debug-fire] [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
+                     [--debug-level off|info|debug|trace] (legacy: --debug, --debug-fire)\n\
+                     [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
                      [--threads N] [--audit-resets] [--protocol-version N]"
                 );
                 return Err(0);
@@ -5044,8 +5118,17 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                 }
                 name_animation_interval = Some(v);
             }
-            "--debug" => debug = true,
-            "--debug-fire" => debug_fire = true,
+            "--debug-level" => {
+                i += 1;
+                let val = args.get(i).map(String::as_str).unwrap_or("");
+                let Some(level) = fire_debug::DebugLevel::parse(val) else {
+                    eprintln!("error: --debug-level must be one of: off, info, debug, trace");
+                    return Err(2);
+                };
+                debug_level = debug_level.max(level);
+            }
+            "--debug" => debug_level = debug_level.max(fire_debug::DebugLevel::Debug),
+            "--debug-fire" => debug_level = debug_level.max(fire_debug::DebugLevel::Info),
             "--visualize" => visualize = true,
             "--visualize-port" => {
                 i += 1;
@@ -5128,8 +5211,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     }
 
     let mut opts = Options::new(host, port, mode, name);
-    opts.debug = debug;
-    opts.debug_fire = debug_fire || std::env::var("NW_DEBUG_FIRE").ok().as_deref() == Some("1");
+    opts.debug_level = debug_level.max(fire_debug::DebugLevel::from_env());
     opts.name_animation = preset;
     opts.name_animation_frames = name_animation_frames;
     opts.name_animation_interval = name_animation_interval;
@@ -5167,13 +5249,14 @@ pub fn cli_main(audit_default: bool) -> i32 {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{
-        clear_own_ring_slot, compute_contender_deconfliction, invalidate_player_target,
-        parse_cli_args,
-        update_energy_stall_below_10, OwnRingSlot,
+        clear_own_ring_slot, compute_contender_deconfliction, fire_debug, invalidate_player_target,
+        parse_cli_args, shot_history_blocks_firing, take_finished_shot_record,
+        update_energy_stall_below_10, OwnRingSlot, ShotRecord,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
     use crate::protocol::Point;
-    use std::collections::HashMap;
+    use crate::strategy::{AimContext, ShotPlan};
+    use std::collections::{HashMap, VecDeque};
 
     #[test]
     fn player_leave_invalidates_reservation_for_same_coordinate_respawn() {
@@ -5188,6 +5271,67 @@ mod lifecycle_tests {
         // Then a same-coordinate return belongs to a new generation without the old lock.
         assert_eq!(generations.get(&player_id), Some(&4));
         assert!(!reservations.contains_key(&player_id));
+    }
+
+    #[test]
+    fn finished_shot_without_path_stops_blocking_firing() {
+        // Given four live records at the concurrency cap, one already finished by the server.
+        let mut history = VecDeque::new();
+        for seq in 0..4u64 {
+            history.push_back(ShotRecord {
+                seq,
+                angle: 20.0 + seq as f64,
+                speed: 20.0,
+                origin: Point::new(100.0, 200.0),
+                context: AimContext::new(Point::new(100.0, 200.0), Vec::new(), 0, 0),
+                plan: ShotPlan::new(20.0, 20.0, false, Point::new(300.0, 400.0)),
+                target_pid: None,
+                target_generation: 0,
+                target_point: Point::new(300.0, 400.0),
+                safety_expires_at: 100.0,
+                target_moved: false,
+                server_shot_id: Some(seq + 1),
+                server_round_id: Some(7),
+            });
+        }
+        assert!(shot_history_blocks_firing(history.len(), 0, 4));
+
+        // When ShotFin for that shot arrives without a trajectory path.
+        let removed = take_finished_shot_record(&mut history, Some(2), Some(7), 21.0, 20.0);
+
+        // Then the finished record is gone and firing is no longer blocked by history.
+        assert_eq!(removed.map(|record| record.seq), Some(1));
+        assert_eq!(history.len(), 3);
+        assert!(!shot_history_blocks_firing(history.len(), 0, 4));
+    }
+
+    #[test]
+    fn debug_level_option_and_legacy_flags_select_verbosity() {
+        // Given each supported debug spelling, When options are parsed,
+        // Then the corresponding verbosity level is selected.
+        for (flag, expected) in [
+            (vec!["--debug-level", "trace"], fire_debug::DebugLevel::Trace),
+            (vec!["--debug-level", "info"], fire_debug::DebugLevel::Info),
+            (vec!["--debug"], fire_debug::DebugLevel::Debug),
+            (vec!["--debug-fire"], fire_debug::DebugLevel::Info),
+        ] {
+            let mut args = vec!["bot".to_string(), "localhost".to_string()];
+            args.extend(flag.into_iter().map(ToString::to_string));
+            let options = parse_cli_args(&args, false).expect("valid debug option");
+            assert_eq!(options.debug_level, expected);
+        }
+    }
+
+    #[test]
+    fn debug_level_rejects_unknown_verbosity() {
+        // Given an unknown debug level, When options are parsed, Then parsing fails.
+        let args = vec![
+            "bot".to_string(),
+            "localhost".to_string(),
+            "--debug-level".to_string(),
+            "verbose".to_string(),
+        ];
+        assert!(matches!(parse_cli_args(&args, false), Err(2)));
     }
 
     #[test]

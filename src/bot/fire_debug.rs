@@ -1,57 +1,222 @@
+use std::env;
+use std::io::Write;
+use std::time::Duration;
 use std::time::Instant;
 
-pub(super) struct FireDebug {
-    enabled: bool,
-    reason: &'static str,
-    changed_at: Instant,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DebugLevel {
+    Off,
+    Info,
+    Debug,
+    Trace,
 }
 
-impl FireDebug {
-    pub(super) fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            reason: "starting",
-            changed_at: Instant::now(),
+impl DebugLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "trace" => Some(Self::Trace),
+            _ => None,
         }
     }
 
-    pub(super) fn note(&mut self, reason: &'static str) {
-        if !self.enabled || self.reason == reason {
+    pub fn from_env() -> Self {
+        let from_level = env::var("NW_DEBUG_LEVEL")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or(Self::Off);
+        let legacy_fire = if env::var("NW_DEBUG_FIRE").ok().as_deref() == Some("1") {
+            Self::Info
+        } else {
+            Self::Off
+        };
+        let legacy_debug = if env::var("NW_DEBUG").ok().as_deref() == Some("1") {
+            Self::Debug
+        } else {
+            Self::Off
+        };
+        from_level.max(legacy_fire).max(legacy_debug)
+    }
+
+    pub fn fire_report(self) -> bool {
+        self >= Self::Info
+    }
+
+    pub fn verbose_log(self) -> bool {
+        self >= Self::Debug
+    }
+
+    pub fn gate_trace(self) -> bool {
+        self >= Self::Trace
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GateSnapshot {
+    pub reason: &'static str,
+    pub history: usize,
+    pub ring: bool,
+    pub unengaged: usize,
+    pub locks: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FireReport<'a> {
+    pub now_s: f64,
+    pub energy: f64,
+    pub live_shots: usize,
+    pub cap: usize,
+    pub waiting: bool,
+    pub ack: bool,
+    pub round_pending: bool,
+    pub intermission: bool,
+    pub deferred: bool,
+    pub budget: &'a str,
+}
+
+pub struct FireDebug {
+    level: DebugLevel,
+    reason: &'static str,
+    changed_at: Instant,
+    gate: Option<GateSnapshot>,
+    last_trace_at: Option<Instant>,
+}
+
+impl FireDebug {
+    pub fn new(level: DebugLevel) -> Self {
+        Self {
+            level,
+            reason: "starting",
+            changed_at: Instant::now(),
+            gate: None,
+            last_trace_at: None,
+        }
+    }
+
+    pub fn note(&mut self, reason: &'static str) {
+        if !self.level.verbose_log() || self.reason == reason {
             return;
         }
         self.reason = reason;
         self.changed_at = Instant::now();
+        self.gate = None;
     }
 
-    pub(super) fn report(&self, now_s: f64, energy: f64, live_shots: usize, cap: usize, waiting: bool, ack: bool, round_pending: bool, intermission: bool, deferred: bool, budget: &str) -> String {
+    pub fn note_gate(&mut self, gate: GateSnapshot) {
+        if !self.level.verbose_log() {
+            return;
+        }
+        let changed = self.reason != gate.reason;
+        self.reason = gate.reason;
+        self.changed_at = Instant::now();
+        self.gate = Some(gate);
+        if changed && self.level.gate_trace() {
+            self.print_gate(gate);
+        }
+    }
+
+    pub fn trace_gate(&mut self, gate: GateSnapshot) {
+        if !self.level.gate_trace() {
+            return;
+        }
+        let due = self
+            .last_trace_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if due {
+            self.print_gate(gate);
+        }
+    }
+
+    fn print_gate(&mut self, gate: GateSnapshot) {
+        println!(
+            "fire gate: reason={} hist={} ring={} unengaged={} locks={}",
+            gate.reason, gate.history, gate.ring, gate.unengaged, gate.locks
+        );
+        let _ = std::io::stdout().flush();
+        self.last_trace_at = Some(Instant::now());
+    }
+
+    pub fn report(&self, report: &FireReport<'_>) -> String {
+        let gate = self.gate.map_or_else(String::new, |gate| {
+            format!(
+                " hist={}/{} ring={} unengaged={} locks={}",
+                gate.history, report.cap, gate.ring, gate.unengaged, gate.locks
+            )
+        });
         format!(
-            "fire debug: t={now_s:.1}s reason={} reason_age={:.1}s energy={energy:.2} live_shots={live_shots}/{cap} waiting={waiting} await_ack={ack} round_pending={round_pending} intermission={intermission} deferred={deferred} byte_budget={budget}",
+            "fire debug: t={:.1}s reason={} reason_age={:.1}s energy={:.2} live_shots={}/{} waiting={} await_ack={} round_pending={} intermission={} deferred={} byte_budget={}{gate}",
+            report.now_s,
             self.reason,
             self.changed_at.elapsed().as_secs_f64(),
+            report.energy,
+            report.live_shots,
+            report.cap,
+            report.waiting,
+            report.ack,
+            report.round_pending,
+            report.intermission,
+            report.deferred,
+            report.budget,
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::FireDebug;
+    use super::{DebugLevel, FireDebug, FireReport, GateSnapshot};
+
+    #[test]
+    fn debug_levels_order_by_verbosity() {
+        assert!(DebugLevel::Info < DebugLevel::Debug);
+        assert!(DebugLevel::Debug < DebugLevel::Trace);
+        assert_eq!(DebugLevel::parse("trace"), Some(DebugLevel::Trace));
+        assert_eq!(DebugLevel::parse("verbose"), None);
+    }
 
     #[test]
     fn note_tracks_most_recent_reason_and_age() {
-        let mut debug = FireDebug::new(true);
-        debug.note("no_plan");
-        assert_eq!(debug.reason, "no_plan");
-        debug.note("no_plan");
-        assert_eq!(debug.reason, "no_plan");
+        let mut debug = FireDebug::new(DebugLevel::Debug);
+        debug.note("planner_no_candidate");
+        assert_eq!(debug.reason, "planner_no_candidate");
+        debug.note("planner_no_candidate");
+        assert_eq!(debug.reason, "planner_no_candidate");
         debug.note("wire_unverified");
         assert_eq!(debug.reason, "wire_unverified");
         assert!(debug.changed_at.elapsed().as_secs_f64() < 1.0);
     }
 
     #[test]
-    fn disabled_debug_ignores_notes() {
-        let mut debug = FireDebug::new(false);
-        debug.note("no_plan");
+    fn off_level_ignores_notes() {
+        let mut debug = FireDebug::new(DebugLevel::Off);
+        debug.note("planner_no_candidate");
         assert_eq!(debug.reason, "starting");
+    }
+
+    #[test]
+    fn gate_snapshot_records_stall_state() {
+        let mut debug = FireDebug::new(DebugLevel::Debug);
+        debug.note_gate(GateSnapshot {
+            reason: "history_guard",
+            history: 4,
+            ring: false,
+            unengaged: 1,
+            locks: 0,
+        });
+        let report = debug.report(&FireReport {
+            now_s: 1.0,
+            energy: 20.0,
+            live_shots: 0,
+            cap: 4,
+            waiting: false,
+            ack: false,
+            round_pending: false,
+            intermission: false,
+            deferred: false,
+            budget: "10 B",
+        });
+        assert!(report.contains("reason=history_guard"));
+        assert!(report.contains("hist=4/4 ring=false unengaged=1 locks=0"));
     }
 }
