@@ -62,6 +62,7 @@ Common options:
 - `--dummy`: passive target mode (connects and drains packets without planning or firing)
 - `--hidden-planner`: run the hidden planner even when authoritative planet records are provided
 - `--debug`: write per-shot diagnostics to `nwbot-debug-NAME-PID.log`
+- `--debug-fire`: print a once-per-second `fire debug:` line explaining the most recent reason no shot was launched (`planner_no_candidate`, `wire_unverified`, `speed_gate`, `insufficient_energy`, `round_pending`, `intermission`, `ring_guard`, `peer_claim`, `concurrency_cap`, `await_ack`, `no_unclaimed_enemies`, `shot_fired`), with energy, in-flight count, and byte budget. Also enabled by `NW_DEBUG_FIRE=1`.
 - `--visualize`, `--visualize-port PORT`, `--export-viz PATH`: interactive tactical browser visualizer
 - `--audit-resets`: enforce clean state snapshots across round boundaries
 

@@ -40,6 +40,7 @@ use crate::visualizer::{
     classify_visual_planet_contact, BotVisualizer, VisualPlanetGeometry,
 };
 
+mod fire_debug;
 mod telemetry;
 
 pub const NAME_MAX_LENGTH: usize = 15;
@@ -66,6 +67,7 @@ pub struct Options {
     pub mode: String,
     pub name: String,
     pub debug: bool,
+    pub debug_fire: bool,
     pub name_animation: Option<String>,
     pub name_animation_frames: Option<Vec<String>>,
     pub name_animation_interval: Option<f64>,
@@ -93,6 +95,7 @@ impl Options {
             mode: mode.into(),
             name: name.into(),
             debug: false,
+            debug_fire: false,
             name_animation: None,
             name_animation_frames: None,
             name_animation_interval: None,
@@ -1323,6 +1326,8 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut telemetry_energy: Option<f64> = None;
     let mut next_telemetry_at = Instant::now() + Duration::from_secs(1);
     let mut telemetry_window_at = Instant::now();
+    let mut fire_debug = fire_debug::FireDebug::new(options.debug_fire);
+    let mut fire_debug_line_at = Instant::now();
     let mut energy_stalled_below_10: Option<(f64, f64)> = None;
     let mut last_shot_sent_at: Option<Instant> = None;
     let min_shot_interval = options
@@ -1444,6 +1449,25 @@ pub fn run(options: Options) -> io::Result<()> {
                 telemetry_energy.map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
             );
             let _ = io::stdout().flush();
+            if options.debug_fire && fire_debug_line_at <= now_inst {
+                println!(
+                    "{}",
+                    fire_debug.report(
+                        now_s,
+                        telemetry_energy.unwrap_or(_last_known_energy),
+                        live_own_shots,
+                        effective_max_shots,
+                        waiting_for_energy,
+                        awaiting_launch_ack,
+                        round_boundary_pending,
+                        intermission_suspected,
+                        deferred_send.is_some(),
+                        &remaining_budget,
+                    )
+                );
+                let _ = io::stdout().flush();
+                fire_debug_line_at = now_inst + Duration::from_secs(1);
+            }
             telemetry_window_at = now_inst;
             next_telemetry_at = now_inst + Duration::from_secs(1);
         }
@@ -2356,6 +2380,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 }
                 if Some(player_id) == own_id && speed >= 5.0 {
                     live_own_shots += 1;
+                    fire_debug.note("shot_fired");
                     println!("shot accepted: speed={speed:.1}, angle={angle:.2}°");
                     let _ = io::stdout().flush();
                     if let Some(pos) = pending_launch_acks
@@ -3075,6 +3100,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         || intermission_suspected
                         || own_ring_slots[(own_ring_cursor + 1) % 16].is_some()
                     {
+                        fire_debug.note("energy_gate_busy");
                         waiting_for_energy = true;
                         energy_retry_at = Some(Instant::now() + Duration::from_secs_f64(0.08));
                         continue;
@@ -3095,6 +3121,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         || (!hidden_pipeline
                             && (!shot_history.is_empty() || live_own_shots > 0 || started))
                     {
+                        fire_debug.note(if at_concurrency_cap { "concurrency_cap" } else { "await_ack" });
                         waiting_for_energy = false;
                         pending_context = None;
                         continue;
@@ -3300,6 +3327,7 @@ pub fn run(options: Options) -> io::Result<()> {
                             !peer_assigned.contains(pid) || own_assigned.contains(pid)
                         });
                         if current_enemies.is_empty() {
+                            fire_debug.note("no_unclaimed_enemies");
                             waiting_for_energy = true;
                             pending_context = None;
                             energy_retry_at =
@@ -3631,6 +3659,7 @@ pub fn run(options: Options) -> io::Result<()> {
                             }
                         }
                         let Some(mut chosen_plan) = plan else {
+                            fire_debug.note("planner_no_candidate");
                             waiting_for_energy = true;
                             energy_retry_at = Some(
                                 Instant::now() + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
@@ -3730,6 +3759,7 @@ pub fn run(options: Options) -> io::Result<()> {
                                 continue;
                             }
                             if chosen_plan.learned_field && !choice.verified_hit {
+                                fire_debug.note("wire_unverified");
                                 logger.log(&format!(
                                     "deferred unverified hidden plan: {}; target=({:.1},{:.1})",
                                     choice.reason.as_str(),
@@ -3791,6 +3821,7 @@ pub fn run(options: Options) -> io::Result<()> {
                             && enforce_speed_10
                             && wire_spd < 10.0)
                         {
+                            fire_debug.note("speed_gate");
                             waiting_for_energy = true;
                             pending_context = None;
                             energy_request_pending = false;
@@ -4229,6 +4260,19 @@ pub fn run(options: Options) -> io::Result<()> {
                             || slow_hidden_plan
                             || peer_claim_invalid
                         {
+                            fire_debug.note(if round_boundary_pending {
+                                "round_pending"
+                            } else if intermission_suspected {
+                                "intermission"
+                            } else if ring_guard {
+                                "ring_guard"
+                            } else if !(_last_known_energy >= wire_spd) {
+                                "insufficient_energy"
+                            } else if slow_hidden_plan {
+                                "slow_hidden_plan"
+                            } else {
+                                "peer_claim"
+                            });
                             waiting_for_energy = true;
                             pending_context = None;
                             energy_request_pending = false;
@@ -4863,6 +4907,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     let mut name_animation_frames: Option<Vec<String>> = None;
     let mut name_animation_interval: Option<f64> = None;
     let mut debug = false;
+    let mut debug_fire = false;
     let mut visualize = false;
     let mut visualize_port: u16 = 8080;
     let mut export_viz: Option<PathBuf> = None;
@@ -4881,7 +4926,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                      (legacy alias: --remote-byte-rate B)\n\
                      [--dummy] [--hidden-planner] [--compare-real-planets] [--animate-name] [--name-animation PRESET]\n\
                      [--name-animation-frames F1|F2] [--name-animation-interval S]\n\
-                     [--debug] [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
+                     [--debug] [--debug-fire] [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
                      [--threads N] [--audit-resets] [--protocol-version N]"
                 );
                 return Err(0);
@@ -5000,6 +5045,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                 name_animation_interval = Some(v);
             }
             "--debug" => debug = true,
+            "--debug-fire" => debug_fire = true,
             "--visualize" => visualize = true,
             "--visualize-port" => {
                 i += 1;
@@ -5083,6 +5129,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
 
     let mut opts = Options::new(host, port, mode, name);
     opts.debug = debug;
+    opts.debug_fire = debug_fire || std::env::var("NW_DEBUG_FIRE").ok().as_deref() == Some("1");
     opts.name_animation = preset;
     opts.name_animation_frames = name_animation_frames;
     opts.name_animation_interval = name_animation_interval;
