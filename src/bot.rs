@@ -40,6 +40,7 @@ use crate::visualizer::{
     classify_visual_planet_contact, BotVisualizer, VisualPlanetGeometry,
 };
 
+pub mod energy;
 pub mod fire_debug;
 mod telemetry;
 
@@ -602,6 +603,19 @@ const MAX_BYTE_BUDGET: f64 = 440.0;
 const CRITICAL_RESERVE: f64 = 64.0;
 const ANIMATION_RESERVE: f64 = 340.0;
 const POLL_RESERVE: f64 = 96.0;
+const ENERGY_POLL_INTERVAL: f64 = 2.0;
+const ENERGY_POLL_INTERVAL_LOW: f64 = 0.75;
+const ENERGY_LOW_THRESHOLD: f64 = 25.0;
+
+fn energy_poll_delay(loopback: bool, estimated_energy: f64) -> Duration {
+    if loopback {
+        Duration::from_secs_f64(0.2)
+    } else if estimated_energy < ENERGY_LOW_THRESHOLD {
+        Duration::from_secs_f64(ENERGY_POLL_INTERVAL_LOW)
+    } else {
+        Duration::from_secs_f64(ENERGY_POLL_INTERVAL)
+    }
+}
 
 struct BudgetState {
     writer: TcpStream,
@@ -640,15 +654,6 @@ impl RateLimiter {
 
     fn effective_rate(&self) -> f64 {
         self.state.lock().unwrap().effective_byte_rate
-    }
-
-    fn lower_rate_if_needed(&self, adjusted_rate: f64) {
-        let mut guard = self.state.lock().unwrap();
-        if adjusted_rate < guard.effective_byte_rate {
-            let now = Instant::now();
-            guard.refill(now);
-            guard.effective_byte_rate = adjusted_rate;
-        }
     }
 
     fn send(&self, payload: &[u8], reserve: f64, drop_if_low: bool) -> io::Result<bool> {
@@ -1320,9 +1325,6 @@ pub fn run(options: Options) -> io::Result<()> {
         anim_handle = handle;
     }
 
-    let mut cadence_samples: VecDeque<f64> = VecDeque::with_capacity(9);
-    let mut cadence_launches: HashMap<(u32, i64, i64), VecDeque<Instant>> = HashMap::new();
-
     let mut own_id: Option<u32> = None;
     let protocol_version = options.protocol_version;
     let mut _server_config: Option<ServerConfig> = None;
@@ -1346,6 +1348,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut own_ring_slots: Vec<Option<OwnRingSlot>> = vec![None; 16];
     let mut own_ring_cursor: usize = 0;
     let mut _last_known_energy: f64 = 20.0;
+    let mut energy_estimator = energy::EnergyEstimator::new(20.0, 10.0, Instant::now());
     let mut telemetry_energy: Option<f64> = None;
     let mut next_telemetry_at = Instant::now() + Duration::from_secs(1);
     let mut telemetry_window_at = Instant::now();
@@ -1448,6 +1451,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let result: io::Result<()> = (|| -> io::Result<()> { loop {
         let now_inst = Instant::now();
         let now_s = mono_secs(now_inst);
+        _last_known_energy = energy_estimator.estimate(now_inst);
         if now_inst >= next_telemetry_at {
             let elapsed = now_inst.saturating_duration_since(telemetry_window_at).as_secs_f64();
             let (sent_bytes, sent_writes, command_lines) = limiter.take_sent_window();
@@ -1477,7 +1481,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     "{}",
                     fire_debug.report(&fire_debug::FireReport {
                         now_s,
-                        energy: telemetry_energy.unwrap_or(_last_known_energy),
+                        energy: _last_known_energy,
                         live_shots: live_own_shots,
                         cap: effective_max_shots,
                         waiting: waiting_for_energy,
@@ -1816,6 +1820,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 launch_times.insert(ds.local_seq, now_d_inst);
                 feedback.record_shot(ds.context.origin, ds.wire_angle, ds.wire_speed);
                 limiter.send(ds_payload.as_bytes(), CRITICAL_RESERVE, false)?;
+                energy_estimator.record_spend(ds.wire_speed, Instant::now());
                 print_launch_telemetry(
                     replay_capture,
                     session_start,
@@ -1879,7 +1884,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 .unwrap_or(Duration::ZERO);
             let readable = wait_readable_or_timeout(&connection, timeout)?;
             if !readable {
-                let retry_delay = Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 });
+                let retry_delay = energy_poll_delay(loopback, energy_estimator.estimate(Instant::now()));
                 if limiter.effective_rate() > 0.0
                     && limiter.remaining_byte_budget() < 2.0 + POLL_RESERVE
                 {
@@ -1981,6 +1986,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         incoming_to_enemies.retain(|(_, epid, _, _)| *epid != player_id);
                         if Some(player_id) == own_id {
                             _last_known_energy = 20.0;
+                            energy_estimator.reset(20.0, Instant::now());
                             energy_stalled_below_10 = None;
                             started = false;
                             active_shot = None;
@@ -2090,6 +2096,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     own_ring_slots = vec![None; 16];
                     own_ring_cursor = 0;
                     _last_known_energy = 20.0;
+                    energy_estimator.reset(20.0, Instant::now());
                     energy_stalled_below_10 = None;
                     if let Some(before) = before_snap {
                         let after = capture_audit_snapshot(
@@ -2388,10 +2395,6 @@ pub fn run(options: Options) -> io::Result<()> {
                         None
                     };
                 }
-                if limiter.effective_rate() > 0.0 && speed >= 5.0 {
-                    let c_key = round_key(player_id, angle, speed);
-                    cadence_launches.entry(c_key).or_default().push_back(now_b_inst);
-                }
                 launches_seen += 1;
                 logger.log(&format!(
                     "player {player_id} shot begin: speed={speed:.1}, angle={angle:.2}°"
@@ -2682,31 +2685,6 @@ pub fn run(options: Options) -> io::Result<()> {
                     ]);
                     println!("NW_PATH {}", obj.to_compact_string());
                     let _ = io::stdout().flush();
-                }
-                if limiter.effective_rate() > 0.0 && speed >= 5.0 && path.len() >= 35 {
-                    let c_key = round_key(player_id, angle, speed);
-                    if let Some(launches) = cadence_launches.get_mut(&c_key) {
-                        if let Some(t0) = launches.pop_front() {
-                            let empty = launches.is_empty();
-                            if empty {
-                                cadence_launches.remove(&c_key);
-                            }
-                            let elapsed = Instant::now().saturating_duration_since(t0).as_secs_f64();
-                            if (0.4..=40.0).contains(&elapsed) {
-                                if cadence_samples.len() == 9 {
-                                    cadence_samples.pop_front();
-                                }
-                                cadence_samples.push_back((path.len() - 1) as f64 / elapsed);
-                                if cadence_samples.len() >= 2 {
-                                    let mut ordered: Vec<f64> = cadence_samples.iter().copied().collect();
-                                    ordered.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                                    let measured_hz = ordered[(ordered.len() - 1) / 2];
-                                    let adjusted_rate = base_byte_rate.min((measured_hz / 3.0 * 0.72).max(4.0));
-                                    limiter.lower_rate_if_needed(adjusted_rate);
-                                }
-                            }
-                        }
-                    }
                 }
                 if let Some(&endpoint) = path.last() {
                     let now_ep = mono_secs(Instant::now());
@@ -3115,6 +3093,7 @@ pub fn run(options: Options) -> io::Result<()> {
             ServerMessage::OwnEnergy { player_id, energy } => {
                 if Some(player_id) == own_id {
                     _last_known_energy = energy;
+                    energy_estimator.observe(energy, Instant::now());
                     telemetry_energy = Some(energy);
                     energy_stalled_below_10 = update_energy_stall_below_10(
                         energy_stalled_below_10,
@@ -4426,6 +4405,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         launch_times.insert(local_seq, now_send_inst);
                         feedback.record_shot(ctx.origin, wire_ang, wire_spd);
                         limiter.send(payload, CRITICAL_RESERVE, false)?;
+                        energy_estimator.record_spend(wire_spd, Instant::now());
                         print_launch_telemetry(
                             replay_capture,
                             session_start,
@@ -4501,6 +4481,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     own_ring_slots = vec![None; 16];
                     own_ring_cursor = 0;
                     _last_known_energy = 20.0;
+                    energy_estimator.reset(20.0, Instant::now());
                     energy_stalled_below_10 = None;
                     gravity.clear();
                     last_sent_speed = None;
@@ -4663,6 +4644,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 own_ring_slots = vec![None; 16];
                 own_ring_cursor = 0;
                 _last_known_energy = 20.0;
+                energy_estimator.reset(20.0, Instant::now());
                 energy_stalled_below_10 = None;
                 intermission_suspected = false;
                 deferred_send = None;
@@ -4933,11 +4915,11 @@ pub fn run(options: Options) -> io::Result<()> {
             && (!waiting_for_energy
                 || energy_retry_at.is_none_or(|t| Instant::now() >= t));
         if ready_to_poll {
-            let delay = Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 });
+            let delay = energy_poll_delay(loopback, energy_estimator.estimate(Instant::now()));
             if limiter.effective_rate() > 0.0
                 && limiter.remaining_byte_budget() < 2.0 + POLL_RESERVE
             {
-                fire_debug.note("byte_budget");
+                fire_debug.note("poll_budget");
                 energy_retry_at = Some(Instant::now() + delay);
                 waiting_for_energy = true;
                 continue;
@@ -5237,26 +5219,40 @@ pub fn cli_main(audit_default: bool) -> i32 {
         Ok(o) => o,
         Err(code) => return code,
     };
-    match run(opts) {
-        Ok(()) => 0,
-        Err(err) => {
-            println!("server connection ended; discarding session data: {err}");
-            1
+    let mut retry_delays = [1, 2, 4].into_iter();
+    loop {
+        let err = match run(opts.clone()) {
+            Ok(()) => return 0,
+            Err(err) => err,
+        };
+        println!("server connection ended; discarding session data: {err}");
+        if opts.audit_resets || !matches!(err.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut)
+        {
+            return 1;
         }
+        let Some(delay) = retry_delays.next() else {
+            return 1;
+        };
+        println!("reconnecting in {delay}s with the same byte-rate settings");
+        thread::sleep(Duration::from_secs(delay));
     }
 }
 
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{
-        clear_own_ring_slot, compute_contender_deconfliction, fire_debug, invalidate_player_target,
-        parse_cli_args, shot_history_blocks_firing, take_finished_shot_record,
-        update_energy_stall_below_10, OwnRingSlot, ShotRecord,
+        clear_own_ring_slot, compute_contender_deconfliction, energy_poll_delay, fire_debug,
+        invalidate_player_target, parse_cli_args, shot_history_blocks_firing,
+        take_finished_shot_record, update_energy_stall_below_10, OwnRingSlot, ShotRecord,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
     use crate::protocol::Point;
     use crate::strategy::{AimContext, ShotPlan};
     use std::collections::{HashMap, VecDeque};
+    use std::time::Duration;
 
     #[test]
     fn player_leave_invalidates_reservation_for_same_coordinate_respawn() {
@@ -5271,6 +5267,15 @@ mod lifecycle_tests {
         // Then a same-coordinate return belongs to a new generation without the old lock.
         assert_eq!(generations.get(&player_id), Some(&4));
         assert!(!reservations.contains_key(&player_id));
+    }
+
+    #[test]
+    fn energy_poll_delay_slows_down_when_energy_is_healthy() {
+        // Given healthy energy on a remote server, When the delay is chosen,
+        // Then polling happens every 2s; low energy still gets a fast 0.75s retry.
+        assert_eq!(energy_poll_delay(false, 100.0), Duration::from_secs_f64(2.0));
+        assert_eq!(energy_poll_delay(false, 10.0), Duration::from_secs_f64(0.75));
+        assert_eq!(energy_poll_delay(true, 100.0), Duration::from_secs_f64(0.2));
     }
 
     #[test]
