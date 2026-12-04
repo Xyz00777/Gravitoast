@@ -57,13 +57,15 @@ Common options:
 - `--threads N`: override worker thread pool size
 - `--min-slingshots X` (`--slingshots X`): require at least `X` slingshot flybys around planets before hitting an opponent
 - `--min-shot-interval SECONDS`: minimum seconds between shots (`0.0` on loopback, `0.5` default remote)
-- `--remote-byte-rate BYTES_PER_SEC`: steady outgoing rate budget (`0` disables throttling)
+- `--action-byte-rate BYTES_PER_SEC`: sustained outgoing byte budget (`0` disables throttling; `--remote-byte-rate` is an alias). Defaults to unlimited on loopback and 13.5 bytes/s remotely; the remote rate can be adjusted downward automatically.
 - `--animate-name`, `--name-animation PRESET`, `--name-animation-frames FRAMES`, `--name-animation-interval SECONDS`: animated player name presets (`spinner`, `marquee`, `typewriter`, `scanner`, `bounce`, `glitch`)
 - `--dummy`: passive target mode (connects and drains packets without planning or firing)
 - `--hidden-planner`: run the hidden planner even when authoritative planet records are provided
 - `--debug`: write per-shot diagnostics to `nwbot-debug-NAME-PID.log`
 - `--visualize`, `--visualize-port PORT`, `--export-viz PATH`: interactive tactical browser visualizer
 - `--audit-resets`: enforce clean state snapshots across round boundaries
+
+In hidden mode, mid-game direct-angle search and subcell planet discovery run by default. The `bot telemetry:` log reports in-game energy separately from outgoing network activity: bytes, writes, and command lines since the last sample, plus the configured and effective byte-rate limits and remaining byte budget. The byte budget is a client-side limit, not the server's kick threshold.
 
 ### Running Local Automated Trials
 

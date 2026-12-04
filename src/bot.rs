@@ -40,6 +40,8 @@ use crate::visualizer::{
     classify_visual_planet_contact, BotVisualizer, VisualPlanetGeometry,
 };
 
+mod telemetry;
+
 pub const NAME_MAX_LENGTH: usize = 15;
 pub const NAME_ANIMATION_SPINNER: &[&str] = &["|", "/", "-", "\\"];
 pub const NAME_ANIMATION_PRESETS: &[&str] = &[
@@ -594,11 +596,13 @@ impl BudgetState {
 
 struct RateLimiter {
     state: Mutex<BudgetState>,
+    sent: Arc<telemetry::SendWindow>,
 }
 
 impl RateLimiter {
     fn new(writer: TcpStream, base_byte_rate: f64) -> Self {
         Self {
+            sent: Arc::new(telemetry::SendWindow::default()),
             state: Mutex::new(BudgetState {
                 writer,
                 effective_byte_rate: base_byte_rate,
@@ -628,6 +632,7 @@ impl RateLimiter {
                 if guard.effective_byte_rate <= 0.0 {
                     guard.writer.write_all(payload)?;
                     guard.writer.flush()?;
+                    self.sent.record(payload);
                     return Ok(true);
                 }
                 let now = Instant::now();
@@ -637,6 +642,7 @@ impl RateLimiter {
                     guard.byte_budget -= payload.len() as f64;
                     guard.writer.write_all(payload)?;
                     guard.writer.flush()?;
+                    self.sent.record(payload);
                     return Ok(true);
                 }
                 if drop_if_low {
@@ -663,6 +669,10 @@ impl RateLimiter {
         let now = Instant::now();
         guard.refill(now);
         ((nbytes as f64 + reserve - guard.byte_budget) / guard.effective_byte_rate).max(0.0)
+    }
+
+    fn take_sent_window(&self) -> (u64, u64, u64) {
+        self.sent.take()
     }
 }
 
@@ -1310,6 +1320,9 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut own_ring_slots: Vec<Option<OwnRingSlot>> = vec![None; 16];
     let mut own_ring_cursor: usize = 0;
     let mut _last_known_energy: f64 = 20.0;
+    let mut telemetry_energy: Option<f64> = None;
+    let mut next_telemetry_at = Instant::now() + Duration::from_secs(1);
+    let mut telemetry_window_at = Instant::now();
     let mut energy_stalled_below_10: Option<(f64, f64)> = None;
     let mut last_shot_sent_at: Option<Instant> = None;
     let min_shot_interval = options
@@ -1407,6 +1420,33 @@ pub fn run(options: Options) -> io::Result<()> {
     let result: io::Result<()> = (|| -> io::Result<()> { loop {
         let now_inst = Instant::now();
         let now_s = mono_secs(now_inst);
+        if now_inst >= next_telemetry_at {
+            let elapsed = now_inst.saturating_duration_since(telemetry_window_at).as_secs_f64();
+            let (sent_bytes, sent_writes, command_lines) = limiter.take_sent_window();
+            let configured_limit = if base_byte_rate > 0.0 {
+                format!("{base_byte_rate:.1} B/s")
+            } else {
+                "unlimited".to_string()
+            };
+            let effective_rate = limiter.effective_rate();
+            let effective_limit = if effective_rate > 0.0 {
+                format!("{effective_rate:.1} B/s")
+            } else {
+                "unlimited".to_string()
+            };
+            let remaining_budget = if effective_rate > 0.0 {
+                format!("{:.1} B", limiter.remaining_byte_budget())
+            } else {
+                "unlimited".to_string()
+            };
+            println!(
+                "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} configured_limit={configured_limit} effective_limit={effective_limit} remaining_budget={remaining_budget}",
+                telemetry_energy.map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
+            );
+            let _ = io::stdout().flush();
+            telemetry_window_at = now_inst;
+            next_telemetry_at = now_inst + Duration::from_secs(1);
+        }
         if handout_enabled {
             external_arcs.retain(|(_, arc)| arc.expires_at > now_s);
         }
@@ -3016,6 +3056,7 @@ pub fn run(options: Options) -> io::Result<()> {
             ServerMessage::OwnEnergy { player_id, energy } => {
                 if Some(player_id) == own_id {
                     _last_known_energy = energy;
+                    telemetry_energy = Some(energy);
                     energy_stalled_below_10 = update_energy_stall_below_10(
                         energy_stalled_below_10,
                         mono_secs(Instant::now()),
@@ -4836,7 +4877,8 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
             "-h" | "--help" => {
                 println!(
                     "Usage: {program} HOST [--port PORT] [--mode auto|informed|search] [--name NAME]\n\
-                     [--min-slingshots X] [--multishot N] [--min-shot-interval S] [--remote-byte-rate B]\n\
+                     [--min-slingshots X] [--multishot N] [--min-shot-interval S] [--action-byte-rate B]\n\
+                     (legacy alias: --remote-byte-rate B)\n\
                      [--dummy] [--hidden-planner] [--compare-real-planets] [--animate-name] [--name-animation PRESET]\n\
                      [--name-animation-frames F1|F2] [--name-animation-interval S]\n\
                      [--debug] [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
@@ -4909,14 +4951,14 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                 }
                 min_shot_interval = Some(v);
             }
-            "--remote-byte-rate" => {
+            "--action-byte-rate" | "--remote-byte-rate" => {
                 i += 1;
                 let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<f64>() else {
-                    eprintln!("error: --remote-byte-rate requires a number");
+                    eprintln!("error: --action-byte-rate requires a number");
                     return Err(2);
                 };
                 if !v.is_finite() || v < 0.0 {
-                    eprintln!("error: --remote-byte-rate must be non-negative");
+                    eprintln!("error: --action-byte-rate must be finite and non-negative");
                     return Err(2);
                 }
                 remote_byte_rate = Some(v);
@@ -5079,6 +5121,7 @@ pub fn cli_main(audit_default: bool) -> i32 {
 mod lifecycle_tests {
     use super::{
         clear_own_ring_slot, compute_contender_deconfliction, invalidate_player_target,
+        parse_cli_args,
         update_energy_stall_below_10, OwnRingSlot,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
@@ -5098,6 +5141,32 @@ mod lifecycle_tests {
         // Then a same-coordinate return belongs to a new generation without the old lock.
         assert_eq!(generations.get(&player_id), Some(&4));
         assert!(!reservations.contains_key(&player_id));
+    }
+
+    #[test]
+    fn action_byte_rate_and_legacy_alias_preserve_values() {
+        // Given each supported spelling and a finite non-negative value,
+        // When command-line options are parsed, Then the same rate is selected.
+        for flag in ["--action-byte-rate", "--remote-byte-rate"] {
+            let args = vec!["bot".to_string(), "localhost".to_string(), flag.to_string(), "0".to_string()];
+            let options = parse_cli_args(&args, false).expect("valid action-byte-rate option");
+            assert_eq!(options.remote_byte_rate, Some(0.0));
+        }
+    }
+
+    #[test]
+    fn action_byte_rate_rejects_nonfinite_and_negative_values() {
+        // Given invalid rate values, When command-line options are parsed,
+        // Then parsing returns the usage error status.
+        for value in ["NaN", "inf", "-0.1"] {
+            let args = vec![
+                "bot".to_string(),
+                "localhost".to_string(),
+                "--action-byte-rate".to_string(),
+                value.to_string(),
+            ];
+            assert!(matches!(parse_cli_args(&args, false), Err(2)));
+        }
     }
 
     #[test]
