@@ -74,7 +74,7 @@ fn hidden_accuracy_enabled() -> bool {
 }
 
 fn subcell_discovery_enabled() -> bool {
-    std::env::var("NW_GRAVITY_SUBCELL_DISCOVERY").ok().as_deref() == Some("1")
+    std::env::var("NW_GRAVITY_SUBCELL_DISCOVERY").ok().as_deref() != Some("0")
 }
 
 fn trajectory_focus_and_curvature(observation: &TrajectoryObservation) -> (Point, f64) {

@@ -8,6 +8,9 @@ checkpoint evaluation; compare repeated runs on the same machine/build.
 
 From the repository root, with Nix-provided Rust tools:
 
+Subcell discovery is the default. Set `NW_GRAVITY_SUBCELL_DISCOVERY=0` to run the
+legacy cell-only comparison; `=1` explicitly selects subcell discovery.
+
 ```sh
 nix-shell -p cargo rustc gcc --run 'NW_GRAVITY_SUBCELL_DISCOVERY=0 cargo test --release --test hidden_planet_geometry multi_planet_discovery_and_debris_traces_recover_twelve_planets -- --exact --nocapture'
 nix-shell -p cargo rustc gcc --run 'NW_GRAVITY_SUBCELL_DISCOVERY=1 cargo test --release --test hidden_planet_geometry multi_planet_discovery_and_debris_traces_recover_twelve_planets -- --exact --nocapture'
