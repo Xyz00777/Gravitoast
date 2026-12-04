@@ -57,18 +57,20 @@ Common options:
 - `--threads N`: override worker thread pool size
 - `--min-slingshots X` (`--slingshots X`): require at least `X` slingshot flybys around planets before hitting an opponent
 - `--min-shot-interval SECONDS`: minimum seconds between shots (`0.0` on loopback, `0.5` default remote)
-- `--action-byte-rate BYTES_PER_SEC`: sustained outgoing byte budget (`0` disables throttling; `--remote-byte-rate` is an alias). Defaults to unlimited on loopback and 13.5 bytes/s remotely; the remote rate can be adjusted downward automatically.
+- `--action-byte-rate BYTES_PER_SEC`: fixed outgoing byte-budget refill rate (`0` disables throttling; `--remote-byte-rate` is an alias). Defaults to unlimited on loopback and 13.5 bytes/s remotely. Set a lower rate if the server operator requires it.
 - `--animate-name`, `--name-animation PRESET`, `--name-animation-frames FRAMES`, `--name-animation-interval SECONDS`: animated player name presets (`spinner`, `marquee`, `typewriter`, `scanner`, `bounce`, `glitch`)
 - `--dummy`: passive target mode (connects and drains packets without planning or firing)
 - `--hidden-planner`: run the hidden planner even when authoritative planet records are provided
 - `--debug-level off|info|debug|trace`: single verbosity option (env `NW_DEBUG_LEVEL`; legacy `--debug`, `--debug-fire`, `NW_DEBUG_FIRE=1`, `NW_DEBUG=1` still work and map onto it):
   - `info`: once-per-second `fire debug:` line with the most recent firing reason, reason age, energy, in-flight count, and byte budget.
-  - `debug`: also writes per-shot diagnostics to `nwbot-debug-NAME-PID.log` and records every firing-gate reason (`planner_no_candidate`, `wire_unverified`, `speed_gate`, `insufficient_energy`, `round_pending`, `intermission`, `ring_guard`, `history_guard`, `peer_claim`, `concurrency_cap`, `await_ack`, `no_unengaged_opponent`, `byte_budget`, `shot_fired`).
+  - `debug`: also writes per-shot diagnostics to `nwbot-debug-NAME-PID.log` and records every firing-gate reason (`planner_no_candidate`, `wire_unverified`, `speed_gate`, `insufficient_energy`, `round_pending`, `intermission`, `ring_guard`, `history_guard`, `peer_claim`, `concurrency_cap`, `await_ack`, `no_unengaged_opponent`, `poll_budget`, `shot_fired`).
   - `trace`: also prints `fire gate:` lines when a firing gate blocks and includes `hist`, `ring`, `unengaged`, and `locks` in the `fire debug:` line.
 - `--visualize`, `--visualize-port PORT`, `--export-viz PATH`: interactive tactical browser visualizer
 - `--audit-resets`: enforce clean state snapshots across round boundaries
 
-In hidden mode, mid-game direct-angle search and subcell planet discovery run by default. The `bot telemetry:` log reports in-game energy separately from outgoing network activity: bytes, writes, and command lines since the last sample, plus the configured and effective byte-rate limits and remaining byte budget. The byte budget is a client-side limit, not the server's kick threshold.
+In hidden mode, mid-game direct-angle search and subcell planet discovery run by default. The bot estimates energy locally between `OwnEnergy` reports (learning the server's regen rate, subtracting launched shot speeds, and capping at 200), and resyncs with `u` polls about every 2 seconds, or every 0.75 seconds below 25 energy. The `bot telemetry:` log reports in-game energy separately from outgoing network activity: bytes, writes, and command lines since the last sample, plus the configured and effective byte-rate limits and remaining byte budget. The byte budget is a client-side limit, not the server's kick threshold.
+
+The main CLI retries transient connection errors up to three times, after 1, 2, and 4 seconds. Each retry starts a fresh session at the same configured rate. Stock servers do not report why they closed the connection, so the bot does not treat a disconnect as a confirmed rate-limit kick or tune the rate from it. Round audits do not retry.
 
 ### Running Local Automated Trials
 
