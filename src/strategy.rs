@@ -3261,11 +3261,6 @@ fn choose_hidden_shot_impl(
     let mature_field = regions.len() >= HIDDEN_EXPECTED_PLANETS.saturating_sub(1)
         && high_support_planets >= HIDDEN_EXPECTED_PLANETS * 5 / 6;
     if direct_root::midgame_enabled(
-        direct_root::enabled(
-            std::env::var("NW_EXPERIMENT_MIDGAME_DIRECT_ROOT")
-                .ok()
-                .as_deref(),
-        ),
         gravity.paths_seen,
         min_slingshots,
         mature_field,

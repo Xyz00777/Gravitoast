@@ -277,12 +277,11 @@ pub(super) const fn early_enabled(enabled: bool, paths_seen: usize, min_slingsho
 }
 
 pub(super) const fn midgame_enabled(
-    enabled: bool,
     paths_seen: usize,
     min_slingshots: usize,
     mature: bool,
 ) -> bool {
-    enabled && paths_seen >= 4 && min_slingshots == 0 && !mature
+    paths_seen >= 4 && min_slingshots == 0 && !mature
 }
 
 pub(super) fn avoids_crashed_angle(speed: f64, angle: f64, crashed_angles: &[(f64, f64)]) -> bool {

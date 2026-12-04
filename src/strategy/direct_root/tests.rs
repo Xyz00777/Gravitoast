@@ -1,5 +1,5 @@
 use super::{
-    avoids_crashed_angle, early_enabled, enabled, midgame_enabled, signed_miss_root, Search,
+    avoids_crashed_angle, early_enabled, midgame_enabled, signed_miss_root, Search,
     MIDGAME_MIN_CONFIDENCE, MIDGAME_SPEED_LIMIT, MIDGAME_TARGET_LIMIT,
 };
 use crate::gravity::GravityField;
@@ -146,32 +146,13 @@ fn benchmark_fixed_input_serial_vs_parallel_direct_root() {
 }
 
 #[test]
-fn direct_root_toggle_requires_exact_opt_in_value() {
-    // Given absent or alternate toggle values
-    let values = [None, Some("0"), Some("true"), Some("")];
-
-    // When each value is checked
-    let results = values.map(enabled);
-
-    // Then none enables the experimental solver
-    assert_eq!(results, [false; 4]);
-    assert!(enabled(Some("1")));
-}
-
-#[test]
-fn early_direct_root_requires_opt_in_and_immature_unconstrained_hidden_state() {
+fn early_direct_root_is_on_for_immature_unconstrained_hidden_state() {
     // Given early and mature learning states
-    let states = [
-        (0, 0, true),
-        (1, 0, true),
-        (3, 0, true),
-        (4, 0, true),
-        (2, 1, true),
-    ];
+    let states = [(0, 0), (1, 0), (3, 0), (4, 0), (2, 1)];
 
     // When early direct-root eligibility is evaluated
-    let eligible = states.map(|(paths_seen, min_slingshots, enabled)| {
-        early_enabled(enabled, paths_seen, min_slingshots)
+    let eligible = states.map(|(paths_seen, min_slingshots)| {
+        early_enabled(true, paths_seen, min_slingshots)
     });
 
     // Then only learned, unconstrained, pre-maturity states are eligible
@@ -180,23 +161,23 @@ fn early_direct_root_requires_opt_in_and_immature_unconstrained_hidden_state() {
 }
 
 #[test]
-fn midgame_direct_root_requires_partial_learning_and_hidden_unconstrained_mode() {
+fn midgame_direct_root_is_on_for_partial_learning_and_hidden_unconstrained_mode() {
     // Given immature, mature, and constrained strategy states
     let states = [
-        (false, 3, 0, false),
-        (false, 4, 0, false),
-        (true, 4, 0, false),
-        (false, 4, 1, false),
-        (false, 8, 0, true),
+        (3, 0, false),
+        (4, 0, false),
+        (4, 0, true),
+        (4, 1, false),
+        (8, 0, true),
     ];
 
     // When mid-game opt-in eligibility is checked
-    let eligible = states.map(|(enabled, paths_seen, min_slingshots, mature)| {
-        midgame_enabled(enabled, paths_seen, min_slingshots, mature)
+    let eligible = states.map(|(paths_seen, min_slingshots, mature)| {
+        midgame_enabled(paths_seen, min_slingshots, mature)
     });
 
-    // Then only opted-in partial-field hidden states qualify
-    assert_eq!(eligible, [false, false, true, false, false]);
+    // Then only partial-field, immature, unconstrained hidden states qualify
+    assert_eq!(eligible, [false, true, false, false, false]);
 }
 
 #[test]
