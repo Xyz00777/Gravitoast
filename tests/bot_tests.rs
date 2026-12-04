@@ -657,6 +657,23 @@ fn visible_refinement_respects_budget_and_tiers() {
 }
 
 #[test]
+fn rejected_engagement_yields_to_fresh_target_search() {
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(300.0, 100.0);
+    let ctx = AimContext::new(origin, vec![target], 0, 0);
+    let plan = ShotPlan::new(0.0, 50.0, true, target);
+    let path = [origin, Point::new(200.0, 96.0), Point::new(320.0, 89.0)];
+    let mut feedback = AimFeedback::new();
+    assert!(feedback.observe(&ctx, &plan, &path, &[]).is_some());
+    for _ in 0..newtonwars_bot::aim_feedback::ENGAGE_MAX_STALL {
+        let (candidate, _) = feedback.engagement_plan(&ctx, 70.0, 0.0, 0.0, None, &[]);
+        assert_eq!(candidate.expect("eligible engagement").target, target);
+        feedback.reject_engagement(&ctx);
+    }
+    assert_eq!(feedback.engagement_plan(&ctx, 70.0, 0.0, 0.0, None, &[]), (None, false));
+}
+
+#[test]
 fn aim_feedback_hidden_wire_and_handout() {
     let origin = Point::new(100.0, 100.0);
     let target = Point::new(300.0, 100.0);

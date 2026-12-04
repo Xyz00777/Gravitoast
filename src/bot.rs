@@ -3960,12 +3960,17 @@ pub fn run(options: Options) -> io::Result<()> {
                                 continue;
                             }
                             if chosen_plan.learned_field && !choice.verified_hit {
+                                if engaged && ctx.min_slingshots == 0 {
+                                    feedback.reject_engagement(&ctx);
+                                }
                                 fire_debug.note("wire_unverified");
                                 logger.log(&format!(
-                                    "deferred unverified hidden plan: {}; target=({:.1},{:.1})",
+                                    "deferred unverified hidden plan: {}; source={aiming_mode} target=({:.1},{:.1}) speed={:.2} angle={:.4}",
                                     choice.reason.as_str(),
                                     chosen_plan.target.x,
-                                    chosen_plan.target.y
+                                    chosen_plan.target.y,
+                                    chosen_plan.speed,
+                                    chosen_plan.angle,
                                 ));
                                 pending_context = None;
                                 energy_request_pending = false;

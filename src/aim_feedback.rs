@@ -685,6 +685,12 @@ impl AimFeedback {
         chosen
     }
 
+    pub fn reject_engagement(&mut self, context: &AimContext) {
+        if let Some(key) = self.engaged_key(context) {
+            *self.engage_stall.entry(key).or_default() += 1;
+        }
+    }
+
     pub fn engagement_plan(
         &mut self,
         context: &AimContext,
