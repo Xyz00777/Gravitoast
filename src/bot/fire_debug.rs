@@ -74,6 +74,10 @@ pub struct FireReport<'a> {
     pub intermission: bool,
     pub deferred: bool,
     pub budget: &'a str,
+    pub energy_reply_pending: bool,
+    pub retry_in: Option<Duration>,
+    pub search_jobs: usize,
+    pub search_ready: usize,
 }
 
 pub struct FireDebug {
@@ -110,7 +114,9 @@ impl FireDebug {
         }
         let changed = self.reason != gate.reason;
         self.reason = gate.reason;
-        self.changed_at = Instant::now();
+        if changed {
+            self.changed_at = Instant::now();
+        }
         self.gate = Some(gate);
         if changed && self.level.gate_trace() {
             self.print_gate(gate);
@@ -139,6 +145,25 @@ impl FireDebug {
     }
 
     pub fn report(&self, report: &FireReport<'_>) -> String {
+        let phase = if report.intermission {
+            "intermission"
+        } else if report.round_pending {
+            "round_transition"
+        } else if report.ack {
+            "launch_ack"
+        } else if report.deferred {
+            "holding_validated_shot"
+        } else if report.energy_reply_pending {
+            "energy_reply"
+        } else if report.retry_in.is_some() && report.waiting {
+            "retry_timer"
+        } else {
+            "ready_for_events"
+        };
+        let retry = report.retry_in.map_or_else(
+            || "none".into(),
+            |delay| format!("{}ms", delay.as_millis()),
+        );
         let gate = self.gate.map_or_else(String::new, |gate| {
             format!(
                 " hist={}/{} ring={} unengaged={} locks={}",
@@ -146,7 +171,7 @@ impl FireDebug {
             )
         });
         format!(
-            "fire debug: t={:.1}s reason={} reason_age={:.1}s energy={:.2} live_shots={}/{} waiting={} await_ack={} round_pending={} intermission={} deferred={} byte_budget={}{gate}",
+            "fire debug: t={:.1}s reason={} reason_age={:.1}s energy={:.2} live_shots={}/{} waiting={} await_ack={} round_pending={} intermission={} deferred={} byte_budget={} phase={phase} retry_in={retry} search_running={} search_ready={}{gate}",
             report.now_s,
             self.reason,
             self.changed_at.elapsed().as_secs_f64(),
@@ -159,6 +184,8 @@ impl FireDebug {
             report.intermission,
             report.deferred,
             report.budget,
+            report.search_jobs,
+            report.search_ready,
         )
     }
 }
@@ -222,6 +249,10 @@ mod tests {
             intermission: false,
             deferred: false,
             budget: "10 B",
+            energy_reply_pending: false,
+            retry_in: None,
+            search_jobs: 0,
+            search_ready: 0,
         });
         assert!(report.contains("reason=history_guard"));
         assert!(report.contains("hist=4/4 ring=false unengaged=1 locks=0"));

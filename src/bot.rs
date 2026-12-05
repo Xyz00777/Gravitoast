@@ -258,9 +258,26 @@ fn hidden_search_result_is_current(
         && enemies.contains(&(result.target_id, result.target, result.target_generation))
 }
 
+fn hidden_search_result_can_revalidate(
+    result: &HiddenSearchResult,
+    stamp: HiddenSearchStamp,
+    enemies: &[(u32, Point, usize)],
+) -> bool {
+    hidden_search_result_is_current(result, stamp, enemies)
+        || (result.stamp.epoch == stamp.epoch
+            && result.stamp.origin == stamp.origin
+            && enemies.contains(&(result.target_id, result.target, result.target_generation))
+            && result.plans.iter().chain(&result.alternate_plans).all(|plan| {
+                plan.learned_field && plan.exact_planets.is_none()
+            }))
+}
+
 #[cfg(test)]
 mod hidden_search_tests {
-    use super::{hidden_search_result_is_current, HiddenSearchResult, HiddenSearchStamp};
+    use super::{
+        hidden_search_result_can_revalidate, hidden_search_result_is_current, HiddenSearchResult,
+        HiddenSearchStamp, ShotPlan,
+    };
     use crate::protocol::Point;
 
     #[test]
@@ -300,6 +317,23 @@ mod hidden_search_tests {
         ));
         assert!(!hidden_search_result_is_current(&result, stamp, &[(2, target, 6)]));
         assert!(!hidden_search_result_is_current(&result, stamp, &[(3, target, 5)]));
+    }
+
+    #[test]
+    fn gravity_update_preserves_only_candidates_that_use_live_wire_physics() {
+        let origin = Point::new(10.0, 20.0);
+        let target = Point::new(80.0, 90.0);
+        let stamp = HiddenSearchStamp { epoch: 3, gravity_version: 7, origin };
+        let updated = HiddenSearchStamp { gravity_version: 8, ..stamp };
+        let mut result = HiddenSearchResult {
+            stamp, target, target_id: 2, target_generation: 5,
+            plans: vec![ShotPlan::new(25.0, 15.0, true, target)],
+            alternate_plans: Vec::new(),
+        };
+        assert!(hidden_search_result_can_revalidate(&result, updated, &[(2, target, 5)]));
+        assert!(!hidden_search_result_can_revalidate(&result, updated, &[(2, target, 6)]));
+        result.plans[0].exact_planets = Some(Vec::new());
+        assert!(!hidden_search_result_can_revalidate(&result, updated, &[(2, target, 5)]));
     }
 }
 
@@ -1566,6 +1600,10 @@ pub fn run(options: Options) -> io::Result<()> {
                         intermission: intermission_suspected,
                         deferred: deferred_send.is_some(),
                         budget: &remaining_budget,
+                        energy_reply_pending: energy_request_pending,
+                        retry_in: energy_retry_at.and_then(|at| at.checked_duration_since(now_inst)),
+                        search_jobs: hidden_search_jobs.len(),
+                        search_ready: hidden_search_ready.len(),
                     })
                 );
                 let _ = io::stdout().flush();
@@ -3637,16 +3675,18 @@ pub fn run(options: Options) -> io::Result<()> {
                                          (id, position, move_generations.get(&id).copied().unwrap_or(0))
                                      }).collect();
                                      hidden_search_ready.retain(|result| {
-                                         hidden_search_result_is_current(result, stamp, &targets)
+                                         hidden_search_result_can_revalidate(result, stamp, &targets)
                                      });
                                      while let Some(index) = hidden_search_jobs.iter().position(|(_, job)| job.is_finished()) {
                                          let (target, job) = hidden_search_jobs.swap_remove(index);
                                          hidden_search_recent.insert(target, now + Duration::from_millis(750));
                                          if let Ok(result) = job.join() {
-                                             if !result.plans.is_empty() && hidden_search_ready.len() < 4
-                                                 && hidden_search_result_is_current(&result, stamp, &targets)
-                                             {
-                                                 logger.log("hidden search completed; candidate cached");
+                                             if result.plans.is_empty() {
+                                                 logger.log("hidden search completed: outcome=no_candidate");
+                                             } else if !hidden_search_result_can_revalidate(&result, stamp, &targets) {
+                                                 logger.log("hidden search completed: outcome=stale_candidate");
+                                             } else if hidden_search_ready.len() < 4 {
+                                                 logger.log(&format!("hidden search completed; candidate cached: gravity_current={}", result.stamp.gravity_version == stamp.gravity_version));
                                                  hidden_search_ready.push(result);
                                              }
                                          }
@@ -3719,30 +3759,41 @@ pub fn run(options: Options) -> io::Result<()> {
                                          })));
                                          logger.log(&format!("hidden search queued: target=({:.1},{:.1}) running={} ready={}", target.x, target.y, hidden_search_jobs.len(), hidden_search_ready.len()));
                                      }
-                                     hidden_search_ready.sort_by(|a, b| {
-                                        (a.target.x - ctx.origin.x)
-                                            .hypot(a.target.y - ctx.origin.y)
-                                            .total_cmp(
-                                                &(b.target.x - ctx.origin.x)
-                                                    .hypot(b.target.y - ctx.origin.y),
-                                            )
-                                    });
-                                     if let Some(index) = hidden_search_ready.iter().position(|result| {
-                                         result.plans.first().is_some_and(|plan| plan.speed <= energy)
-                                     }) {
+                                     let ready_value = |result: &HiddenSearchResult, plan: &ShotPlan| {
+                                         let weight = current_enemies.iter()
+                                             .position(|&(id, _)| id == result.target_id)
+                                             .and_then(|index| ctx.enemy_weights.get(index))
+                                             .copied()
+                                             .unwrap_or_default();
+                                         let flight = if plan.flight_frames > 0.0 {
+                                             plan.flight_frames
+                                         } else {
+                                             ctx.origin.dist(result.target) / plan.speed
+                                         };
+                                         weight - 0.06 * flight - 0.05 * plan.speed
+                                     };
+                                     if let Some((index, _)) = hidden_search_ready.iter().enumerate()
+                                         .filter_map(|(index, result)| {
+                                             let plan = result.plans.first()?;
+                                             (plan.speed <= energy).then(|| (index, ready_value(result, plan)))
+                                         })
+                                         .max_by(|a, b| a.1.total_cmp(&b.1))
+                                     {
                                          let result = hidden_search_ready.remove(index);
                                          hidden_search_recent.insert(result.target, now + Duration::from_millis(750));
                                          alternate_plans.extend(result.alternate_plans);
                                          result.plans
-                                     } else {
-                                         fire_debug.note("background_search");
-                                         waiting_for_energy = true;
-                                         pending_context = None;
-                                         energy_request_pending = false;
-                                         energy_retry_at = Some(now + Duration::from_millis(200));
-                                         continue;
-                                     }
-                                 };
+                                      } else {
+                                          // A background search must never starve the firing loop:
+                                          // plan synchronously so shot cadence survives load spikes.
+                                          fire_debug.note("background_fallback_direct");
+                                          choose_hidden_multishot(
+                                              &ctx, &mut gravity, energy, volley_budget, &obstacles,
+                                              last_target_pt, &exhausted, &crashed_angles, &recent_trajs,
+                                              collect_alternates.then_some(&mut alternate_plans),
+                                          )
+                                      }
+                                  };
                                 if !volley.is_empty() {
                                     plan = Some(volley.remove(0));
                                     extra_plans = volley;
