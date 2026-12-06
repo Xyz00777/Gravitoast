@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use newtonwars_bot::aim_feedback::{
-    evaluate_miss, miss_geometry, AimFeedback, ShotKey, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS,
+    evaluate_miss, miss_geometry, AimFeedback, ShotKey, ShotOutcome, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS,
 };
 use newtonwars_bot::bot::{
     fire_debug::DebugLevel, matching_shot_index, name_animation_frames, name_animation_interval,
@@ -22,17 +22,17 @@ use newtonwars_bot::handout::{
     ReverseInput,
 };
 use newtonwars_bot::hidden_wire::{
-    constrained_hidden_shot_safe, validate_hidden_wire_plan, WireChoiceReason,
+    constrained_hidden_shot_safe, engaged_wire_plan_plausible, validate_hidden_wire_plan, WireChoiceReason,
     WireValidationContext,
 };
 use newtonwars_bot::json::JsonValue;
 use newtonwars_bot::protocol::{
-    angle_delta_deg, format_speed_value, read_server_message, wire_angle_4dp, Planet, Point,
+    angle_delta_deg, canon_f64_bits, format_speed_value, read_server_message, wire_angle_4dp, Planet, Point,
     ServerConfig, ServerMessage, BATTLEFIELD_H, BATTLEFIELD_W, PLAYER_RADIUS, PROTOCOL_VERSION,
 };
 use newtonwars_bot::strategy::{
     choose_hidden_shot, choose_informed_multishot, choose_informed_shot, count_path_slingshots,
-    eval_hidden_batch_par, eval_informed_batch_par,
+    eval_hidden_batch_par, eval_hidden_single, eval_informed_batch_par, eval_informed_single,
     known_trajectory_score, simulate_live_shot, sync_hidden_grid, AimContext, ShotPlan,
     ShotTrajectory,
 };
@@ -104,6 +104,59 @@ fn simulate_server_trace(
         path.push(Point::new(x, y));
     }
     path
+}
+
+#[test]
+fn mature_24_planet_exact_eval_ignores_noisy_cell_residuals() {
+    let planets: Vec<Planet> = (0..3)
+        .flat_map(|row| {
+            (0..8).map(move |col| {
+                Planet::new(180.0 + col as f64 * 220.0, 340.0 + row as f64 * 240.0, 28.0, 2195.2)
+            })
+        })
+        .collect();
+    let mut gravity = GravityField::new();
+    let noisy_path: Vec<Point> = (0..=32)
+        .map(|i| {
+            let t = i as f64 / 32.0;
+            Point::new(100.0 + 320.0 * t, 100.0 + 40.0 * t + 45.0 * (t * std::f64::consts::TAU).sin())
+        })
+        .collect();
+    gravity.observe_path(&noisy_path, &[], Some(355.0), Some(15.0), false);
+    assert!(!gravity.cells.is_empty());
+    gravity.seed_known_planets(&planets);
+
+    let (planets_tuple, grid) = sync_hidden_grid(&mut gravity);
+    let obstacles: Vec<(f64, f64, f64, f64)> = planets
+        .iter()
+        .map(|p| (p.x, p.y, p.radius, p.radius * p.radius))
+        .collect();
+    let px: Vec<f64> = planets.iter().map(|p| p.x).collect();
+    let py: Vec<f64> = planets.iter().map(|p| p.y).collect();
+    let pr: Vec<f64> = planets.iter().map(|p| p.radius).collect();
+    let pr_sq: Vec<f64> = pr.iter().map(|r| r * r).collect();
+    let pm: Vec<f64> = planets.iter().map(|p| p.mass).collect();
+    let enemies = [(500.0, 160.0)];
+    let max_enemy_frames = [80.0];
+    let hid = eval_hidden_single(
+        100.0, 100.0, &planets_tuple, &grid, &obstacles, &enemies, &max_enemy_frames,
+        358.0, 15.0, 0.04, 2000, 0, true,
+    );
+    let inf = eval_informed_single(
+        100.0, 100.0, &px, &py, &pr, &pr_sq, &pm, &[500.0], &[160.0],
+        358.0, 15.0, 0.04, 80.0, 0, None, None,
+    );
+    assert!(
+        inf.miss < 100.0
+            && hid.miss < 100.0
+            && (hid.miss - inf.miss).abs() < 1e-3
+            && (hid.signed_miss - inf.signed_miss).abs() < 1e-3,
+        "hidden ({}, {}) differs from informed ({}, {})",
+        hid.miss,
+        hid.signed_miss,
+        inf.miss,
+        inf.signed_miss
+    );
 }
 
 fn pack_msg(msg_type: u32, player_id: u32, payload: &[u8]) -> Vec<u8> {
@@ -671,6 +724,144 @@ fn rejected_engagement_yields_to_fresh_target_search() {
         feedback.reject_engagement(&ctx);
     }
     assert_eq!(feedback.engagement_plan(&ctx, 70.0, 0.0, 0.0, None, &[]), (None, false));
+}
+
+#[test]
+fn engaged_wire_plausibility_accepts_clear_path_and_rejects_planet_collision() {
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(300.0, 100.0);
+    let mut gravity = GravityField::new();
+    let plan = ShotPlan::new(0.0, 10.0, true, target);
+    let key = ShotKey::for_plan(&AimContext::new(origin, vec![target], 0, 0), &plan);
+    let best = newtonwars_bot::aim_feedback::ShotOutcome {
+        key,
+        angle: 0.0,
+        signed_miss: 0.0,
+        distance: 5.0,
+        axial_miss: 0.0,
+        shortfall: false,
+        learned_field: true,
+    };
+    let mut clear_context = WireValidationContext {
+        origin,
+        enemies: vec![(target.x, target.y)],
+        gravity: &mut gravity,
+        obstacles: vec![],
+        min_slingshots: 0,
+        min_speed: 0.0,
+        observations: vec![],
+    };
+    assert!(engaged_wire_plan_plausible(&plan, Some(&best), &mut clear_context));
+    drop(clear_context);
+
+    let mut blocked_context = WireValidationContext {
+        origin,
+        enemies: vec![(target.x, target.y)],
+        gravity: &mut gravity,
+        obstacles: vec![(200.0, 100.0, 25.0)],
+        min_slingshots: 0,
+        min_speed: 0.0,
+        observations: vec![],
+    };
+    assert!(!engaged_wire_plan_plausible(&plan, Some(&best), &mut blocked_context));
+}
+
+#[test]
+fn observed_miss_retry_verifies_valid_retry_and_rejects_off_target_or_large_miss() {
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(300.0, 100.0);
+    let other = Point::new(200.0, 91.0);
+    let enemies = vec![(target.x, target.y)];
+    let mut gravity = GravityField::new();
+    let ctx = AimContext::new(origin, vec![target, other], 0, 0);
+    let mut original = ShotPlan::new(0.0, 20.0, true, target);
+    original.flight_frames = 10.0;
+    let mut corrected = ShotPlan::new(1.8, 20.0, true, target);
+    corrected.flight_frames = 10.0;
+    let obs = ShotOutcome {
+        key: ShotKey::for_plan(&ctx, &original),
+        angle: 0.0,
+        signed_miss: 6.28,
+        distance: 8.0,
+        axial_miss: 0.0,
+        shortfall: false,
+        learned_field: true,
+    };
+    let mut wctx = WireValidationContext {
+        origin,
+        enemies: enemies.clone(),
+        gravity: &mut gravity,
+        obstacles: vec![],
+        min_slingshots: 0,
+        min_speed: 0.0,
+        observations: vec![obs],
+    };
+    let choice = validate_hidden_wire_plan(&original, &corrected, &mut wctx, &[]);
+    assert_eq!(choice.reason, WireChoiceReason::ObservedMissRetry);
+    assert!(choice.verified_hit);
+
+    wctx.enemies = vec![(target.x, target.y), (other.x, other.y)];
+    let mut orig_miss = ShotPlan::new(0.0, 20.0, true, target);
+    orig_miss.flight_frames = 10.0;
+    let mut off_target_corr = ShotPlan::new(2.5, 20.0, true, target);
+    off_target_corr.flight_frames = 10.0;
+    let obs_off = ShotOutcome {
+        key: ShotKey::for_plan(&ctx, &orig_miss),
+        angle: 0.0,
+        distance: 12.0,
+        signed_miss: 12.0,
+        axial_miss: 0.0,
+        shortfall: false,
+        learned_field: true,
+    };
+    wctx.observations = vec![obs_off];
+    let choice = validate_hidden_wire_plan(&orig_miss, &off_target_corr, &mut wctx, &[]);
+    assert_eq!(choice.reason, WireChoiceReason::OriginalHitPreserved);
+
+    let far_target = Point::new(1100.0, 100.0);
+    let far_ctx = AimContext::new(origin, vec![far_target], 0, 0);
+    let mut large_miss_orig = ShotPlan::new(0.0, 20.0, true, far_target);
+    large_miss_orig.flight_frames = 10.0;
+    let mut large_miss_corr = ShotPlan::new(2.5, 20.0, true, far_target);
+    large_miss_corr.flight_frames = 10.0;
+    wctx.enemies = vec![(far_target.x, far_target.y)];
+    wctx.observations = vec![ShotOutcome {
+        key: ShotKey::for_plan(&far_ctx, &large_miss_orig),
+        angle: 0.0,
+        signed_miss: 43.6,
+        distance: 40.0,
+        axial_miss: 0.0,
+        shortfall: false,
+        learned_field: true,
+    }];
+    let choice = validate_hidden_wire_plan(&large_miss_orig, &large_miss_corr, &mut wctx, &[]);
+    assert_eq!(choice.reason, WireChoiceReason::OriginalHitPreserved);
+}
+
+#[test]
+fn mature_hidden_planner_clears_exact_planets_skips_exhausted_and_rejects_slow_low_energy_orbit() {
+    let planets: Vec<Planet> = (0..3)
+        .flat_map(|row| (0..8).map(move |col| Planet::new(180.0 + col as f64 * 220.0, [320.0, 560.0, 820.0][row], 18.0, 150.0)))
+        .collect();
+    let mut gravity = GravityField::new();
+    gravity.seed_known_planets(&planets);
+    gravity.paths_seen = 30;
+    gravity.samples = 2000;
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(300.0, 100.0);
+    let ctx = AimContext::new(origin, vec![target], 0, 0);
+    let plan = choose_hidden_shot(&ctx, &mut gravity, 100.0, &[], None, &HashSet::new(), &[], &[], None)
+        .expect("clean direct shot");
+    assert!(plan.exact_planets.is_none());
+
+    let exhausted = HashSet::from([(target, canon_f64_bits(plan.speed))]);
+    if let Some(next_plan) = choose_hidden_shot(&ctx, &mut gravity, 100.0, &[], None, &exhausted, &[], &[], None) {
+        assert_ne!(canon_f64_bits(next_plan.speed), canon_f64_bits(plan.speed));
+    }
+
+    let far_target = Point::new(1250.0, 100.0);
+    let far_ctx = AimContext::new(origin, vec![far_target], 0, 0);
+    assert!(choose_hidden_shot(&far_ctx, &mut gravity, 14.0, &[], None, &HashSet::new(), &[], &[], None).is_none());
 }
 
 #[test]

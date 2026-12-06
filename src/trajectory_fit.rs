@@ -9,13 +9,31 @@ mod coupled;
 
 const DT: f64 = 1.0 / 25.0;
 const MAX_PATH_POINTS: usize = 120;
-const MAX_TRAINING_TRACES: usize = 12;
+const MAX_TRAINING_TRACES: usize = 20;
 const LATE_WINDOW_POINTS: usize = 48;
 const MAX_FITTED_PLANETS: usize = 24;
 const MAX_POSITION_ERROR_SQ: f64 = 400.0;
 const WINDOW_BOUNDS_PADDING: f64 = 280.0;
 const CONTACT_WEIGHT: f64 = 3.0;
 const OVERLAP_PENALTY: f64 = 2_500.0;
+pub(super) const MAX_CONTACT_PENETRATION: f64 = 0.95;
+pub(super) const CONTACT_SURFACE_SCALE: f64 = 0.9925;
+
+#[inline]
+pub(super) fn contact_anchor_weight(contact_count: usize) -> f64 {
+    if contact_count <= 2 { 1.5 } else { 0.25 }
+}
+
+#[inline]
+pub(super) fn contact_penetration_residual(distance: f64, radius: f64) -> f64 {
+    if distance > radius {
+        distance - radius
+    } else if radius - distance > MAX_CONTACT_PENETRATION {
+        (distance + MAX_CONTACT_PENETRATION) - radius
+    } else {
+        0.0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrajectoryObservation {
@@ -585,17 +603,22 @@ fn add_geometric_regularization(
     for &idx in fit_indices {
         fitted[idx] = true;
         if let Some(points) = contacts.get(idx).filter(|points| !points.is_empty()) {
+            let anchor_weight = contact_anchor_weight(points.len()) / points.len() as f64;
             let weight = CONTACT_WEIGHT / points.len() as f64;
             for point in points {
                 let dx = planets[idx].x - point.x;
                 let dy = planets[idx].y - point.y;
                 let distance = dx.hypot(dy).max(1e-9);
-                let residual = distance - planets[idx].radius;
+                let anchor = distance - CONTACT_SURFACE_SCALE * planets[idx].radius;
                 normal[idx].add_residual(
-                    [dx / distance, dy / distance, -1.0],
-                    residual,
-                    weight,
+                    [dx / distance, dy / distance, -CONTACT_SURFACE_SCALE],
+                    anchor,
+                    anchor_weight,
                 );
+                let bound = contact_penetration_residual(distance, planets[idx].radius);
+                if bound != 0.0 {
+                    normal[idx].add_residual([dx / distance, dy / distance, -1.0], bound, weight);
+                }
             }
         }
     }
@@ -681,16 +704,14 @@ fn regularization_loss(planets: &[PlanetFit], contacts: &[Vec<Point>]) -> f64 {
         if points.is_empty() {
             continue;
         }
-        loss += CONTACT_WEIGHT
-            * points
-                .iter()
-                .map(|point| {
-                    ((point.x - planets[index].x).hypot(point.y - planets[index].y)
-                        - planets[index].radius)
-                        .powi(2)
-                })
-                .sum::<f64>()
-            / points.len() as f64;
+        let anchor_weight = contact_anchor_weight(points.len()) / points.len() as f64;
+        let weight = CONTACT_WEIGHT / points.len() as f64;
+        for point in points {
+            let d = (point.x - planets[index].x).hypot(point.y - planets[index].y);
+            let anchor = d - CONTACT_SURFACE_SCALE * planets[index].radius;
+            let bound = contact_penetration_residual(d, planets[index].radius);
+            loss += anchor_weight * anchor * anchor + weight * bound * bound;
+        }
     }
     for i in 0..planets.len() {
         for j in (i + 1)..planets.len() {
@@ -839,15 +860,21 @@ pub fn fit_planets_with_contacts(
     });
     sorted_indices.truncate(MAX_FITTED_PLANETS);
 
-    let (mut normal, mut window_losses) =
+    let (initial_normal, mut window_losses) =
         trajectory_normal_equations(&selected, &fitted, &sorted_indices);
     let initial_loss = window_losses.iter().sum::<f64>() / window_losses.len().max(1) as f64;
-    add_geometric_regularization(&mut normal, &fitted, contacts, &sorted_indices);
     let mut evaluations = 1usize;
 
-    let coupled_enabled = std::env::var("NW_EXPERIMENT_COUPLED_FIT").ok().as_deref() == Some("1");
-    let mut proposed = fitted.clone();
-    let mut legacy_staged = || {
+    let coupled_enabled = std::env::var("NW_EXPERIMENT_COUPLED_FIT").ok().as_deref() != Some("0");
+    for pass in 0..2 {
+        let mut proposed = fitted.clone();
+        let mut normal = if pass == 0 {
+            initial_normal.clone()
+        } else {
+            trajectory_normal_equations(&selected, &fitted, &sorted_indices).0
+        };
+        add_geometric_regularization(&mut normal, &fitted, contacts, &sorted_indices);
+        let mut legacy_staged = || {
         for &index in &sorted_indices {
             if let Some(delta) = solve_normal_equations(normal[index]) {
                 proposed[index] = make_planet(
@@ -880,20 +907,10 @@ pub fn fit_planets_with_contacts(
             staged[index] = make_planet(x, y, radius);
         }
         staged
-    };
-    let staged = if coupled_enabled {
-        coupled::propose(
-            &selected,
-            &fitted,
-            &sorted_indices[..sorted_indices.len().min(8)],
-            contacts,
-        )
-        .unwrap_or_else(legacy_staged)
-    } else {
-        legacy_staged()
-    };
-
-    if staged != fitted {
+        };
+        let staged = legacy_staged();
+        let before = fitted.clone();
+        if staged != fitted {
         let affected_window_indices: Vec<usize> = selected
             .iter()
             .enumerate()
@@ -921,6 +938,7 @@ pub fn fit_planets_with_contacts(
                 / affected_window_indices.len() as f64
         };
         let baseline = baseline_model_loss + regularization_loss(&fitted, contacts);
+        let mut improved = false;
         for factor in [1.0, 0.5, 0.25, 0.125] {
             let mut candidate = fitted.clone();
             for &index in &sorted_indices {
@@ -943,6 +961,7 @@ pub fn fit_planets_with_contacts(
             evaluations += 1;
             if candidate_objective + 1e-10 < baseline {
                 fitted = candidate;
+                improved = true;
                 for (&window_idx, loss) in affected_window_indices
                     .iter()
                     .zip(candidate_window_losses.into_iter())
@@ -952,10 +971,47 @@ pub fn fit_planets_with_contacts(
                 break;
             }
         }
+        if !improved || fitted == before {
+            break;
+        }
+        } else {
+            break;
+        }
+    }
+
+    if coupled_enabled {
+        if let Some(coupled_cand) = coupled::propose(
+            &selected,
+            &fitted,
+            &sorted_indices[..sorted_indices.len().min(8)],
+            contacts,
+        ) {
+            let affected_windows: Vec<PreparedWindow> = selected
+                .iter()
+                .filter(|window| {
+                    sorted_indices.iter().any(|&index| {
+                        window.contains(fitted[index].x, fitted[index].y)
+                            || window.contains(coupled_cand[index].x, coupled_cand[index].y)
+                    })
+                })
+                .cloned()
+                .collect();
+            let current_model = model_loss(&affected_windows, &fitted);
+            let candidate_model = model_loss(&affected_windows, &coupled_cand);
+            let current_objective = current_model + regularization_loss(&fitted, contacts);
+            let coupled_objective = candidate_model + regularization_loss(&coupled_cand, contacts);
+            evaluations += 2;
+            if coupled_objective + 1e-10 < current_objective {
+                fitted = coupled_cand;
+                window_losses = selected.iter()
+                    .map(|window| model_loss(std::slice::from_ref(window), &fitted))
+                    .collect();
+            }
+        }
     }
 
     let final_loss = window_losses.iter().sum::<f64>() / window_losses.len().max(1) as f64;
-    let training_improved = final_loss < initial_loss * 0.995;
+    let training_improved = final_loss < initial_loss * 0.999;
     let mut accepted = training_improved;
     if accepted && !holdout.is_empty() {
         let holdout_before = model_loss(&holdout, planets);
@@ -984,7 +1040,7 @@ pub fn fit_planets_with_contacts(
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_window, TrajectoryObservation};
+    use super::{fit_planets_with_contacts, fit_window, PlanetFit, TrajectoryObservation, DT};
     use crate::protocol::Point;
 
     #[test]
@@ -1007,6 +1063,65 @@ mod tests {
 
         // Then the terminal contact is excluded while all interior points remain.
         assert_eq!(window.path, observation.path[..3]);
+    }
+
+    #[test]
+    fn interior_contact_penetration_does_not_bias_fitted_planet_radius() {
+        let truth = [
+            PlanetFit { x: 420.0, y: 360.0, radius: 30.0, mass: 2700.0 },
+            PlanetFit { x: 860.0, y: 420.0, radius: 24.0, mass: 1382.4 },
+        ];
+        let mut observations = Vec::new();
+        for target in truth.iter().copied() {
+            for (horizontal_offset, vertical_offset, angle, speed) in [
+                (48.0, None, 0.0_f64, 10.0),
+                (-48.0, None, 0.0, 12.0),
+                (0.0, Some(52.0), 270.0, 14.0),
+                (0.0, Some(-52.0), 270.0, 16.0),
+            ]
+            .into_iter()
+            {
+                let (mut x, mut y) = if let Some(vertical_offset) = vertical_offset {
+                    (target.x + vertical_offset, target.y - 120.0)
+                } else {
+                    (target.x - 120.0, target.y + horizontal_offset)
+                };
+                let (mut vx, mut vy) = (speed * angle.to_radians().cos(), -speed * angle.to_radians().sin());
+                let mut path = vec![Point::new(x, y)];
+                for _ in 1..30 {
+                    for _ in 0..25 {
+                        let (ax, ay) = super::acceleration(x, y, &truth);
+                        let nx = x + vx * DT + 0.5 * ax * DT * DT;
+                        let ny = y + vy * DT + 0.5 * ay * DT * DT;
+                        let (nax, nay) = super::acceleration(nx, ny, &truth);
+                        vx += 0.5 * (ax + nax) * DT;
+                        vy += 0.5 * (ay + nay) * DT;
+                        x = nx;
+                        y = ny;
+                    }
+                    path.push(Point::new(x, y));
+                }
+                observations.push(TrajectoryObservation { path, angle, speed, terminal_sample: false });
+            }
+        }
+        let contacts = truth
+            .iter()
+            .map(|p| {
+                vec![
+                    Point::new(p.x + p.radius * 0.9925, p.y),
+                    Point::new(p.x - p.radius * 0.9925, p.y),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let initial = [
+            PlanetFit { radius: 29.75, mass: 29.75_f64.powi(3) / 10.0, ..truth[0] },
+            PlanetFit { radius: 23.75, mass: 23.75_f64.powi(3) / 10.0, ..truth[1] },
+        ];
+        let fit = fit_planets_with_contacts(&observations, &initial, &contacts);
+        for (fitted, target) in fit.planets.iter().zip(truth) {
+            assert!((fitted.radius - target.radius).abs() <= 0.05, "radius: {fitted:?}");
+            assert!((fitted.mass / target.mass - 1.0).abs() < 0.005, "mass: {fitted:?}");
+        }
     }
 
 }

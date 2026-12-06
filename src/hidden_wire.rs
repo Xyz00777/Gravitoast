@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::aim_feedback::{ShotOutcome, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS, SECANT_MAX_STEP};
+use crate::aim_feedback::{ShotOutcome, ENGAGE_MAX_STEP, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS, SECANT_MAX_STEP};
 use crate::gravity::GravityField;
 use crate::protocol::{
     angle_delta_deg, canon_f64_bits, wire_angle_4dp, Planet, Point, ARENA_MARGIN, BATTLEFIELD_H,
@@ -143,6 +143,15 @@ fn evaluate_wire_plan(
     context: &mut WireValidationContext<'_>,
     horizon_frames: usize,
 ) -> WireEvaluation {
+    evaluate_wire_plan_with_margin(plan, context, horizon_frames, None)
+}
+
+fn evaluate_wire_plan_with_margin(
+    plan: &ShotPlan,
+    context: &mut WireValidationContext<'_>,
+    horizon_frames: usize,
+    margin_override: Option<f64>,
+) -> WireEvaluation {
     let angle = wire_angle(plan.angle);
     let expected_index = context
         .enemies
@@ -181,7 +190,7 @@ fn evaluate_wire_plan(
         };
     }
 
-    let wire_margin = dynamic_wire_margin(context.min_slingshots, context.gravity);
+    let wire_margin = margin_override.unwrap_or_else(|| dynamic_wire_margin(context.min_slingshots, context.gravity));
     let obstacle_data: Vec<(f64, f64, f64, f64)> = context
         .obstacles
         .iter()
@@ -408,11 +417,13 @@ pub fn validate_hidden_wire_plan(
                     <= SECANT_MAX_STEP + 0.5
                 && (corrected_result.miss <= obs.distance + 4.0
                     || original_result.confidence < 0.75)
+                && corrected_result.target_matches
+                && corrected_result.miss <= (obs.distance + 6.0).min(ENGAGE_RADIUS)
         });
         if can_retry {
             chosen = corrected.clone();
             reason = WireChoiceReason::ObservedMissRetry;
-            verified_hit = corrected_result.hit();
+            verified_hit = true;
         } else {
             chosen = original.clone();
             reason = WireChoiceReason::OriginalHitPreserved;
@@ -452,6 +463,41 @@ pub fn validate_hidden_wire_plan(
         evaluations,
         verified_hit,
     }
+}
+
+pub fn engaged_wire_plan_plausible(
+    plan: &ShotPlan,
+    best: Option<&ShotOutcome>,
+    context: &mut WireValidationContext<'_>,
+) -> bool {
+    let angle = wire_angle(plan.angle);
+    let expected_index = context.enemies.iter().position(|&(x, y)| {
+        (x - plan.target.x).hypot(y - plan.target.y) <= PLAYER_RADIUS
+    });
+    let Some(expected_index) = expected_index else {
+        return false;
+    };
+    let horizon = plan_horizon_frames(
+        context.origin,
+        plan.target,
+        plan.speed,
+        plan.flight_frames,
+        ORDINARY_HORIZON_FRAMES,
+    );
+    let mut canonical = plan.clone();
+    canonical.angle = angle;
+    canonical.target = Point::new(
+        context.enemies[expected_index].0,
+        context.enemies[expected_index].1,
+    );
+    let result = evaluate_wire_plan_with_margin(&canonical, context, horizon, Some(0.5));
+    result.miss.is_finite()
+        && result.miss < 1e29
+        && result.target_matches
+        && best.is_some_and(|b| {
+            result.miss <= (b.distance + 8.0).clamp(16.0, ENGAGE_RADIUS)
+                && angle_delta_deg(angle, wire_angle(b.angle)).abs() <= ENGAGE_MAX_STEP + 0.1
+        })
 }
 
 fn hidden_shot_path(plan: &ShotPlan, context: &mut WireValidationContext<'_>) -> Vec<Point> {

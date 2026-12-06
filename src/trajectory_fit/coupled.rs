@@ -49,10 +49,13 @@ fn residuals(windows: &[PreparedWindow], planets: &[PlanetFit], contacts: &[Vec<
         if points.is_empty() {
             continue;
         }
-        let weight = (3.0 / points.len() as f64).sqrt();
-        result.extend(points.iter().map(|point| {
-            weight * ((planets[idx].x - point.x).hypot(planets[idx].y - point.y) - planets[idx].radius)
-        }));
+        let anchor_scale = (super::contact_anchor_weight(points.len()) / points.len() as f64).sqrt();
+        let bound_scale = (3.0 / points.len() as f64).sqrt();
+        for point in points {
+            let d = (planets[idx].x - point.x).hypot(planets[idx].y - point.y);
+            result.push(anchor_scale * (d - super::CONTACT_SURFACE_SCALE * planets[idx].radius));
+            result.push(bound_scale * super::contact_penetration_residual(d, planets[idx].radius));
+        }
     }
     for i in 0..planets.len() {
         for j in (i + 1)..planets.len() {

@@ -31,6 +31,31 @@ pub struct ShotKey {
     pub speed: f64,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{AimFeedback, ShotKey, ENGAGE_MAX_STALL};
+    use crate::protocol::Point;
+    use crate::strategy::{AimContext, ShotPlan};
+
+    #[test]
+    fn reject_engagement_discards_unfired_attempt_and_counts_stall() {
+        let origin = Point::new(100.0, 100.0);
+        let target = Point::new(300.0, 100.0);
+        let context = AimContext::new(origin, vec![target], 0, 0);
+        let plan = ShotPlan::new(0.0, 50.0, true, target);
+        let path = [origin, Point::new(200.0, 96.0), Point::new(320.0, 89.0)];
+        let mut feedback = AimFeedback::new();
+        feedback.observe(&context, &plan, &path, &[]).unwrap();
+        let key = ShotKey::for_plan(&context, &plan);
+        for _ in 0..ENGAGE_MAX_STALL {
+            feedback.record_attempt(key, 1.0);
+            feedback.reject_engagement(&context);
+            assert!(feedback.attempts.get(&key).is_none_or(|records| records.iter().all(|attempt| attempt.miss.is_some())));
+        }
+        assert!(feedback.is_engagement_stalled(&key, 0));
+    }
+}
+
 impl ShotKey {
     pub fn new(origin: Point, target: Point, speed: f64) -> Self {
         Self {
@@ -443,11 +468,9 @@ impl AimFeedback {
     ) -> Option<ShotOutcome> {
         let key = ShotKey::for_plan(context, plan);
         let measured = measure_miss(&key, path);
-        if measured.is_none_or(|(_, d)| d > ENGAGE_RADIUS) && (3..1999).contains(&path.len()) {
+        if measured.is_none_or(|(_, d)| d > ENGAGE_RADIUS) && path.len() >= 3 {
             let end = *path.last().unwrap();
             let start_ok = (path[0].x - key.origin.x).hypot(path[0].y - key.origin.y) <= 1.0;
-            let in_bounds =
-                (0.0..=BATTLEFIELD_W).contains(&end.x) && (0.0..=BATTLEFIELD_H).contains(&end.y);
             let clear_of_players = std::iter::once(key.origin)
                 .chain(std::iter::once(key.target))
                 .chain(context.enemies.iter().copied())
@@ -456,7 +479,7 @@ impl AimFeedback {
                 || path
                     .iter()
                     .all(|p| (p.x - key.target.x).hypot(p.y - key.target.y) > ENGAGE_RADIUS);
-            if start_ok && in_bounds && clear_of_players && clear_trace {
+            if start_ok && clear_of_players && clear_trace {
                 self.record_crashed_angle(key.origin, plan.speed, plan.angle, false);
             }
         }
@@ -685,9 +708,27 @@ impl AimFeedback {
         chosen
     }
 
+    pub fn is_engagement_stalled(&self, key: &ShotKey, min_slingshots: usize) -> bool {
+        let max_stall = self.best_outcome.get(key).map_or(1, |best| {
+            if !best.shortfall
+                && best.distance <= if min_slingshots > 0 { 28.0 } else { 20.0 }
+            {
+                ENGAGE_MAX_STALL
+            } else {
+                1
+            }
+        });
+        self.engage_stall.get(key).copied().unwrap_or(0) >= max_stall
+    }
+
     pub fn reject_engagement(&mut self, context: &AimContext) {
         if let Some(key) = self.engaged_key(context) {
             *self.engage_stall.entry(key).or_default() += 1;
+            if let Some(records) = self.attempts.get_mut(&key) {
+                if records.last().is_some_and(|record| record.miss.is_none()) {
+                    records.pop();
+                }
+            }
         }
     }
 

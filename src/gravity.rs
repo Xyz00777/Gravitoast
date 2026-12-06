@@ -114,7 +114,11 @@ fn retain_diverse_trajectory_observations(observations: &mut Vec<TrajectoryObser
         .max(1e-9);
     let mut drop_index = 0usize;
     let mut lowest_priority = f64::INFINITY;
+    let debris_count = observations.iter().filter(|obs| obs.speed < 5.0).count();
     for (idx, (focus, curvature)) in metrics.iter().enumerate() {
+        if debris_count > 12 && observations[idx].speed >= 5.0 {
+            continue;
+        }
         let nearest = metrics
             .iter()
             .enumerate()
@@ -1074,14 +1078,23 @@ impl GravityField {
                 sum_d += d;
             }
             let mean_d = sum_d / k as f64;
-            let r = r_override.unwrap_or(mean_d).clamp(20.0, 40.0);
-            let mut loss = dists.iter().map(|d| (d - r).powi(2)).sum::<f64>() / k as f64;
+        let est_r = (mean_d / 0.9925).clamp(20.0, 40.0);
+            let r = r_override.unwrap_or(est_r).clamp(20.0, 40.0);
+            let mut loss = dists
+                .iter()
+                .map(|&d| {
+                    let err = d - 0.9925 * r;
+                    let scale = if d > r { 2.0 } else { 1.0 };
+                    scale * err * err
+                })
+                .sum::<f64>()
+                / k as f64;
             if k <= 2 {
                 let radius_prior = if !local_raw.is_empty() { 0.03 } else { 0.12 };
                 loss = 0.15 * loss + radius_prior * (r - cluster_radius).powi(2);
             }
-            if r_override.is_none() && !(20.0..=40.0).contains(&mean_d) {
-                loss += 4.0 * (mean_d - r).powi(2);
+            if r_override.is_none() && !(20.0..=40.0).contains(&(mean_d / 0.9925)) {
+                loss += 4.0 * (mean_d / 0.9925 - r).powi(2);
             }
             let mut normal_term = 0.0;
             for (((p, q), &(nx, ny)), &d) in contacts
@@ -1728,10 +1741,10 @@ impl GravityField {
             }
         }
         let mut cy_vals = Vec::new();
-        let mut cy = 30.0;
-        while cy <= BATTLEFIELD_H - 30.0 {
+        let mut cy = 22.0;
+        while cy <= BATTLEFIELD_H - 22.0 {
             cy_vals.push(cy);
-            cy += 18.0;
+            cy += 14.0;
         }
 
         struct ScanCtx {
@@ -1752,14 +1765,14 @@ impl GravityField {
         let row_hits = global_pool().par_map(cy_vals.len(), 4, ctx, |ctx, row_idx| {
             let cy = ctx.cy_vals[row_idx];
             let mut row_cands: Vec<(f64, f64, f64, f64)> = Vec::new();
-            let mut cx = 30.0;
-            while cx <= BATTLEFIELD_W - 30.0 {
+            let mut cx = 22.0;
+            while cx <= BATTLEFIELD_W - 22.0 {
                 let blocked_known = ctx.known.iter().any(|&(kx, ky, kr)| {
                     let md = kr + 19.5;
                     (cx - kx).powi(2) + (cy - ky).powi(2) < md * md
                 });
                 if blocked_known {
-                    cx += 18.0;
+                    cx += 14.0;
                     continue;
                 }
                 let blocked_excl = ctx
@@ -1767,7 +1780,7 @@ impl GravityField {
                     .iter()
                     .any(|p| (cx - p.x).powi(2) + (cy - p.y).powi(2) < 25.0 * 25.0);
                 if blocked_excl {
-                    cx += 18.0;
+                    cx += 14.0;
                     continue;
                 }
                 let mut num = 0.0;
@@ -1806,12 +1819,12 @@ impl GravityField {
                     null_e += a2;
                 }
                 if inward < 3 || inward <= outward * 2 || den <= 1e-12 || null_e < 0.08 {
-                    cx += 18.0;
+                    cx += 14.0;
                     continue;
                 }
                 let m_est = num / den;
                 if !(720.0..=6700.0).contains(&m_est) {
-                    cx += 18.0;
+                    cx += 14.0;
                     continue;
                 }
                 let r_est = (10.0 * m_est).cbrt().clamp(20.0, 40.0);
@@ -1830,8 +1843,8 @@ impl GravityField {
                         clear_sq = d2;
                     }
                 }
-                if clear_sq < (r_est - 0.5).powi(2) {
-                    cx += 18.0;
+                if clear_sq < (r_est - 8.0).max(12.0).powi(2) {
+                    cx += 14.0;
                     continue;
                 }
                 let excl_hit = ctx.exclusions.iter().any(|p| {
@@ -1839,7 +1852,7 @@ impl GravityField {
                     (cx - p.x).powi(2) + (cy - p.y).powi(2) < md * md
                 });
                 if excl_hit {
-                    cx += 18.0;
+                    cx += 14.0;
                     continue;
                 }
                 let m_fit = r_est.powi(3) * 0.1;
@@ -1867,7 +1880,7 @@ impl GravityField {
                     let score = (null_e - fit_e) * reduction;
                     row_cands.push((score, cx, cy, r_est));
                 }
-                cx += 18.0;
+                    cx += 14.0;
             }
             row_cands
         });
@@ -2015,6 +2028,12 @@ impl GravityField {
             return 0;
         }
         let before = self.samples;
+        let previous_clusters: Vec<(f64, f64, f64, f64)> = self
+            .impact_clusters
+            .iter()
+            .map(|cluster| (cluster.center_x, cluster.center_y, cluster.radius, cluster.mass))
+            .collect();
+        let previous_cluster_len = previous_clusters.len();
         let path_id = self.paths_seen;
         let adaptive_path_id = if path.len() >= 4 && path.iter().all(|point| point.is_finite()) {
             path_id
@@ -2548,7 +2567,8 @@ impl GravityField {
 
         if !self.impact_clusters.is_empty()
             && ((cluster_changed && (self.paths_seen <= 20 || self.paths_seen.is_multiple_of(3)))
-                || self.paths_seen.is_multiple_of(8))
+                || ((self.impact_clusters.len() < 24 || self.primary_traces_seen < 12)
+                    && self.paths_seen.is_multiple_of(8)))
             && self.joint_optimize_clusters(player_positions)
         {
             self.merge_overlapping_clusters();
@@ -2689,7 +2709,19 @@ impl GravityField {
             }
         }
 
-        if cluster_changed || self.paths_seen <= 16 || self.paths_seen.is_multiple_of(4) {
+        let material_cluster_change = self.impact_clusters.len() != previous_cluster_len
+            || self.impact_clusters.iter().zip(&previous_clusters).any(|(cluster, old)| {
+                (cluster.center_x - old.0).abs() >= 0.03
+                    || (cluster.center_y - old.1).abs() >= 0.03
+                    || (cluster.radius - old.2).abs() >= 0.03
+                    || (cluster.mass - old.3).abs() >= 0.0015 * old.3.abs().max(1.0)
+            });
+        let should_bump = if self.impact_clusters.len() < 24 {
+            cluster_changed || self.paths_seen <= 16 || self.paths_seen.is_multiple_of(4)
+        } else {
+            material_cluster_change
+        };
+        if should_bump {
             self.cached_planets = None;
             self.bump_planet_version();
         }
@@ -3457,8 +3489,9 @@ fn eval_planet_obj(
         let cw = 3.5 / n_c as f64;
         for (&(kx, ky), &(qx, qy)) in contacts.iter().zip(pre_pts.iter()) {
             let d = (kx - cx).hypot(ky - cy);
-            let err = d - r;
-            loss += cw * err * err;
+            let err = d - 0.9925 * r;
+            let scale = if d > r { 2.0 } else { 1.0 };
+            loss += cw * scale * err * err;
             let dq = (qx - cx).hypot(qy - cy);
             if dq <= r + 0.3 {
                 let pen = r + 0.8 - dq;
@@ -3521,8 +3554,8 @@ fn eval_planet_obj(
 
 #[cfg(test)]
 mod tests {
-    use super::{primary_fit_due, GravityField};
-    use crate::protocol::Point;
+    use super::{primary_fit_due, retain_diverse_trajectory_observations, GravityField, ImpactCluster, TrajectoryObservation};
+    use crate::protocol::{Planet, Point};
 
     #[test]
     fn debris_observations_do_not_advance_primary_fit_cadence() {
@@ -3594,6 +3627,87 @@ mod tests {
         assert!(gravity.residual_cache.is_empty());
         assert!(gravity.residual_cells.is_empty());
     }
+
+    #[test]
+    fn debris_flood_cannot_evict_primary_trajectory_observations() {
+        let path = vec![Point::new(100.0, 100.0), Point::new(120.0, 130.0), Point::new(150.0, 180.0)];
+        let mut observations: Vec<TrajectoryObservation> = (0..16).map(|i| TrajectoryObservation {
+            path: path.iter().map(|p| Point::new(p.x + i as f64 * 10.0, p.y)).collect(),
+            angle: 0.0, speed: 12.0, terminal_sample: false,
+        }).collect();
+        observations.extend((0..40).map(|i| TrajectoryObservation {
+            path: path.iter().map(|p| Point::new(p.x + i as f64, p.y + 1.0)).collect(),
+            angle: 0.0, speed: 3.0, terminal_sample: false,
+        }));
+        retain_diverse_trajectory_observations(&mut observations);
+        assert_eq!(observations.iter().filter(|obs| obs.speed >= 5.0).count(), 16);
+    }
+
+    #[test]
+    fn border_planet_near_corner_is_discovered_and_24_clusters_keep_version_on_trivial_path() {
+        let planet = Planet::new(31.0, 1036.0, 22.0, 1064.8);
+        let mut gravity = GravityField::new();
+        for (launch_x, launch_y, offset) in [
+            (70.0, 970.0, 30.0), (82.0, 985.0, 35.0), (95.0, 1000.0, 40.0),
+            (110.0, 1015.0, 45.0), (125.0, 1030.0, 50.0), (140.0, 1045.0, 55.0),
+            (100.0, 1060.0, 60.0), (80.0, 1075.0, 65.0), (55.0, 1040.0, 75.0),
+        ] {
+            let rad = (launch_y - (planet.y + offset)).atan2(planet.x - launch_x);
+            let mut x = launch_x;
+            let mut y = launch_y;
+            let speed = 5.0;
+            let mut vx = speed * rad.cos();
+            let mut vy = -speed * rad.sin();
+            let mut path = vec![Point::new(x, y)];
+            for _ in 0..34 {
+                for _ in 0..25 {
+                    let dx = planet.x - x;
+                    let dy = planet.y - y;
+                    let r_sq = (dx * dx + dy * dy).max(4.0);
+                    let factor = planet.mass / (r_sq * r_sq.sqrt());
+                    let ax = factor * dx;
+                    let ay = factor * dy;
+                    x += vx * 0.04 + ax * 0.0008;
+                    y += vy * 0.04 + ay * 0.0008;
+                    vx += ax * 0.04;
+                    vy += ay * 0.04;
+                    if (x - planet.x).hypot(y - planet.y) <= planet.radius
+                        || !(0.0..=1920.0).contains(&x)
+                        || !(0.0..=1080.0).contains(&y)
+                    {
+                        break;
+                    }
+                }
+                path.push(Point::new(x, y));
+                if (x - planet.x).hypot(y - planet.y) <= planet.radius
+                    || !(0.0..=1920.0).contains(&x)
+                    || !(0.0..=1080.0).contains(&y)
+                {
+                    break;
+                }
+            }
+            gravity.observe_path(&path, &[], Some(rad.to_degrees().rem_euclid(360.0)), Some(speed), false);
+        }
+        let found = gravity.planet_regions(&[], &[]);
+        assert!(found.iter().any(|r| (r.x - planet.x).hypot(r.y - planet.y) <= 14.0));
+
+        let mut gravity = GravityField::new();
+        gravity.paths_seen = 24;
+        gravity.impact_clusters = (0..24).map(|i| ImpactCluster {
+            center_x: 150.0 + (i % 6) as f64 * 300.0,
+            center_y: 200.0 + (i / 6) as f64 * 240.0,
+            radius: 20.0,
+            mass: 1500.0,
+            contacts: vec![],
+            pre_points: vec![],
+            normals: vec![],
+            hits: 2,
+        }).collect();
+        let version_before = gravity.planet_version;
+        let far_straight_path = [Point::new(40.0, 60.0)];
+        gravity.observe_path(&far_straight_path, &[], Some(0.0), Some(20.0), false);
+        assert_eq!(gravity.planet_version, version_before);
+    }
 }
 
 fn primary_fit_due(accepted_primary_advanced: bool, primary_traces_seen: usize) -> bool {
@@ -3604,6 +3718,6 @@ fn primary_fit_due(accepted_primary_advanced: bool, primary_traces_seen: usize) 
 fn fit_cadence_due(traces_seen: usize) -> bool {
     traces_seen > 0
         && ((traces_seen <= 24 && traces_seen.is_multiple_of(3))
-            || ((25..=48).contains(&traces_seen) && traces_seen.is_multiple_of(6))
-            || (traces_seen > 48 && traces_seen.is_multiple_of(15)))
+            || ((25..=60).contains(&traces_seen) && traces_seen.is_multiple_of(5))
+            || (traces_seen > 60 && traces_seen.is_multiple_of(12)))
 }

@@ -20,7 +20,8 @@ use crate::handout::{
     ExternalArc, HandoutMode, ReverseInput,
 };
 use crate::hidden_wire::{
-    constrained_hidden_shot_safe, retry_hidden_route, validate_hidden_wire_plan, WireChoiceReason,
+    constrained_hidden_shot_safe, engaged_wire_plan_plausible, retry_hidden_route,
+    validate_hidden_wire_plan, WireChoiceReason,
     WireValidationContext,
 };
 use crate::json::JsonValue;
@@ -1451,6 +1452,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut last_aimed_target: Option<Point> = None;
     let mut in_flight_targets: HashMap<u32, (usize, f64)> = HashMap::new();
     let mut shot_history: VecDeque<ShotRecord> = VecDeque::new();
+    let mut expired_shot_history: VecDeque<ShotRecord> = VecDeque::new();
     let mut own_ring_slots: Vec<Option<OwnRingSlot>> = vec![None; 16];
     let mut own_ring_cursor: usize = 0;
     let mut _last_known_energy: f64 = 20.0;
@@ -1635,6 +1637,9 @@ pub fn run(options: Options) -> io::Result<()> {
                 ));
                 if let Some(pos) = shot_history.iter().position(|record| record.seq == seq) {
                     let timed_out = shot_history.remove(pos).unwrap();
+                    if !(informed && options.mode != "search" && !options.hidden_planner) || timed_out.plan.learned_field {
+                        feedback.record_crashed_shot(timed_out.origin, timed_out.speed, timed_out.angle);
+                    }
                     if let Some(ack_pos) = pending_launch_acks.iter().position(|ack| {
                         (ack.0 - timed_out.angle).abs() <= 1e-6
                             && (ack.1 - timed_out.speed).abs() <= 1e-6
@@ -1655,6 +1660,8 @@ pub fn run(options: Options) -> io::Result<()> {
                             in_flight_targets.remove(&tpid);
                         }
                     }
+                    if expired_shot_history.len() >= 16 { expired_shot_history.pop_front(); }
+                    expired_shot_history.push_back(timed_out);
                 }
             }
         }
@@ -1757,13 +1764,21 @@ pub fn run(options: Options) -> io::Result<()> {
                     && choice.evaluations.iter().any(|evaluation| {
                         wire_angle_4dp(evaluation.angle) == ds.wire_angle && evaluation.hit()
                     });
+                let engaged_retry = !ds.use_planets
+                    && ds.aiming_mode == "engaged"
+                    && ds.context.min_slingshots == 0
+                    && engaged_wire_plan_plausible(
+                        &wire_candidate,
+                        feedback.best_outcome_for(&ShotKey::for_plan(&ds.context, &ds.plan)),
+                        &mut wire_context,
+                    );
                 let live_target_matches = ds.target_pid.is_none_or(|target_pid| {
                     players.get(&target_pid).is_some_and(|target| {
                         (target.x - choice.plan.target.x).hypot(target.y - choice.plan.target.y)
                             <= PLAYER_RADIUS
                     })
                 });
-                stale_hidden_plan = !exact_wire_hit || !live_target_matches;
+                stale_hidden_plan = !(exact_wire_hit || engaged_retry) || !live_target_matches;
                 if !stale_hidden_plan {
                     ds.obstacles = live_obstacles;
                     ds.gravity_version = gravity.planet_version;
@@ -2173,6 +2188,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     awaiting_launch_ack = false;
                     in_flight_targets.clear();
                     shot_history.clear();
+                    expired_shot_history.clear();
                     awaiting_respawn.clear();
                     pending_launch_acks.clear();
                     awaiting_launch_ack = false;
@@ -2687,8 +2703,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 intermission_suspected = false;
                 if !stale_round && Some(player_id) == own_id && speed >= 5.0 {
                     if live_own_shots > 0 {
-                        let matches_current = !(live_informed_cfg && !options.hidden_planner)
-                            || if shot_id.is_some() {
+                        let history_matches = if shot_id.is_some() {
                                 shot_history.iter().any(|r| {
                                     r.server_shot_id == shot_id && r.server_round_id == round_id
                                 })
@@ -2702,6 +2717,21 @@ pub fn run(options: Options) -> io::Result<()> {
                                     )
                                     .is_some()
                             };
+                        let expired_matches = if shot_id.is_some() {
+                            expired_shot_history.iter().any(|r| {
+                                r.server_shot_id == shot_id && r.server_round_id == round_id
+                            })
+                        } else {
+                            !path.is_empty()
+                                && matching_shot_index(
+                                    expired_shot_history.make_contiguous(), angle, speed, path[0],
+                                ).is_some()
+                        };
+                        let matches_current = if live_informed_cfg && !options.hidden_planner {
+                            history_matches
+                        } else {
+                            history_matches || !expired_matches
+                        };
                         if matches_current {
                             live_own_shots -= 1;
                             if path.is_empty() {
@@ -2924,8 +2954,9 @@ pub fn run(options: Options) -> io::Result<()> {
 
                 let mut matched_attempt: Option<(AimContext, ShotPlan, Option<u32>, usize)> = None;
                 let mut matched_target_moved = false;
+                let mut from_expired = false;
                 if Some(player_id) == own_id
-                    && !shot_history.is_empty()
+                    && (!shot_history.is_empty() || !expired_shot_history.is_empty())
                     && !path.is_empty()
                     && !is_debris
                     && !stale_round
@@ -2947,6 +2978,20 @@ pub fn run(options: Options) -> io::Result<()> {
                             rec.target_pid,
                             rec.target_generation,
                         ));
+                    } else if !path.is_empty() {
+                        let expired_index = if shot_id.is_some() {
+                            expired_shot_history.iter().position(|r| {
+                                r.server_shot_id == shot_id && r.server_round_id == round_id
+                            })
+                        } else {
+                            matching_shot_index(expired_shot_history.make_contiguous(), angle, speed, path[0])
+                        };
+                        if let Some(idx) = expired_index {
+                            let rec = expired_shot_history.remove(idx).unwrap();
+                            matched_target_moved = rec.target_moved;
+                            matched_attempt = Some((rec.context, rec.plan, rec.target_pid, rec.target_generation));
+                            from_expired = true;
+                        }
                     }
                 }
                 if Some(player_id) == own_id {
@@ -3129,7 +3174,7 @@ pub fn run(options: Options) -> io::Result<()> {
                                             .get(&tpid)
                                             .is_some_and(|l| l.0 == target_generation)
                                     {
-                                        in_flight_targets.remove(&tpid);
+                                            if !from_expired { in_flight_targets.remove(&tpid); }
                                     }
                                 }
                             } else {
@@ -3140,7 +3185,9 @@ pub fn run(options: Options) -> io::Result<()> {
                                             .get(&tpid)
                                             .is_some_and(|l| l.0 == target_generation)
                                     {
-                                        in_flight_targets.remove(&tpid);
+                                        if !from_expired {
+                                            in_flight_targets.remove(&tpid);
+                                        }
                                     }
                                 }
                             }
@@ -3647,9 +3694,11 @@ pub fn run(options: Options) -> io::Result<()> {
                                     .best_outcomes()
                                     .iter()
                                     .filter(|(k, b)| {
-                                        b.distance > exh_limit && k.origin == ctx.origin
+                                         k.origin == ctx.origin
+                                             && (b.distance > exh_limit
+                                                 || feedback.is_engagement_stalled(k, ctx.min_slingshots))
                                     })
-                                    .map(|(k, _)| (k.target, k.speed.to_bits()))
+                                     .map(|(k, _)| (k.target, crate::protocol::canon_f64_bits(k.speed)))
                                     .collect();
                                 let crashed_angles = feedback.crashed_for_origin(ctx.origin);
                                 let recent_trajs = feedback.recent_trajectories();
@@ -3966,6 +4015,14 @@ pub fn run(options: Options) -> io::Result<()> {
                                 &mut wire_context,
                                 &alternate_plans,
                             );
+                            if engaged && !use_planets && ctx.min_slingshots == 0 && !choice.verified_hit {
+                                let eng_best = feedback.engaged_key(&ctx)
+                                    .and_then(|key| feedback.best_outcome_for(&key)).cloned();
+                                if engaged_wire_plan_plausible(&chosen_plan, eng_best.as_ref(), &mut wire_context) {
+                                    choice.verified_hit = true;
+                                    choice.reason = WireChoiceReason::ObservedMissRetry;
+                                }
+                            }
                             if choice.reason == WireChoiceReason::BothUnmeasurable {
                                 if let Some(retry) = retry_hidden_route(&original_plan, &mut wire_context)
                                 {
@@ -4742,6 +4799,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     awaiting_launch_ack = false;
                     in_flight_targets.clear();
                     shot_history.clear();
+                    expired_shot_history.clear();
                     awaiting_respawn.clear();
                     pending_launch_acks.clear();
                     launch_times.clear();
@@ -4852,6 +4910,7 @@ pub fn run(options: Options) -> io::Result<()> {
                 feedback.clear_recent_shots();
                 in_flight_targets.clear();
                 shot_history.clear();
+                expired_shot_history.clear();
                 awaiting_respawn.clear();
                 pending_launch_acks.clear();
                 launch_times.clear();
@@ -5053,6 +5112,15 @@ pub fn run(options: Options) -> io::Result<()> {
             })
             .collect();
         for (seq, shot_id, round_id, angle, speed) in expired_history {
+            if let Some(pos) = shot_history.iter().position(|record| record.seq == seq) {
+                let timed_out = shot_history.remove(pos).unwrap();
+                live_own_shots = live_own_shots.saturating_sub(1);
+                if !(informed && options.mode != "search" && !options.hidden_planner) || timed_out.plan.learned_field {
+                    feedback.record_crashed_shot(timed_out.origin, timed_out.speed, timed_out.angle);
+                }
+                if expired_shot_history.len() >= 16 { expired_shot_history.pop_front(); }
+                expired_shot_history.push_back(timed_out);
+            }
             launch_times.remove(&seq);
             clear_own_ring_slot(
                 &mut own_ring_slots,
@@ -5070,12 +5138,6 @@ pub fn run(options: Options) -> io::Result<()> {
             }
         }
         awaiting_launch_ack = !pending_launch_acks.is_empty();
-        let before_hist_len = shot_history.len();
-        shot_history.retain(|r| r.safety_expires_at > now_m);
-        if shot_history.len() < before_hist_len {
-            let dropped = before_hist_len - shot_history.len();
-            live_own_shots = live_own_shots.saturating_sub(dropped);
-        }
         awaiting_respawn.retain(|_, exp| *exp > now_m);
         let flight_locks = external_shots.locks(now_m);
         let doomed_by_external: HashSet<u32> = flight_locks.iter().map(|l| l.player_id).collect();
