@@ -231,6 +231,139 @@ fn evaluate_wire_plan_with_margin(
     }
 }
 
+fn recenter_wire_hit(
+    plan: &ShotPlan,
+    initial: WireEvaluation,
+    context: &mut WireValidationContext<'_>,
+    cap_frames: usize,
+) -> WireEvaluation {
+    let expected_index = context
+        .enemies
+        .iter()
+        .position(|&enemy| enemy == (plan.target.x, plan.target.y))
+        .map(|index| index as i32)
+        .unwrap_or(-1);
+    let horizon = plan_horizon_frames(
+        context.origin,
+        plan.target,
+        plan.speed,
+        plan.flight_frames,
+        cap_frames,
+    );
+    let wire_margin = dynamic_wire_margin(context.min_slingshots, context.gravity);
+    let obstacle_data: Vec<(f64, f64, f64, f64)> = context
+        .obstacles
+        .iter()
+        .map(|&(x, y, radius)| {
+            let padded = radius + wire_margin;
+            (x, y, padded, padded * padded)
+        })
+        .collect();
+    let max_steps = ((horizon as f64) / WIRE_DT).round() as usize;
+    let (planets, grid) = sync_hidden_grid(context.gravity);
+    let max_ef = vec![max_steps as f64 * WIRE_DT + 10.0; context.enemies.len()];
+    let eval_angle = |unwrapped_angle: f64| {
+        let angle = wire_angle(unwrapped_angle);
+        let result = eval_hidden_single(
+            context.origin.x,
+            context.origin.y,
+            &planets,
+            &grid,
+            &obstacle_data,
+            &context.enemies,
+            &max_ef,
+            angle.rem_euclid(360.0),
+            plan.speed,
+            WIRE_DT,
+            max_steps,
+            context.min_slingshots as i32,
+            true,
+        );
+        let (signed_miss, miss, confidence) = if result.miss >= 1e29 {
+            (f64::INFINITY, f64::INFINITY, 0.0)
+        } else {
+            (
+                finite_or_inf(result.signed_miss),
+                finite_or_inf(result.miss),
+                result.confidence,
+            )
+        };
+        WireEvaluation {
+            angle,
+            signed_miss,
+            miss,
+            confidence,
+            target_matches: result.target_index == expected_index,
+        }
+    };
+    let a0 = initial.angle;
+    let mut best = initial;
+    let mut evaluated = vec![a0];
+    let mut samples = vec![(a0, initial.signed_miss)];
+    let probe = |angle: f64,
+                     evaluated: &mut Vec<f64>,
+                     samples: &mut Vec<(f64, f64)>,
+                     best: &mut WireEvaluation| {
+        let result = eval_angle(angle);
+        evaluated.push(angle);
+        if result.target_matches && result.signed_miss.is_finite() {
+            samples.push((angle, result.signed_miss));
+        }
+        if result.target_matches
+            && result.miss < best.miss
+            && result.confidence >= initial.confidence - 0.15
+        {
+            *best = result;
+        }
+        result
+    };
+    let plus = probe(a0 + 0.03, &mut evaluated, &mut samples, &mut best);
+    if !plus.target_matches
+        || !plus.miss.is_finite()
+        || (plus.miss >= initial.miss
+            && plus.signed_miss.signum() == initial.signed_miss.signum())
+    {
+        probe(a0 - 0.03, &mut evaluated, &mut samples, &mut best);
+    }
+    for _ in 0..3 {
+        if best.miss <= 0.25 {
+            break;
+        }
+        let mut opposite: Option<(usize, usize, f64)> = None;
+        for i in 0..samples.len() {
+            for j in i + 1..samples.len() {
+                let (s0, s1) = (samples[i].1, samples[j].1);
+                if s0 * s1 < 0.0 {
+                    let score = s0.abs() + s1.abs();
+                    if opposite.is_none_or(|(_, _, old)| score < old) {
+                        opposite = Some((i, j, score));
+                    }
+                }
+            }
+        }
+        let pair = opposite.map(|(i, j, _)| (i, j)).or_else(|| {
+            let mut indices: Vec<usize> = (0..samples.len()).collect();
+            indices.sort_by(|&i, &j| samples[i].1.abs().total_cmp(&samples[j].1.abs()));
+            indices.into_iter().take(2).collect::<Vec<_>>().as_slice().first().copied().and_then(|i| {
+                samples.iter().enumerate().filter(|(j, _)| *j != i).min_by(|(_, a), (_, b)| a.1.abs().total_cmp(&b.1.abs())).map(|(j, _)| (i, j))
+            })
+        });
+        let Some((i, j)) = pair else { break };
+        let (a0_s, s0_s) = samples[i];
+        let (a1, s1) = samples[j];
+        if (s1 - s0_s).abs() < 1e-9 {
+            break;
+        }
+        let a_next = (a1 - s1 * (a1 - a0_s) / (s1 - s0_s)).clamp(a0 - 0.35, a0 + 0.35);
+        let a_w = a0 + angle_delta_deg(wire_angle(a_next), a0);
+        if evaluated.iter().any(|&angle| (angle - a_w).abs() < 1e-4) {
+            break;
+        }
+        probe(a_w, &mut evaluated, &mut samples, &mut best);
+    }
+    best
+}
+
 fn evaluate_plan_batch(
     plans: &[ShotPlan],
     context: &mut WireValidationContext<'_>,
@@ -380,16 +513,19 @@ pub fn validate_hidden_wire_plan(
     let mut chosen: ShotPlan;
     let mut reason: WireChoiceReason;
     let mut verified_hit: bool;
+    let mut chosen_eval: WireEvaluation;
 
     if !corrected_result.measurable() {
         if original_result.measurable() {
             chosen = original.clone();
             reason = WireChoiceReason::CorrectedUnmeasurable;
             verified_hit = original_result.hit();
+            chosen_eval = original_result;
         } else {
             chosen = corrected.clone();
             reason = WireChoiceReason::BothUnmeasurable;
             verified_hit = false;
+            chosen_eval = corrected_result;
         }
     } else if original_result.hit() && !corrected_result.hit() {
         let observed = context.observations.iter().rev().find(|outcome| {
@@ -424,15 +560,18 @@ pub fn validate_hidden_wire_plan(
             chosen = corrected.clone();
             reason = WireChoiceReason::ObservedMissRetry;
             verified_hit = true;
+            chosen_eval = corrected_result;
         } else {
             chosen = original.clone();
             reason = WireChoiceReason::OriginalHitPreserved;
             verified_hit = original_result.hit();
+            chosen_eval = original_result;
         }
     } else {
         chosen = corrected.clone();
         reason = WireChoiceReason::CorrectedEligible;
         verified_hit = corrected_result.hit();
+        chosen_eval = corrected_result;
     }
 
     let mut evaluations: Vec<WireEvaluation> = unique_keys.iter().map(|k| outcomes[k]).collect();
@@ -446,6 +585,7 @@ pub fn validate_hidden_wire_plan(
                 chosen = alternate.clone();
                 reason = WireChoiceReason::AlternateWireHit;
                 verified_hit = true;
+                chosen_eval = evaluation;
                 found_alt = true;
                 break;
             }
@@ -455,6 +595,26 @@ pub fn validate_hidden_wire_plan(
         }
     }
 
+    if verified_hit
+        && chosen.exact_planets.is_none()
+        && reason != WireChoiceReason::ObservedMissRetry
+        && chosen_eval.target_matches
+        && chosen_eval.miss.is_finite()
+        && chosen_eval.miss > 0.65
+        && chosen_eval.miss <= PLAYER_RADIUS
+        && is_valid_wire_inputs(
+            wire_angle(chosen.angle),
+            chosen.speed,
+            chosen.target,
+            chosen.flight_frames,
+        )
+    {
+        let polished = recenter_wire_hit(&chosen, chosen_eval, context, cap_frames);
+        if polished.target_matches && polished.miss < chosen_eval.miss {
+            chosen.angle = polished.angle;
+            evaluations.push(polished);
+        }
+    }
     let mut canonical = chosen;
     canonical.angle = finite_or_inf(wire_angle(canonical.angle));
     WirePlanChoice {

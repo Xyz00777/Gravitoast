@@ -3093,7 +3093,7 @@ fn choose_hidden_mature_shot(
             if best_result.miss <= clean_miss && best_result.flight_frames <= clean_flight {
                 return Some(plan);
             }
-            let flight_limit = if fast_multishot { 65.0 } else if speed <= 12.0 { 72.0 } else { 95.0 };
+            let flight_limit = if fast_multishot { 65.0 } else if speed <= 12.0 { 52.0 } else { 95.0 };
             if best_result.flight_frames <= flight_limit
                 && !exhausted_targets.contains(&(plan.target, canon_f64_bits(speed)))
             {
@@ -3365,6 +3365,7 @@ fn choose_hidden_shot_impl(
                 } else if min_slingshots == 0
                     && selected_plan.speed <= 12.0
                     && (selected_plan.flight_frames > 125.0
+                        || (energy < 15.5 && selected_plan.flight_frames > 52.0)
                         || (energy < 22.0 && selected_plan.flight_frames > 75.0))
                 {
                     // Likewise, reject only this informed fallback.

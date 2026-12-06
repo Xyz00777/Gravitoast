@@ -10,7 +10,8 @@ static NEXT_GRAVITY_FIELD_ID: AtomicU64 = AtomicU64::new(1);
 use crate::protocol::{Point, Planet, BATTLEFIELD_H, BATTLEFIELD_W};
 use crate::thread_pool::global_pool;
 use crate::trajectory_fit::{
-    fit_planets_with_contacts, holdout_accepts_planets, PlanetFit, TrajectoryObservation,
+    fit_planets_with_contacts, holdout_accepts_planets,
+    removal_preserves_local_trajectory_loss, PlanetFit, TrajectoryObservation,
 };
 
 mod discovery;
@@ -1340,19 +1341,18 @@ impl GravityField {
                 let c1 = &self.impact_clusters[i];
                 let c2 = &self.impact_clusters[j];
                 let dist = (c1.center_x - c2.center_x).hypot(c1.center_y - c2.center_y);
-                let contact_on_surface = (c2.contacts.len() == 1
-                    && c1.contacts.len() >= 2
-                    && ((c2.contacts[0].x - c1.center_x).hypot(c2.contacts[0].y - c1.center_y)
-                        - c1.radius)
-                        .abs()
-                        <= 3.5)
-                    || (c1.contacts.len() == 1
-                        && c2.contacts.len() >= 2
-                        && ((c1.contacts[0].x - c2.center_x)
-                            .hypot(c1.contacts[0].y - c2.center_y)
-                            - c2.radius)
-                            .abs()
-                            <= 3.5);
+                let contact_on_surface = |single: &ImpactCluster, other: &ImpactCluster| {
+                    let Some(p) = single.contacts.first() else { return false; };
+                    let Some(&(nx, ny)) = single.normals.first() else { return false; };
+                    let dx = other.center_x - p.x;
+                    let dy = other.center_y - p.y;
+                    ((p.x - other.center_x).hypot(p.y - other.center_y) - other.radius).abs() <= 1.8
+                        && dx * nx + dy * ny > 0.35 * dx.hypot(dy)
+                };
+                let contact_on_surface = (c2.contacts.len() == 1 && c1.contacts.len() >= 2
+                    && contact_on_surface(c2, c1))
+                    || (c1.contacts.len() == 1 && c2.contacts.len() >= 2
+                    && contact_on_surface(c1, c2));
                 if dist < (c1.radius + c2.radius - 1.5) || contact_on_surface {
                     let c1_tail = &c1.contacts[c1.contacts.len().saturating_sub(12)..];
                     let c2_tail = &c2.contacts[c2.contacts.len().saturating_sub(12)..];
@@ -1768,7 +1768,7 @@ impl GravityField {
             let mut cx = 22.0;
             while cx <= BATTLEFIELD_W - 22.0 {
                 let blocked_known = ctx.known.iter().any(|&(kx, ky, kr)| {
-                    let md = kr + 19.5;
+                    let md = kr + 17.5;
                     (cx - kx).powi(2) + (cy - ky).powi(2) < md * md
                 });
                 if blocked_known {
@@ -2531,9 +2531,32 @@ impl GravityField {
                         let fit_loss =
                             self.gravity_fit_loss(rr_cl.center_x, rr_cl.center_y, rr_cl.radius, &local);
                         if fit_loss >= null_loss * 0.78 {
-                            self.impact_clusters.remove(rr_idx);
-                            cluster_changed = true;
-                            popped = true;
+                            let preserve = if self.trajectory_observations.len() >= 6
+                                && self.impact_clusters.len() >= 2
+                            {
+                                let current_fits: Vec<PlanetFit> = self
+                                    .impact_clusters
+                                    .iter()
+                                    .map(|cluster| PlanetFit {
+                                        x: cluster.center_x,
+                                        y: cluster.center_y,
+                                        radius: cluster.radius,
+                                        mass: cluster.mass,
+                                    })
+                                    .collect();
+                                removal_preserves_local_trajectory_loss(
+                                    &self.trajectory_observations,
+                                    &current_fits,
+                                    rr_idx,
+                                )
+                            } else {
+                                true
+                            };
+                            if preserve {
+                                self.impact_clusters.remove(rr_idx);
+                                cluster_changed = true;
+                                popped = true;
+                            }
                         }
                     }
                 }
@@ -3169,7 +3192,7 @@ impl GravityField {
             }
             if clear_r < region.radius {
                 let radius_delta = region.radius - clear_r;
-                let allowed_delta = if region.contacts.is_empty() { 0.8 } else { 4.0 };
+                let allowed_delta = if region.contacts.is_empty() { 2.5 } else { 4.0 };
                 if radius_delta > allowed_delta {
                     continue;
                 }
@@ -3554,8 +3577,44 @@ fn eval_planet_obj(
 
 #[cfg(test)]
 mod tests {
-    use super::{primary_fit_due, retain_diverse_trajectory_observations, GravityField, ImpactCluster, TrajectoryObservation};
+    use super::{primary_fit_due, retain_diverse_trajectory_observations, GravityField, ImpactCluster, PlanetRegion, TrajectoryObservation};
     use crate::protocol::{Planet, Point};
+
+    #[test]
+    fn close_binary_planet_contact_with_opposite_normal_is_not_merged() {
+        let mut gravity = GravityField::new();
+        let c1 = ImpactCluster { center_x: 405.6, center_y: 279.5, radius: 28.4, mass: 1000.0,
+            contacts: vec![Point::new(380.0, 270.0), Point::new(390.0, 295.0)], pre_points: vec![], normals: vec![], hits: 2 };
+        let dx = c1.center_x - 452.7; let dy = c1.center_y - 256.4; let d = dx.hypot(dy);
+        let p = Point::new(452.7 + dx / d * 23.6, 256.4 + dy / d * 23.6);
+        let c2 = ImpactCluster { center_x: 452.7, center_y: 256.4, radius: 22.4, mass: 800.0,
+            contacts: vec![p], pre_points: vec![], normals: vec![(-dx / d, -dy / d)], hits: 1 };
+        gravity.impact_clusters = vec![c1, c2];
+        gravity.merge_overlapping_clusters();
+        assert_eq!(gravity.impact_clusters.len(), 2);
+    }
+
+    #[test]
+    fn empty_contact_region_radius_is_clamped_only_within_geometry_tolerance() {
+        let mut gravity = GravityField::new();
+        gravity.record_free_point(1022.0, 1000.0);
+        gravity.record_free_point(1123.5, 1000.0);
+        let region = |x: f64, radius: f64| PlanetRegion {
+            x,
+            y: 1000.0,
+            supporting_paths: 0,
+            ray_intersections: 0,
+            near_spawn: false,
+            mass: radius.powi(3) / 10.0,
+            radius,
+            contacts: Vec::new(),
+            hits: 1,
+        };
+        let kept = gravity.filter_planet_geometry(vec![region(1000.0, 23.5)]);
+        assert_eq!(kept.len(), 1);
+        assert!((kept[0].radius - 22.0).abs() < 1e-9);
+        assert!(gravity.filter_planet_geometry(vec![region(1100.0, 27.0)]).is_empty());
+    }
 
     #[test]
     fn debris_observations_do_not_advance_primary_fit_cadence() {

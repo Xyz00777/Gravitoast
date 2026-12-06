@@ -799,6 +799,7 @@ fn observed_miss_retry_verifies_valid_retry_and_rejects_off_target_or_large_miss
     let choice = validate_hidden_wire_plan(&original, &corrected, &mut wctx, &[]);
     assert_eq!(choice.reason, WireChoiceReason::ObservedMissRetry);
     assert!(choice.verified_hit);
+    assert!((choice.plan.angle - wire_angle_4dp(corrected.angle)).abs() < 1e-9);
 
     wctx.enemies = vec![(target.x, target.y), (other.x, other.y)];
     let mut orig_miss = ShotPlan::new(0.0, 20.0, true, target);
@@ -836,6 +837,32 @@ fn observed_miss_retry_verifies_valid_retry_and_rejects_off_target_or_large_miss
     }];
     let choice = validate_hidden_wire_plan(&large_miss_orig, &large_miss_corr, &mut wctx, &[]);
     assert_eq!(choice.reason, WireChoiceReason::OriginalHitPreserved);
+}
+
+#[test]
+fn corrected_hidden_wire_hit_is_recentered_but_observed_retry_is_preserved() {
+    let origin = Point::new(100.0, 100.0);
+    let target = Point::new(900.0, 100.0);
+    let mut gravity = GravityField::new();
+    let mut original = ShotPlan::new(2.0, 20.0, true, target);
+    original.flight_frames = 10.0;
+    let mut corrected = ShotPlan::new(0.22, 20.0, true, target);
+    corrected.flight_frames = 10.0;
+    let mut context = WireValidationContext {
+        origin,
+        enemies: vec![(target.x, target.y)],
+        gravity: &mut gravity,
+        obstacles: vec![],
+        min_slingshots: 0,
+        min_speed: 0.0,
+        observations: vec![],
+    };
+    let choice = validate_hidden_wire_plan(&original, &corrected, &mut context, &[]);
+    assert_eq!(choice.reason, WireChoiceReason::CorrectedEligible);
+    assert!(choice.verified_hit);
+    let wire_angle = wire_angle_4dp(choice.plan.angle);
+    let polished_eval = choice.evaluations.iter().find(|evaluation| evaluation.angle == wire_angle).unwrap();
+    assert!(polished_eval.miss < 0.65, "{polished_eval:?}");
 }
 
 #[test]

@@ -757,6 +757,34 @@ fn prepared_windows(observations: &[TrajectoryObservation]) -> Vec<PreparedWindo
         .collect()
 }
 
+pub(crate) fn removal_preserves_local_trajectory_loss(
+    observations: &[TrajectoryObservation],
+    planets: &[PlanetFit],
+    removed_index: usize,
+) -> bool {
+    if removed_index >= planets.len() || planets.len() < 2 {
+        return true;
+    }
+    let target = planets[removed_index];
+    let windows = prepared_windows(observations);
+    let affected: Vec<PreparedWindow> = windows
+        .into_iter()
+        .filter(|window| window.contains(target.x, target.y))
+        .collect();
+    let affected = &affected[affected.len().saturating_sub(8)..];
+    if affected.is_empty() {
+        return true;
+    }
+    let without: Vec<PlanetFit> = planets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, planet)| (index != removed_index).then_some(*planet))
+        .collect();
+    let loss_with = model_loss(affected, planets);
+    let loss_without = model_loss(affected, &without);
+    !loss_with.is_finite() || (loss_without.is_finite() && loss_without <= loss_with * 1.02)
+}
+
 pub(crate) fn holdout_accepts_planets(
     observations: &[TrajectoryObservation],
     previous: &[PlanetFit],
@@ -1040,7 +1068,10 @@ pub fn fit_planets_with_contacts(
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_planets_with_contacts, fit_window, PlanetFit, TrajectoryObservation, DT};
+    use super::{
+        fit_planets_with_contacts, fit_window, removal_preserves_local_trajectory_loss, PlanetFit,
+        TrajectoryObservation, DT,
+    };
     use crate::protocol::Point;
 
     #[test]
@@ -1063,6 +1094,38 @@ mod tests {
 
         // Then the terminal contact is excluded while all interior points remain.
         assert_eq!(window.path, observation.path[..3]);
+    }
+
+    #[test]
+    fn local_loss_guard_rejects_removing_real_planet_and_allows_spurious_one() {
+        let real = PlanetFit { x: 420.0, y: 360.0, radius: 30.0, mass: 2700.0 };
+        let mut observations = Vec::new();
+        for (offset, angle, speed) in [(-48.0, 0.0_f64, 10.0), (48.0, 0.0, 12.0), (-52.0, 270.0, 14.0), (52.0, 270.0, 16.0)] {
+            let (mut x, mut y) = if angle == 0.0 {
+                (real.x - 120.0, real.y + offset)
+            } else {
+                (real.x + offset, real.y - 120.0)
+            };
+            let (mut vx, mut vy) = (speed * angle.to_radians().cos(), -speed * angle.to_radians().sin());
+            let mut path = vec![Point::new(x, y)];
+            for _ in 1..30 {
+                for _ in 0..25 {
+                    let (ax, ay) = super::acceleration(x, y, &[real]);
+                    let nx = x + vx * DT + 0.5 * ax * DT * DT;
+                    let ny = y + vy * DT + 0.5 * ay * DT * DT;
+                    let (nax, nay) = super::acceleration(nx, ny, &[real]);
+                    vx += 0.5 * (ax + nax) * DT;
+                    vy += 0.5 * (ay + nay) * DT;
+                    x = nx;
+                    y = ny;
+                }
+                path.push(Point::new(x, y));
+            }
+            observations.push(TrajectoryObservation { path, angle, speed, terminal_sample: false });
+        }
+        let extra = PlanetFit { x: 455.0, y: 360.0, radius: 20.0, mass: 800.0 };
+        assert!(!removal_preserves_local_trajectory_loss(&observations, &[real, extra], 0));
+        assert!(removal_preserves_local_trajectory_loss(&observations, &[real, extra], 1));
     }
 
     #[test]
