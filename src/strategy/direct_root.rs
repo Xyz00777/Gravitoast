@@ -11,8 +11,6 @@ use root::signed_miss_root;
 const MIDGAME_SPEED_LIMIT: usize = 3;
 const MIDGAME_TARGET_LIMIT: usize = 4;
 const MIDGAME_MIN_CONFIDENCE: f64 = 0.45;
-const PARALLEL_PAIR_THRESHOLD: usize = 4;
-const MAX_PARALLEL_PAIRS: usize = 3;
 
 pub(super) struct Search<'a> {
     pub context: &'a AimContext,
@@ -54,66 +52,48 @@ impl Search<'_> {
             .iter()
             .map(|enemy| (enemy.x, enemy.y))
             .collect();
-        let mut target_indices: Vec<usize> = (0..self.context.enemies.len()).collect();
+        let weight = |index: usize| self.context.enemy_weights.get(index).copied().unwrap_or(0.0);
+        let mut target_indices: Vec<usize> = (0..enemy_coords.len()).collect();
         if rank_targets_by_evidence {
-            target_indices.sort_by(|&left, &right| {
-                self.context
-                    .enemy_weights
-                    .get(right)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .partial_cmp(&self.context.enemy_weights.get(left).copied().unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            target_indices.sort_by(|&left, &right| weight(right).total_cmp(&weight(left)));
         }
         target_indices.truncate(target_limit);
-        let pairs: Vec<(f64, usize)> = self
-            .speeds
-            .iter()
-            .take(speed_limit)
-            .flat_map(|&speed| target_indices.iter().map(move |&target| (speed, target)))
-            .collect();
         let pool = global_pool();
-        let mut pair_start = 0;
-        while pair_start < pairs.len() {
-            let pair_count = if pair_start > 0
-                && allow_parallel_pairs
-                && pool.num_threads() > 1
-                && pairs.len() >= PARALLEL_PAIR_THRESHOLD
-            {
-                MAX_PARALLEL_PAIRS.min(pairs.len() - pair_start)
-            } else {
-                1
-            };
-            let pair_batch = &pairs[pair_start..pair_start + pair_count];
-            let batch_results = if pair_count == 1 {
-                vec![evaluate_pair(
-                    &self,
-                    &enemy_coords,
-                    pair_batch[0],
-                    minimum_confidence,
-                )]
-            } else {
-                let context = Arc::new(ParallelPairContext {
-                    origin: self.context.origin,
-                    enemies: enemy_coords.clone(),
-                    planets: self.planets.to_vec(),
-                    grid: Arc::clone(&self.grid),
-                    obstacles: self.obstacle_data.to_vec(),
-                    crashed_angles: self.crashed_angles.to_vec(),
-                    clean_miss: self.clean_miss,
-                    clean_flight: self.clean_flight,
-                    minimum_confidence,
-                    pairs: pair_batch.to_vec(),
-                });
-                pool.par_map(pair_count, 1, context, |ctx, index| {
-                    evaluate_pair_owned(ctx, index)
+        let context = Arc::new(ParallelPairContext {
+            origin: self.context.origin,
+            enemies: enemy_coords,
+            planets: self.planets.to_vec(),
+            grid: self.grid,
+            obstacles: self.obstacle_data.to_vec(),
+            crashed_angles: self.crashed_angles.to_vec(),
+            clean_miss: self.clean_miss,
+            clean_flight: self.clean_flight,
+            minimum_confidence,
+            targets: target_indices,
+        });
+        for &speed in self.speeds.iter().take(speed_limit) {
+            let results = if allow_parallel_pairs {
+                pool.par_map(context.targets.len(), 1, Arc::clone(&context), move |ctx, index| {
+                    evaluate_pair(ctx, (speed, ctx.targets[index]))
                 })
+            } else {
+                context
+                    .targets
+                    .iter()
+                    .map(|&target| evaluate_pair(&context, (speed, target)))
+                    .collect()
             };
-            if let Some(plan) = batch_results.into_iter().flatten().next() {
+            if let Some((_, plan)) = results
+                .into_iter()
+                .zip(&context.targets)
+                .rev()
+                .filter_map(|(result, &target)| {
+                    result.map(|(plan, quality)| (weight(target) + quality, plan))
+                })
+                .max_by(|left, right| left.0.total_cmp(&right.0))
+            {
                 return Some(plan);
             }
-            pair_start += pair_count;
         }
         None
     }
@@ -129,33 +109,14 @@ struct ParallelPairContext {
     clean_miss: f64,
     clean_flight: f64,
     minimum_confidence: f64,
-    pairs: Vec<(f64, usize)>,
+    targets: Vec<usize>,
 }
 
 fn evaluate_pair(
-    search: &Search<'_>,
-    enemy_coords: &[(f64, f64)],
-    pair: (f64, usize),
-    minimum_confidence: f64,
-) -> Option<ShotPlan> {
-    let context = ParallelPairContext {
-        origin: search.context.origin,
-        enemies: enemy_coords.to_vec(),
-        planets: search.planets.to_vec(),
-        grid: Arc::clone(&search.grid),
-        obstacles: search.obstacle_data.to_vec(),
-        crashed_angles: search.crashed_angles.to_vec(),
-        clean_miss: search.clean_miss,
-        clean_flight: search.clean_flight,
-        minimum_confidence,
-        pairs: vec![pair],
-    };
-    evaluate_pair_owned(&context, 0)
-}
-
-fn evaluate_pair_owned(context: &ParallelPairContext, pair_index: usize) -> Option<ShotPlan> {
+    context: &ParallelPairContext,
+    (speed, target_index): (f64, usize),
+) -> Option<(ShotPlan, f64)> {
     let (origin_x, origin_y) = (context.origin.x, context.origin.y);
-    let (speed, target_index) = context.pairs[pair_index];
     let enemy_coords = &context.enemies;
     let enemy = Point::new(enemy_coords[target_index].0, enemy_coords[target_index].1);
     let offsets = [-8.0, -4.0, 0.0, 4.0, 8.0];
@@ -247,14 +208,13 @@ fn evaluate_pair_owned(context: &ParallelPairContext, pair_index: usize) -> Opti
         return None;
     }
     let center_result = *verified.get(1)?;
-    let neighbors_are_robust = verified.iter().all(|result| {
-        result.target_index == target_index as i32
+    let worst_miss = verified.iter().try_fold(0.0_f64, |worst, result| {
+        (usize::try_from(result.target_index).ok() == Some(target_index)
             && result.miss.is_finite()
-            && result.miss <= PLAYER_RADIUS + 0.25
-    });
-    if !neighbors_are_robust
-        || !center_result.miss.is_finite()
-        || !center_result.confidence.is_finite()
+            && result.miss <= PLAYER_RADIUS + 0.25)
+            .then(|| worst.max(result.miss))
+    })?;
+    if !center_result.confidence.is_finite()
         || !center_result.flight_frames.is_finite()
         || center_result.miss > context.clean_miss
         || center_result.confidence < context.minimum_confidence
@@ -265,7 +225,8 @@ fn evaluate_pair_owned(context: &ParallelPairContext, pair_index: usize) -> Opti
     }
     let mut plan = ShotPlan::new(center, speed, true, enemy);
     plan.flight_frames = center_result.flight_frames;
-    Some(plan)
+    let quality = center_result.confidence - 0.06 * plan.flight_frames - 0.25 * worst_miss;
+    Some((plan, quality))
 }
 
 pub(super) fn enabled(value: Option<&str>) -> bool {

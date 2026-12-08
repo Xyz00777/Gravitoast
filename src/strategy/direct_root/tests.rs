@@ -79,6 +79,19 @@ fn fixed_input_serial_and_parallel_search_return_identical_first_shot() {
 }
 
 #[test]
+fn same_speed_prefers_the_quicker_clean_hit_over_input_order() {
+    let mut fixture = SearchFixture::new();
+    fixture.context.enemies.reverse();
+
+    let serial = fixture.search(false, 20.0).expect("serial candidate");
+    let parallel = fixture.search(true, 20.0).expect("parallel candidate");
+
+    assert_eq!(serial.target, Point::new(400.0, 100.0));
+    assert_eq!(serial.speed, fixture.speeds[0]);
+    assert_eq!(serial, parallel);
+}
+
+#[test]
 fn fixed_input_serial_and_parallel_search_both_fall_back_without_accepted_plan() {
     // Given identical fixed inputs and a miss threshold no candidate can satisfy
     let fixture = SearchFixture::new();
