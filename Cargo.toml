@@ -46,7 +46,7 @@ path = "src/bin/server_check.rs"
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 
 [profile.release-fast]
 inherits = "release"

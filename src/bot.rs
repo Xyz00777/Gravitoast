@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,8 +21,7 @@ use crate::handout::{
 };
 use crate::hidden_wire::{
     constrained_hidden_shot_safe, engaged_wire_plan_plausible, retry_hidden_route,
-    validate_hidden_wire_plan, WireChoiceReason,
-    WireValidationContext,
+    validate_hidden_wire_plan, WireChoiceReason, WirePlanChoice, WireValidationContext,
 };
 use crate::json::JsonValue;
 use crate::protocol::{
@@ -32,8 +31,8 @@ use crate::protocol::{
 };
 use crate::planet_eval::{compare_field_acceleration_with_regions, compare_planets};
 use crate::strategy::{
-    choose_hidden_multishot, choose_informed_multishot, exploration_shot, gravity_acc_at,
-    simulate_live_shot, simulate_live_shot_with_acc, AimContext, ShotPlan,
+    available_speeds, choose_hidden_multishot, choose_informed_multishot, exploration_shot,
+    gravity_acc_at, simulate_live_shot, simulate_live_shot_with_acc, AimContext, ShotPlan,
 };
 use crate::thread_pool::set_global_thread_count;
 use crate::visible_refinement::affordable_speed_tiers;
@@ -273,11 +272,163 @@ fn hidden_search_result_can_revalidate(
             }))
 }
 
+#[derive(Debug, Default)]
+struct WireUnverifiedCache {
+    stamp: Option<HiddenSearchStamp>,
+    suppressed: HashMap<(u32, Point, usize), f64>,
+}
+
+impl WireUnverifiedCache {
+    fn sync(&mut self, stamp: HiddenSearchStamp) {
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            self.suppressed.clear();
+        }
+    }
+
+    fn record(
+        &mut self,
+        stamp: HiddenSearchStamp,
+        target: (u32, Point, usize),
+        max_speed_tier: f64,
+    ) {
+        self.sync(stamp);
+        self.suppressed
+            .entry(target)
+            .and_modify(|prev| *prev = prev.max(max_speed_tier))
+            .or_insert(max_speed_tier);
+    }
+
+    fn is_suppressed(&self, target: (u32, Point, usize), max_speed_tier: f64) -> bool {
+        self.suppressed
+            .get(&target)
+            .is_some_and(|&recorded_tier| max_speed_tier <= recorded_tier + 1e-6)
+    }
+}
+
+fn max_affordable_speed_tier(energy: f64, min_slingshots: usize) -> f64 {
+    let tiers = if min_slingshots > 0 {
+        affordable_speed_tiers(energy, min_slingshots)
+    } else {
+        available_speeds(energy)
+    };
+    tiers.into_iter().fold(0.0_f64, f64::max)
+}
+
+fn matching_target_key(
+    target: Point,
+    targets: &[(u32, Point, usize)],
+) -> Option<(u32, Point, usize)> {
+    targets
+        .iter()
+        .copied()
+        .find(|&(_, pt, _)| (pt.x - target.x).hypot(pt.y - target.y) <= PLAYER_RADIUS)
+}
+
+fn filter_aim_context_enemies(
+    ctx: &AimContext,
+    targets: &[(u32, Point, usize)],
+    cache: &WireUnverifiedCache,
+    max_speed_tier: f64,
+) -> AimContext {
+    let mut filtered = ctx.clone();
+    filtered.enemies.clear();
+    filtered.enemy_weights.clear();
+    for (idx, &target_key) in targets.iter().enumerate() {
+        if cache.is_suppressed(target_key, max_speed_tier) {
+            continue;
+        }
+        if let Some(&pt) = ctx.enemies.get(idx) {
+            filtered.enemies.push(pt);
+            if let Some(&w) = ctx.enemy_weights.get(idx) {
+                filtered.enemy_weights.push(w);
+            }
+        }
+    }
+    filtered
+}
+
+const WIRE_UNVERIFIED_PROBE_COOLDOWN: Duration = Duration::from_secs(3);
+const WIRE_UNVERIFIED_PROBE_MIN_ENERGY: f64 = 20.0;
+
+fn should_probe_after_wire_unverified_stall(
+    all_targets_unverified: bool,
+    live_own_shots: usize,
+    shot_history_len: usize,
+    energy: f64,
+    last_probe_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    all_targets_unverified
+        && live_own_shots == 0
+        && shot_history_len == 0
+        && energy >= WIRE_UNVERIFIED_PROBE_MIN_ENERGY
+        && last_probe_at.is_none_or(|at| now.saturating_duration_since(at) >= WIRE_UNVERIFIED_PROBE_COOLDOWN)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_hidden_candidate(
+    ctx: &AimContext,
+    original_plan: &ShotPlan,
+    engaged: bool,
+    use_planets: bool,
+    enforce_speed_10: bool,
+    feedback: &mut AimFeedback,
+    gravity: &mut GravityField,
+    obstacles: &[(f64, f64, f64)],
+    alternate_plans: &[ShotPlan],
+) -> WirePlanChoice {
+    let mut candidate = original_plan.clone();
+    if !engaged && candidate.exact_planets.is_none() {
+        let corrected = feedback.correct(ctx, &candidate, obstacles, Some(gravity));
+        if corrected.angle != candidate.angle {
+            println!(
+                "feedback correction: {:.2}° -> {:.2}°",
+                candidate.angle, corrected.angle
+            );
+            let _ = io::stdout().flush();
+        }
+        candidate = corrected;
+    }
+    let wire_obs = feedback.matching_observations(&ShotKey::for_plan(ctx, original_plan), 0.6);
+    let mut wire_context = WireValidationContext {
+        origin: ctx.origin,
+        enemies: ctx.enemies.iter().map(|e| (e.x, e.y)).collect(),
+        gravity,
+        obstacles: obstacles.to_vec(),
+        min_slingshots: ctx.min_slingshots,
+        min_speed: if enforce_speed_10 { 10.0 } else { 0.0 },
+        observations: wire_obs,
+    };
+    let mut choice =
+        validate_hidden_wire_plan(original_plan, &candidate, &mut wire_context, alternate_plans);
+    if engaged && !use_planets && ctx.min_slingshots == 0 && !choice.verified_hit {
+        let eng_best = feedback
+            .engaged_key(ctx)
+            .and_then(|key| feedback.best_outcome_for(&key))
+            .cloned();
+        if engaged_wire_plan_plausible(&candidate, eng_best.as_ref(), &mut wire_context) {
+            choice.verified_hit = true;
+            choice.reason = WireChoiceReason::ObservedMissRetry;
+        }
+    }
+    if choice.reason == WireChoiceReason::BothUnmeasurable {
+        if let Some(retry) = retry_hidden_route(original_plan, &mut wire_context) {
+            choice = retry;
+        }
+    }
+    choice
+}
+
 #[cfg(test)]
 mod hidden_search_tests {
+    use std::time::{Duration, Instant};
+
     use super::{
-        hidden_search_result_can_revalidate, hidden_search_result_is_current, HiddenSearchResult,
-        HiddenSearchStamp, ShotPlan,
+        filter_aim_context_enemies, hidden_search_result_can_revalidate,
+        hidden_search_result_is_current, max_affordable_speed_tier,
+        should_probe_after_wire_unverified_stall, AimContext, HiddenSearchResult,
+        HiddenSearchStamp, ShotPlan, WireUnverifiedCache, WIRE_UNVERIFIED_PROBE_COOLDOWN,
     };
     use crate::protocol::Point;
 
@@ -335,6 +486,100 @@ mod hidden_search_tests {
         assert!(!hidden_search_result_can_revalidate(&result, updated, &[(2, target, 6)]));
         result.plans[0].exact_planets = Some(Vec::new());
         assert!(!hidden_search_result_can_revalidate(&result, updated, &[(2, target, 5)]));
+    }
+
+    #[test]
+    fn wire_unverified_cache_suppresses_until_stamp_target_or_speed_tier_changes() {
+        let origin = Point::new(10.0, 20.0);
+        let target = Point::new(80.0, 90.0);
+        let stamp = HiddenSearchStamp {
+            epoch: 3,
+            gravity_version: 7,
+            origin,
+        };
+        let key = (2, target, 5);
+        let mut cache = WireUnverifiedCache::default();
+
+        let tier_15 = max_affordable_speed_tier(18.0, 0);
+        assert_eq!(tier_15, 15.0);
+        cache.record(stamp, key, tier_15);
+        assert!(cache.is_suppressed(key, 10.0));
+        assert!(cache.is_suppressed(key, 15.0));
+        assert!(!cache.is_suppressed(key, 20.0));
+
+        let tier_50 = max_affordable_speed_tier(120.0, 0);
+        assert_eq!(tier_50, 50.0);
+        cache.record(stamp, key, tier_50);
+        assert!(cache.is_suppressed(key, 50.0));
+        assert!(!cache.is_suppressed((2, target, 6), 50.0));
+        assert!(!cache.is_suppressed((2, Point::new(81.0, 90.0), 5), 50.0));
+
+        cache.sync(HiddenSearchStamp {
+            gravity_version: 8,
+            ..stamp
+        });
+        assert!(!cache.is_suppressed(key, 50.0));
+    }
+
+    #[test]
+    fn filter_aim_context_enemies_excludes_suppressed_targets_preserving_weights() {
+        let origin = Point::new(10.0, 20.0);
+        let t1 = Point::new(100.0, 200.0);
+        let t2 = Point::new(300.0, 400.0);
+        let t3 = Point::new(500.0, 600.0);
+        let stamp = HiddenSearchStamp {
+            epoch: 1,
+            gravity_version: 4,
+            origin,
+        };
+        let targets = vec![(1, t1, 0), (2, t2, 1), (3, t3, 2)];
+        let mut ctx = AimContext::new(origin, vec![t1, t2, t3], 1, 0);
+        ctx.enemy_weights = vec![1.0, 2.0, 3.0];
+
+        let mut cache = WireUnverifiedCache::default();
+        cache.record(stamp, targets[0], 50.0);
+        cache.record(stamp, targets[2], 50.0);
+
+        let filtered = filter_aim_context_enemies(&ctx, &targets, &cache, 50.0);
+        assert_eq!(filtered.enemies, vec![t2]);
+        assert_eq!(filtered.enemy_weights, vec![2.0]);
+    }
+
+    #[test]
+    fn wire_unverified_probe_escape_hatch_respects_all_guards() {
+        let now = Instant::now();
+        assert!(should_probe_after_wire_unverified_stall(
+            true, 0, 0, 25.0, None, now
+        ));
+        assert!(!should_probe_after_wire_unverified_stall(
+            false, 0, 0, 25.0, None, now
+        ));
+        assert!(!should_probe_after_wire_unverified_stall(
+            true, 1, 0, 25.0, None, now
+        ));
+        assert!(!should_probe_after_wire_unverified_stall(
+            true, 0, 1, 25.0, None, now
+        ));
+        assert!(!should_probe_after_wire_unverified_stall(
+            true, 0, 0, 19.9, None, now
+        ));
+        let recent = Some(now);
+        assert!(!should_probe_after_wire_unverified_stall(
+            true,
+            0,
+            0,
+            40.0,
+            recent,
+            now + Duration::from_secs(2)
+        ));
+        assert!(should_probe_after_wire_unverified_stall(
+            true,
+            0,
+            0,
+            40.0,
+            recent,
+            now + WIRE_UNVERIFIED_PROBE_COOLDOWN
+        ));
     }
 }
 
@@ -453,6 +698,18 @@ pub fn printable_name(value: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii() && !c.is_ascii_control())
         .collect()
+}
+
+pub fn sanitize_wire_name(name: &str) -> String {
+    let clean: String = printable_name(name)
+        .chars()
+        .take(NAME_MAX_LENGTH)
+        .collect();
+    if clean.is_empty() {
+        "NewtonBot".to_string()
+    } else {
+        clean
+    }
 }
 
 fn spinner_frames(name: &str) -> Vec<String> {
@@ -590,10 +847,11 @@ pub fn name_animation_frames(
     if let Some(custom) = custom_frames {
         let frames: Vec<String> = custom
             .iter()
-            .map(|f| printable_name(f).chars().take(NAME_MAX_LENGTH).collect())
+            .map(|f| printable_name(f).chars().take(NAME_MAX_LENGTH).collect::<String>())
+            .filter(|f| !f.is_empty())
             .collect();
         if frames.is_empty() {
-            return Ok(vec![" ".to_string()]);
+            return Ok(vec![sanitize_wire_name(name)]);
         }
         return Ok(frames);
     }
@@ -608,23 +866,36 @@ pub fn name_animation_frames(
     }
 }
 
-pub fn name_animation_interval(host: &str, port: u16) -> f64 {
+pub fn is_server_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::LOCALHOST || v6.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST)
+        }
+    }
+}
+
+pub fn is_loopback_host(host: &str, port: u16) -> bool {
     match (host, port).to_socket_addrs() {
         Ok(addrs) => {
             let mut count = 0usize;
             for addr in addrs {
                 count += 1;
-                if !addr.ip().is_loopback() {
-                    return NAME_ANIMATION_INTERVAL_REMOTE;
+                if !is_server_loopback_ip(addr.ip()) {
+                    return false;
                 }
             }
-            if count > 0 {
-                NAME_ANIMATION_INTERVAL_LOCAL
-            } else {
-                NAME_ANIMATION_INTERVAL_REMOTE
-            }
+            count > 0
         }
-        Err(_) => NAME_ANIMATION_INTERVAL_REMOTE,
+        Err(_) => false,
+    }
+}
+
+pub fn name_animation_interval(host: &str, port: u16) -> f64 {
+    if is_loopback_host(host, port) {
+        NAME_ANIMATION_INTERVAL_LOCAL
+    } else {
+        NAME_ANIMATION_INTERVAL_REMOTE
     }
 }
 
@@ -705,6 +976,15 @@ fn wait_readable_or_timeout(stream: &TcpStream, timeout: Duration) -> io::Result
     }
 }
 
+const DEFAULT_REMOTE_BYTE_RATE: f64 = 18.0;
+const SIM_HZ_RATE_MIN_SAMPLES: usize = 4;
+const SIM_HZ_RATE_FAST_MIN_SAMPLES: usize = 2;
+const SIM_HZ_RATE_FAST_THRESHOLD_HZ: f64 = 45.0;
+const SIM_HZ_RATE_MIN_ELAPSED_SECS: f64 = 0.08;
+const SIM_HZ_RATE_SAFETY_FACTOR: f64 = 0.90;
+const SIM_HZ_RATE_HYSTERESIS: f64 = 0.5;
+const REMOTE_RECONNECT_COOLDOWN: Duration = Duration::from_secs(11);
+const REMOTE_RECONNECT_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 const INITIAL_BYTE_BUDGET: f64 = 400.0;
 const MAX_BYTE_BUDGET: f64 = 440.0;
 const CRITICAL_RESERVE: f64 = 64.0;
@@ -724,8 +1004,140 @@ fn energy_poll_delay(loopback: bool, estimated_energy: f64) -> Duration {
     }
 }
 
+fn poll_budget_allows(effective_rate: f64, remaining_budget: f64) -> bool {
+    effective_rate <= 0.0 || remaining_budget >= 2.0 + POLL_RESERVE
+}
+
+fn energy_poll_cooldown_elapsed(
+    last_energy_poll_at: Option<Instant>,
+    now: Instant,
+    poll_delay: Duration,
+) -> bool {
+    last_energy_poll_at.is_none_or(|last| now.saturating_duration_since(last) >= poll_delay)
+}
+
+fn next_energy_poll_at(
+    last_energy_poll_at: Option<Instant>,
+    now: Instant,
+    poll_delay: Duration,
+) -> Instant {
+    match last_energy_poll_at {
+        Some(last) => (last + poll_delay).max(now),
+        None => now,
+    }
+}
+
+fn record_shot_fin_hz_samples(
+    path_len: usize,
+    elapsed_sim: f64,
+    sim_hz_samples: &mut VecDeque<f64>,
+    rate_hz_samples: &mut VecDeque<f64>,
+) -> bool {
+    if !(0.05..=40.0).contains(&elapsed_sim) || path_len < 4 {
+        return false;
+    }
+    let hz = (path_len - 1) as f64 / elapsed_sim;
+    if path_len >= 10 {
+        if sim_hz_samples.len() == 9 {
+            sim_hz_samples.pop_front();
+        }
+        sim_hz_samples.push_back(hz);
+    }
+    if elapsed_sim >= SIM_HZ_RATE_MIN_ELAPSED_SECS {
+        if rate_hz_samples.len() == 9 {
+            rate_hz_samples.pop_front();
+        }
+        rate_hz_samples.push_back(hz);
+        return true;
+    }
+    false
+}
+
+fn adaptive_byte_rate_cap_internal(
+    base_byte_rate: f64,
+    hz_samples: &VecDeque<f64>,
+    allow_fast_degraded_clamp: bool,
+) -> f64 {
+    if base_byte_rate <= 0.0 || hz_samples.len() < SIM_HZ_RATE_FAST_MIN_SAMPLES {
+        return base_byte_rate;
+    }
+    let mut valid: Vec<f64> = hz_samples
+        .iter()
+        .copied()
+        .filter(|hz| hz.is_finite() && *hz > 0.0)
+        .collect();
+    if valid.len() < SIM_HZ_RATE_FAST_MIN_SAMPLES {
+        return base_byte_rate;
+    }
+    valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_hz = valid[valid.len() / 2];
+    let enough_samples = valid.len() >= SIM_HZ_RATE_MIN_SAMPLES
+        || (allow_fast_degraded_clamp && median_hz < SIM_HZ_RATE_FAST_THRESHOLD_HZ);
+    if !enough_samples {
+        return base_byte_rate;
+    }
+    let safe_cap = (median_hz / 3.0) * SIM_HZ_RATE_SAFETY_FACTOR;
+    let floor = 0.5_f64.min(base_byte_rate);
+    base_byte_rate.min(safe_cap.max(floor))
+}
+
+#[cfg(test)]
+fn adaptive_byte_rate_cap(base_byte_rate: f64, sim_hz_samples: &VecDeque<f64>) -> f64 {
+    adaptive_byte_rate_cap_internal(base_byte_rate, sim_hz_samples, false)
+}
+
+fn remote_reconnect_cooldown(attempt: usize, observed_sim_hz: Option<f64>) -> Duration {
+    let shift = attempt.min(4) as u32;
+    let escalated = Duration::from_secs(
+        REMOTE_RECONNECT_COOLDOWN
+            .as_secs()
+            .saturating_mul(1u64 << shift),
+    )
+    .min(REMOTE_RECONNECT_MAX_COOLDOWN);
+    let sim_hz_cooldown = observed_sim_hz
+        .filter(|hz| hz.is_finite() && *hz > 0.0)
+        .map(|hz| {
+            let secs = ((600.0 / hz).ceil() + 1.5).clamp(
+                REMOTE_RECONNECT_COOLDOWN.as_secs_f64(),
+                REMOTE_RECONNECT_MAX_COOLDOWN.as_secs_f64(),
+            );
+            Duration::from_secs_f64(secs)
+        })
+        .unwrap_or(REMOTE_RECONNECT_COOLDOWN);
+    escalated.max(sim_hz_cooldown)
+}
+
+fn reconnect_delay_with_cooldown(
+    base_delay_secs: u64,
+    loopback: bool,
+    elapsed_since_attempt: Duration,
+    remote_cooldown: Duration,
+) -> Duration {
+    let base = Duration::from_secs(base_delay_secs);
+    if loopback {
+        base
+    } else {
+        base.max(remote_cooldown.saturating_sub(elapsed_since_attempt))
+    }
+}
+
+#[cfg(test)]
+fn reconnect_delay(
+    base_delay_secs: u64,
+    loopback: bool,
+    elapsed_since_attempt: Duration,
+) -> Duration {
+    reconnect_delay_with_cooldown(
+        base_delay_secs,
+        loopback,
+        elapsed_since_attempt,
+        REMOTE_RECONNECT_COOLDOWN,
+    )
+}
+
 struct BudgetState {
     writer: TcpStream,
+    base_byte_rate: f64,
     effective_byte_rate: f64,
     byte_budget: f64,
     budget_updated_at: Instant,
@@ -738,6 +1150,21 @@ impl BudgetState {
             .as_secs_f64();
         self.byte_budget = MAX_BYTE_BUDGET.min(self.byte_budget + elapsed * self.effective_byte_rate);
         self.budget_updated_at = now;
+    }
+
+    fn update_adaptive_rate(&mut self, rate_hz_samples: &VecDeque<f64>, now: Instant) {
+        if self.base_byte_rate <= 0.0 {
+            return;
+        }
+        let target = adaptive_byte_rate_cap_internal(self.base_byte_rate, rate_hz_samples, true);
+        if target < self.effective_byte_rate - SIM_HZ_RATE_HYSTERESIS
+            || (target > self.effective_byte_rate + SIM_HZ_RATE_HYSTERESIS
+                && target <= self.base_byte_rate)
+            || (target == self.base_byte_rate && self.effective_byte_rate < self.base_byte_rate)
+        {
+            self.refill(now);
+            self.effective_byte_rate = target;
+        }
     }
 }
 
@@ -752,6 +1179,7 @@ impl RateLimiter {
             sent: Arc::new(telemetry::SendWindow::default()),
             state: Mutex::new(BudgetState {
                 writer,
+                base_byte_rate,
                 effective_byte_rate: base_byte_rate,
                 byte_budget: INITIAL_BYTE_BUDGET,
                 budget_updated_at: Instant::now(),
@@ -761,6 +1189,12 @@ impl RateLimiter {
 
     fn effective_rate(&self) -> f64 {
         self.state.lock().unwrap().effective_byte_rate
+    }
+
+    fn update_adaptive_rate(&self, sim_hz_samples: &VecDeque<f64>) {
+        let mut guard = self.state.lock().unwrap();
+        let now = Instant::now();
+        guard.update_adaptive_rate(sim_hz_samples, now);
     }
 
     fn send(&self, payload: &[u8], reserve: f64, drop_if_low: bool) -> io::Result<bool> {
@@ -820,6 +1254,7 @@ fn run_dummy(
     name: &str,
     keepalive_interval: f64,
 ) -> io::Result<()> {
+    let wire_name = sanitize_wire_name(name);
     let mut keepalive_at = Instant::now() + Duration::from_secs_f64(keepalive_interval);
     let mut buf = [0u8; 65536];
     loop {
@@ -832,7 +1267,7 @@ fn run_dummy(
         }
         let now = Instant::now();
         if now >= keepalive_at {
-            let cmd = format!("n {name}\n");
+            let cmd = format!("n {wire_name}\n");
             if writer.send(cmd.as_bytes(), CRITICAL_RESERVE, false).is_err() {
                 return Ok(());
             }
@@ -1313,6 +1748,10 @@ fn idle_shooters_contains(
 }
 
 pub fn run(options: Options) -> io::Result<()> {
+    run_with_telemetry(options, None)
+}
+
+fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> io::Result<()> {
     if options.compare_real_planets && options.hidden_planner {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1345,17 +1784,18 @@ pub fn run(options: Options) -> io::Result<()> {
     };
     let hidden_acc = hidden_accuracy_enabled();
 
-    let loopback = name_animation_interval(&options.host, options.port) == NAME_ANIMATION_INTERVAL_LOCAL;
+    let loopback = is_loopback_host(&options.host, options.port);
     let base_byte_rate = options
         .remote_byte_rate
-        .unwrap_or(if loopback { 0.0 } else { 13.5 });
+        .unwrap_or(if loopback { 0.0 } else { DEFAULT_REMOTE_BYTE_RATE });
+    let wire_name = sanitize_wire_name(&options.name);
 
     let mut connection = connect_with_timeout(&options.host, options.port, Duration::from_secs(15))?;
     let writer_stream = connection.try_clone()?;
     let limiter = Arc::new(RateLimiter::new(writer_stream, base_byte_rate));
 
     read_welcome(&mut connection)?;
-    limiter.send(format!("n {}\n", options.name).as_bytes(), CRITICAL_RESERVE, false)?;
+    limiter.send(format!("n {wire_name}\n").as_bytes(), CRITICAL_RESERVE, false)?;
     read_welcome(&mut connection)?;
     limiter.send(
         format!("b {}\n", options.protocol_version).as_bytes(),
@@ -1367,7 +1807,7 @@ pub fn run(options: Options) -> io::Result<()> {
     if options.dummy {
         println!("passive dummy mode: connected, draining updates, not firing");
         let _ = io::stdout().flush();
-        return run_dummy(&mut connection, &limiter, &options.name, DUMMY_KEEPALIVE_INTERVAL);
+        return run_dummy(&mut connection, &limiter, &wire_name, DUMMY_KEEPALIVE_INTERVAL);
     }
 
     let anim_stop = Arc::new(AtomicBool::new(false));
@@ -1464,9 +1904,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut fire_debug_line_at = Instant::now();
     let mut energy_stalled_below_10: Option<(f64, f64)> = None;
     let mut last_shot_sent_at: Option<Instant> = None;
-    let min_shot_interval = options
-        .min_shot_interval
-        .unwrap_or(if loopback { 0.0 } else { 0.5 });
+    let min_shot_interval = options.min_shot_interval.unwrap_or(0.0);
     let mut last_sent_speed: Option<f64> = None;
     let mut joined = false;
     let mut position_reset_done = false;
@@ -1477,6 +1915,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut energy_request_pending = false;
     let mut waiting_for_energy = false;
     let mut energy_retry_at: Option<Instant> = None;
+    let mut last_energy_poll_at: Option<Instant> = None;
     let mut position_changes: HashMap<u32, Point> = HashMap::new();
     let mut external_shots = FlightTracker::new();
     let mut move_generations: HashMap<u32, usize> = HashMap::new();
@@ -1485,6 +1924,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut player_energy_est: HashMap<u32, f64> = HashMap::new();
     let mut live_own_shots: usize = 0;
     let mut sim_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
+    let mut rate_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
     let mut sim_launches: HashMap<(u32, i64, i64), VecDeque<Instant>> = HashMap::new();
     let mut sim_launch_order: VecDeque<(u32, i64, i64)> = VecDeque::new();
     let mut last_shotfin_at = Instant::now();
@@ -1496,6 +1936,8 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut hidden_search_ready: Vec<HiddenSearchResult> = Vec::with_capacity(4);
     let mut hidden_search_recent: HashMap<Point, Instant> = HashMap::new();
     let mut hidden_search_epoch = round_epoch;
+    let mut wire_unverified_cache = WireUnverifiedCache::default();
+    let mut last_unverified_probe_at: Option<Instant> = None;
     let mut peer_last_primary_shot: HashMap<u32, f64> = HashMap::new();
     let mut awaiting_launch_ack = false;
     let mut pending_launch_acks: VecDeque<(f64, f64, Instant)> = VecDeque::new();
@@ -1567,24 +2009,31 @@ pub fn run(options: Options) -> io::Result<()> {
         if now_inst >= next_telemetry_at {
             let elapsed = now_inst.saturating_duration_since(telemetry_window_at).as_secs_f64();
             let (sent_bytes, sent_writes, command_lines) = limiter.take_sent_window();
-            let configured_limit = if base_byte_rate > 0.0 {
-                format!("{base_byte_rate:.1} B/s")
-            } else {
-                "unlimited".to_string()
-            };
             let effective_rate = limiter.effective_rate();
-            let effective_limit = if effective_rate > 0.0 {
-                format!("{effective_rate:.1} B/s")
-            } else {
-                "unlimited".to_string()
-            };
             let remaining_budget = if effective_rate > 0.0 {
                 format!("{:.1} B", limiter.remaining_byte_budget())
             } else {
                 "unlimited".to_string()
             };
+            let refill_rate = if effective_rate > 0.0 {
+                format!("{effective_rate:.1} B/s")
+            } else {
+                "unlimited".to_string()
+            };
+            let max_refill_suffix = if options.remote_byte_rate.is_some()
+                || (effective_rate > 0.0 && (effective_rate - base_byte_rate).abs() > 1e-6)
+            {
+                let max_refill = if base_byte_rate > 0.0 {
+                    format!("{base_byte_rate:.1} B/s")
+                } else {
+                    "unlimited".to_string()
+                };
+                format!(" refill_cap={max_refill}")
+            } else {
+                String::new()
+            };
             println!(
-                "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} configured_limit={configured_limit} effective_limit={effective_limit} remaining_budget={remaining_budget}",
+                "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} remaining_budget={remaining_budget} refill_rate={refill_rate}{max_refill_suffix}",
                 telemetry_energy.map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
             );
             let _ = io::stdout().flush();
@@ -2013,18 +2462,28 @@ pub fn run(options: Options) -> io::Result<()> {
                 .unwrap_or(Duration::ZERO);
             let readable = wait_readable_or_timeout(&connection, timeout)?;
             if !readable {
-                let retry_delay = energy_poll_delay(loopback, energy_estimator.estimate(Instant::now()));
-                if limiter.effective_rate() > 0.0
-                    && limiter.remaining_byte_budget() < 2.0 + POLL_RESERVE
-                {
-                    energy_retry_at = Some(Instant::now() + retry_delay);
+                let now_poll = Instant::now();
+                let retry_delay = energy_poll_delay(loopback, energy_estimator.estimate(now_poll));
+                if !poll_budget_allows(limiter.effective_rate(), limiter.remaining_byte_budget()) {
+                    fire_debug.note("poll_budget");
+                    energy_retry_at = Some(now_poll + retry_delay);
+                    waiting_for_energy = true;
+                    continue;
+                }
+                if !energy_poll_cooldown_elapsed(last_energy_poll_at, now_poll, retry_delay) {
+                    energy_retry_at = Some(next_energy_poll_at(
+                        last_energy_poll_at,
+                        now_poll,
+                        retry_delay,
+                    ));
                     waiting_for_energy = true;
                     continue;
                 }
                 limiter.send(b"u\n", CRITICAL_RESERVE, false)?;
+                last_energy_poll_at = Some(now_poll);
                 energy_request_pending = true;
                 waiting_for_energy = false;
-                energy_retry_at = Some(Instant::now() + retry_delay);
+                energy_retry_at = Some(now_poll + retry_delay);
                 continue;
             }
         }
@@ -2748,7 +3207,7 @@ pub fn run(options: Options) -> io::Result<()> {
                         }
                     }
                 }
-                if !is_debris && !stale_round && speed > 0.0 && path.len() >= 10 {
+                if !is_debris && !stale_round && speed > 0.0 {
                     let s_key = round_key(player_id, angle, speed);
                     if let Some(q_sim) = sim_launches.get_mut(&s_key) {
                         if let Some(t0) = q_sim.pop_front() {
@@ -2757,11 +3216,29 @@ pub fn run(options: Options) -> io::Result<()> {
                                 sim_launches.remove(&s_key);
                             }
                             let elapsed_sim = now_f_inst.saturating_duration_since(t0).as_secs_f64();
-                            if (0.05..=40.0).contains(&elapsed_sim) {
-                                if sim_hz_samples.len() == 9 {
-                                    sim_hz_samples.pop_front();
+                            if record_shot_fin_hz_samples(
+                                path.len(),
+                                elapsed_sim,
+                                &mut sim_hz_samples,
+                                &mut rate_hz_samples,
+                            ) {
+                                limiter.update_adaptive_rate(&rate_hz_samples);
+                                if let Some(hz_out) = observed_sim_hz {
+                                    let mut valid: Vec<f64> = rate_hz_samples
+                                        .iter()
+                                        .copied()
+                                        .filter(|hz| hz.is_finite() && *hz > 0.0)
+                                        .collect();
+                                    if valid.len() >= SIM_HZ_RATE_FAST_MIN_SAMPLES {
+                                        valid.sort_by(|a, b| {
+                                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                        });
+                                        hz_out.store(
+                                            valid[valid.len() / 2].to_bits(),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
                                 }
-                                sim_hz_samples.push_back((path.len() - 1) as f64 / elapsed_sim);
                             }
                         }
                     }
@@ -3610,6 +4087,9 @@ pub fn run(options: Options) -> io::Result<()> {
                         let mut choice_reason: Option<String> = None;
                         let mut selected_wire_miss: Option<f64> = None;
                         let mut alternate_plans: Vec<ShotPlan> = Vec::new();
+                        let mut prevalidated_choice: Option<WirePlanChoice> = None;
+                        let mut all_targets_wire_unverified = false;
+                        let mut used_stall_probe = false;
                         let collect_alternates = hidden_acc;
                         let mut aiming_mode: &'static str;
                         let volley_budget = effective_max_shots
@@ -3714,10 +4194,14 @@ pub fn run(options: Options) -> io::Result<()> {
                                          gravity_version: gravity.planet_version,
                                          origin: ctx.origin,
                                      };
+                                     let current_speed_tier =
+                                         max_affordable_speed_tier(energy, ctx.min_slingshots);
+                                     wire_unverified_cache.sync(stamp);
                                      let now = Instant::now();
                                      if hidden_search_epoch != round_epoch {
                                          hidden_search_epoch = round_epoch;
                                          hidden_search_recent.clear();
+                                         last_unverified_probe_at = None;
                                      }
                                      hidden_search_recent.retain(|_, until| *until > now);
                                      let targets: Vec<_> = current_enemies.iter().map(|&(id, position)| {
@@ -3725,15 +4209,28 @@ pub fn run(options: Options) -> io::Result<()> {
                                      }).collect();
                                      hidden_search_ready.retain(|result| {
                                          hidden_search_result_can_revalidate(result, stamp, &targets)
+                                             && !wire_unverified_cache.is_suppressed(
+                                                 (result.target_id, result.target, result.target_generation),
+                                                 current_speed_tier,
+                                             )
                                      });
                                      while let Some(index) = hidden_search_jobs.iter().position(|(_, job)| job.is_finished()) {
                                          let (target, job) = hidden_search_jobs.swap_remove(index);
                                          hidden_search_recent.insert(target, now + Duration::from_millis(750));
                                          if let Ok(result) = job.join() {
+                                             let target_key = (
+                                                 result.target_id,
+                                                 result.target,
+                                                 result.target_generation,
+                                             );
                                              if result.plans.is_empty() {
                                                  logger.log("hidden search completed: outcome=no_candidate");
                                              } else if !hidden_search_result_can_revalidate(&result, stamp, &targets) {
                                                  logger.log("hidden search completed: outcome=stale_candidate");
+                                             } else if wire_unverified_cache
+                                                 .is_suppressed(target_key, current_speed_tier)
+                                             {
+                                                 logger.log("hidden search completed: outcome=wire_unverified_suppressed");
                                              } else if hidden_search_ready.len() < 4 {
                                                  logger.log(&format!("hidden search completed; candidate cached: gravity_current={}", result.stamp.gravity_version == stamp.gravity_version));
                                                  hidden_search_ready.push(result);
@@ -3759,6 +4256,8 @@ pub fn run(options: Options) -> io::Result<()> {
                                              break;
                                          }
                                          if hidden_search_recent.contains_key(&target)
+                                             || wire_unverified_cache
+                                                 .is_suppressed(targets[index], current_speed_tier)
                                              || hidden_search_ready.iter().any(|result| result.target == target)
                                              || hidden_search_jobs.iter().any(|(pending, _)| *pending == target)
                                          {
@@ -3821,7 +4320,10 @@ pub fn run(options: Options) -> io::Result<()> {
                                          };
                                          weight - 0.06 * flight - 0.05 * plan.speed
                                      };
-                                     if let Some((index, _)) = hidden_search_ready.iter().enumerate()
+                                     let mut selected_volley: Vec<ShotPlan> = Vec::new();
+                                     while let Some((index, _)) = hidden_search_ready
+                                         .iter()
+                                         .enumerate()
                                          .filter_map(|(index, result)| {
                                              let plan = result.plans.first()?;
                                              (plan.speed <= energy).then(|| (index, ready_value(result, plan)))
@@ -3830,18 +4332,153 @@ pub fn run(options: Options) -> io::Result<()> {
                                      {
                                          let result = hidden_search_ready.remove(index);
                                          hidden_search_recent.insert(result.target, now + Duration::from_millis(750));
-                                         alternate_plans.extend(result.alternate_plans);
-                                         result.plans
-                                      } else {
-                                          // A background search must never starve the firing loop:
-                                          // plan synchronously so shot cadence survives load spikes.
-                                          fire_debug.note("background_fallback_direct");
-                                          choose_hidden_multishot(
-                                              &ctx, &mut gravity, energy, volley_budget, &obstacles,
-                                              last_target_pt, &exhausted, &crashed_angles, &recent_trajs,
-                                              collect_alternates.then_some(&mut alternate_plans),
-                                          )
-                                      }
+                                         let Some(lead_plan) = result.plans.first() else {
+                                             continue;
+                                         };
+                                         let choice = validate_hidden_candidate(
+                                             &ctx,
+                                             lead_plan,
+                                             false,
+                                             false,
+                                             enforce_speed_10,
+                                             &mut feedback,
+                                             &mut gravity,
+                                             &obstacles,
+                                             &result.alternate_plans,
+                                         );
+                                         if !choice.plan.learned_field || choice.verified_hit {
+                                             alternate_plans = result.alternate_plans;
+                                             prevalidated_choice = Some(choice);
+                                             selected_volley = result.plans;
+                                             break;
+                                         }
+                                         logger.log(&format!(
+                                             "deferred unverified cached hidden plan: {}; target=({:.1},{:.1}) speed={:.2} angle={:.4}",
+                                             choice.reason.as_str(),
+                                             choice.plan.target.x,
+                                             choice.plan.target.y,
+                                             choice.plan.speed,
+                                             choice.plan.angle,
+                                         ));
+                                         if result.stamp.gravity_version == stamp.gravity_version {
+                                             wire_unverified_cache.record(
+                                                 stamp,
+                                                 (result.target_id, result.target, result.target_generation),
+                                                 current_speed_tier,
+                                             );
+                                         }
+                                     }
+                                     if selected_volley.is_empty() {
+                                         let max_sync_attempts = targets.len().clamp(1, 4);
+                                         for attempt_idx in 0..max_sync_attempts {
+                                             let filtered_ctx = filter_aim_context_enemies(
+                                                 &ctx,
+                                                 &targets,
+                                                 &wire_unverified_cache,
+                                                 current_speed_tier,
+                                             );
+                                             if filtered_ctx.enemies.is_empty() {
+                                                 break;
+                                             }
+                                             if attempt_idx == 0 {
+                                                 fire_debug.note("background_fallback_direct");
+                                             }
+                                             let mut sync_alternates = Vec::new();
+                                             let sync_volley = choose_hidden_multishot(
+                                                 &filtered_ctx,
+                                                 &mut gravity,
+                                                 energy,
+                                                 volley_budget,
+                                                 &obstacles,
+                                                 last_target_pt,
+                                                 &exhausted,
+                                                 &crashed_angles,
+                                                 &recent_trajs,
+                                                 collect_alternates.then_some(&mut sync_alternates),
+                                             );
+                                             let Some(lead_plan) = sync_volley.first() else {
+                                                 break;
+                                             };
+                                             let choice = validate_hidden_candidate(
+                                                 &ctx,
+                                                 lead_plan,
+                                                 false,
+                                                 false,
+                                                 enforce_speed_10,
+                                                 &mut feedback,
+                                                 &mut gravity,
+                                                 &obstacles,
+                                                 &sync_alternates,
+                                             );
+                                             if !choice.plan.learned_field || choice.verified_hit {
+                                                 alternate_plans = sync_alternates;
+                                                 prevalidated_choice = Some(choice);
+                                                 selected_volley = sync_volley;
+                                                 break;
+                                             }
+                                             logger.log(&format!(
+                                                 "deferred unverified direct hidden plan: {}; target=({:.1},{:.1}) speed={:.2} angle={:.4}",
+                                                 choice.reason.as_str(),
+                                                 choice.plan.target.x,
+                                                 choice.plan.target.y,
+                                                 choice.plan.speed,
+                                                 choice.plan.angle,
+                                             ));
+                                             if let Some(target_key) =
+                                                 matching_target_key(choice.plan.target, &targets)
+                                             {
+                                                 wire_unverified_cache.record(
+                                                     stamp,
+                                                     target_key,
+                                                     current_speed_tier,
+                                                 );
+                                             } else {
+                                                 break;
+                                             }
+                                         }
+                                     }
+                                     if selected_volley.is_empty() {
+                                         all_targets_wire_unverified = !targets.is_empty()
+                                             && targets.iter().all(|&target_key| {
+                                                 wire_unverified_cache
+                                                     .is_suppressed(target_key, current_speed_tier)
+                                             });
+                                         if should_probe_after_wire_unverified_stall(
+                                             all_targets_wire_unverified,
+                                             live_own_shots,
+                                             shot_history.len(),
+                                             energy,
+                                             last_unverified_probe_at,
+                                             now,
+                                         ) {
+                                             let probe_speeds: Vec<f64> = [10.0, 15.0]
+                                                 .into_iter()
+                                                 .filter(|&s| s + ENERGY_RESERVE <= energy)
+                                                 .collect();
+                                             if !probe_speeds.is_empty() {
+                                                 let probe_plan = exploration_shot(
+                                                     &ctx,
+                                                     &probe_speeds,
+                                                     &obstacles,
+                                                     &HashSet::new(),
+                                                     Some(&mut gravity),
+                                                     &crashed_angles,
+                                                     &recent_trajs,
+                                                     false,
+                                                 );
+                                                 last_unverified_probe_at = Some(now);
+                                                 used_stall_probe = true;
+                                                 logger.log(&format!(
+                                                     "firing bounded learning probe after all {} targets failed wire verification (speed={:.1}, angle={:.2}°)",
+                                                     targets.len(),
+                                                     probe_plan.speed,
+                                                     probe_plan.angle,
+                                                 ));
+                                                 selected_volley = vec![probe_plan];
+                                             }
+                                         }
+                                     }
+                                     selected_volley
                                   };
                                 if !volley.is_empty() {
                                     plan = Some(volley.remove(0));
@@ -3960,7 +4597,11 @@ pub fn run(options: Options) -> io::Result<()> {
                             }
                         }
                         let Some(mut chosen_plan) = plan else {
-                            fire_debug.note("planner_no_candidate");
+                            fire_debug.note(if all_targets_wire_unverified {
+                                "wire_unverified"
+                            } else {
+                                "planner_no_candidate"
+                            });
                             waiting_for_energy = true;
                             energy_retry_at = Some(
                                 Instant::now() + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
@@ -3980,60 +4621,26 @@ pub fn run(options: Options) -> io::Result<()> {
                                 .map(|(&pid, _)| pid);
                         } else {
                             let original_plan = chosen_plan.clone();
-                            if !engaged && chosen_plan.exact_planets.is_none() {
-                                let corrected = feedback.correct(
+                            let choice = if let Some(prevalidated) = prevalidated_choice.take() {
+                                prevalidated
+                            } else {
+                                validate_hidden_candidate(
                                     &ctx,
-                                    &chosen_plan,
+                                    &original_plan,
+                                    engaged,
+                                    use_planets,
+                                    enforce_speed_10,
+                                    &mut feedback,
+                                    &mut gravity,
                                     &obstacles,
-                                    Some(&mut gravity),
-                                );
-                                if corrected.angle != chosen_plan.angle {
-                                    println!(
-                                        "feedback correction: {:.2}° -> {:.2}°",
-                                        chosen_plan.angle, corrected.angle
-                                    );
-                                    let _ = io::stdout().flush();
-                                }
-                                chosen_plan = corrected;
-                            }
-                            let wire_obs = feedback.matching_observations(
-                                &ShotKey::for_plan(&ctx, &original_plan),
-                                0.6,
-                            );
-                            let mut wire_context = WireValidationContext {
-                                origin: ctx.origin,
-                                enemies: ctx.enemies.iter().map(|e| (e.x, e.y)).collect(),
-                                gravity: &mut gravity,
-                                obstacles: obstacles.clone(),
-                                min_slingshots: ctx.min_slingshots,
-                                min_speed: if enforce_speed_10 { 10.0 } else { 0.0 },
-                                observations: wire_obs,
+                                    &alternate_plans,
+                                )
                             };
-                            let mut choice = validate_hidden_wire_plan(
-                                &original_plan,
-                                &chosen_plan,
-                                &mut wire_context,
-                                &alternate_plans,
-                            );
-                            if engaged && !use_planets && ctx.min_slingshots == 0 && !choice.verified_hit {
-                                let eng_best = feedback.engaged_key(&ctx)
-                                    .and_then(|key| feedback.best_outcome_for(&key)).cloned();
-                                if engaged_wire_plan_plausible(&chosen_plan, eng_best.as_ref(), &mut wire_context) {
-                                    choice.verified_hit = true;
-                                    choice.reason = WireChoiceReason::ObservedMissRetry;
-                                }
-                            }
-                            if choice.reason == WireChoiceReason::BothUnmeasurable {
-                                if let Some(retry) = retry_hidden_route(&original_plan, &mut wire_context)
-                                {
-                                    choice = retry;
-                                }
-                            }
                             chosen_plan = choice.plan.clone();
-                            let mut used_exploration_fallback = false;
+                            let mut used_exploration_fallback = used_stall_probe;
                             if chosen_plan.learned_field
                                 && !choice.verified_hit
-                                && (wire_context.gravity.paths_seen < 6 || obstacles.len() < 4)
+                                && (gravity.paths_seen < 6 || obstacles.len() < 4)
                             {
                                 let exp_speeds =
                                     affordable_speed_tiers(energy, ctx.min_slingshots);
@@ -4045,7 +4652,7 @@ pub fn run(options: Options) -> io::Result<()> {
                                         &exp_speeds,
                                         &obstacles,
                                         &HashSet::new(),
-                                        Some(wire_context.gravity),
+                                        Some(&mut gravity),
                                         &crashed,
                                         &recent,
                                         false,
@@ -4054,18 +4661,31 @@ pub fn run(options: Options) -> io::Result<()> {
                                     used_exploration_fallback = true;
                                 }
                             }
-                            if ctx.min_slingshots > 0
-                                && !constrained_hidden_shot_safe(&chosen_plan, &mut wire_context)
-                            {
-                                logger.log("deferred constrained hidden shot with a predicted premature hit");
-                                pending_context = None;
-                                energy_request_pending = false;
-                                waiting_for_energy = true;
-                                energy_retry_at = Some(
-                                    Instant::now()
-                                        + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
+                            if ctx.min_slingshots > 0 {
+                                let wire_obs = feedback.matching_observations(
+                                    &ShotKey::for_plan(&ctx, &original_plan),
+                                    0.6,
                                 );
-                                continue;
+                                let mut wire_context = WireValidationContext {
+                                    origin: ctx.origin,
+                                    enemies: ctx.enemies.iter().map(|e| (e.x, e.y)).collect(),
+                                    gravity: &mut gravity,
+                                    obstacles: obstacles.clone(),
+                                    min_slingshots: ctx.min_slingshots,
+                                    min_speed: if enforce_speed_10 { 10.0 } else { 0.0 },
+                                    observations: wire_obs,
+                                };
+                                if !constrained_hidden_shot_safe(&chosen_plan, &mut wire_context) {
+                                    logger.log("deferred constrained hidden shot with a predicted premature hit");
+                                    pending_context = None;
+                                    energy_request_pending = false;
+                                    waiting_for_energy = true;
+                                    energy_retry_at = Some(
+                                        Instant::now()
+                                            + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
+                                    );
+                                    continue;
+                                }
                             }
                             if chosen_plan.learned_field && !choice.verified_hit {
                                 if engaged && ctx.min_slingshots == 0 {
@@ -4090,7 +4710,9 @@ pub fn run(options: Options) -> io::Result<()> {
                                 continue;
                             }
                             choice_reason = Some(
-                                if used_exploration_fallback {
+                                if used_stall_probe {
+                                    "exploration_after_wire_unverified_stall"
+                                } else if used_exploration_fallback {
                                     "exploration_after_unverified"
                                 } else {
                                     choice.reason.as_str()
@@ -5190,12 +5812,25 @@ pub fn run(options: Options) -> io::Result<()> {
                         && own_id.is_some_and(|oid| players.contains_key(&oid))
                         && players.keys().any(|&pid| Some(pid) != own_id)
                     {
-                        limiter.send(b"u\n", CRITICAL_RESERVE, false)?;
-                        energy_request_pending = true;
-                        energy_retry_at = Some(
-                            Instant::now()
-                                + Duration::from_secs_f64(if loopback { 0.2 } else { 0.75 }),
-                        );
+                        let now_poll = Instant::now();
+                        let delay = energy_poll_delay(loopback, energy_estimator.estimate(now_poll));
+                        if !poll_budget_allows(
+                            limiter.effective_rate(),
+                            limiter.remaining_byte_budget(),
+                        ) {
+                            fire_debug.note("poll_budget");
+                            waiting_for_energy = true;
+                            energy_retry_at = Some(now_poll + delay);
+                        } else if energy_poll_cooldown_elapsed(last_energy_poll_at, now_poll, delay) {
+                            limiter.send(b"u\n", CRITICAL_RESERVE, false)?;
+                            last_energy_poll_at = Some(now_poll);
+                            energy_request_pending = true;
+                            energy_retry_at = Some(now_poll + delay);
+                        } else {
+                            waiting_for_energy = true;
+                            energy_retry_at =
+                                Some(next_energy_poll_at(last_energy_poll_at, now_poll, delay));
+                        }
                     }
                 }
             }
@@ -5221,19 +5856,24 @@ pub fn run(options: Options) -> io::Result<()> {
             && (!waiting_for_energy
                 || energy_retry_at.is_none_or(|t| Instant::now() >= t));
         if ready_to_poll {
-            let delay = energy_poll_delay(loopback, energy_estimator.estimate(Instant::now()));
-            if limiter.effective_rate() > 0.0
-                && limiter.remaining_byte_budget() < 2.0 + POLL_RESERVE
-            {
+            let now_poll = Instant::now();
+            let delay = energy_poll_delay(loopback, energy_estimator.estimate(now_poll));
+            if !poll_budget_allows(limiter.effective_rate(), limiter.remaining_byte_budget()) {
                 fire_debug.note("poll_budget");
-                energy_retry_at = Some(Instant::now() + delay);
+                energy_retry_at = Some(now_poll + delay);
+                waiting_for_energy = true;
+                continue;
+            }
+            if !energy_poll_cooldown_elapsed(last_energy_poll_at, now_poll, delay) {
+                energy_retry_at = Some(next_energy_poll_at(last_energy_poll_at, now_poll, delay));
                 waiting_for_energy = true;
                 continue;
             }
             limiter.send(b"u\n", CRITICAL_RESERVE, false)?;
+            last_energy_poll_at = Some(now_poll);
             energy_request_pending = true;
             waiting_for_energy = false;
-            energy_retry_at = Some(Instant::now() + delay);
+            energy_retry_at = Some(now_poll + delay);
         }
     } })();
 
@@ -5314,13 +5954,15 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
             }
             "--name" => {
                 i += 1;
-                name = args.get(i).cloned().unwrap_or_else(|| {
+                let Some(val) = args.get(i) else {
                     eprintln!("error: --name requires a value");
-                    String::new()
-                });
-                if name.is_empty() {
+                    return Err(2);
+                };
+                if val.is_empty() {
+                    eprintln!("error: --name must not be empty");
                     return Err(2);
                 }
+                name = val.clone();
             }
             "--min-slingshots" | "--slingshots" => {
                 i += 1;
@@ -5525,9 +6167,13 @@ pub fn cli_main(audit_default: bool) -> i32 {
         Ok(o) => o,
         Err(code) => return code,
     };
+    let loopback = is_loopback_host(&opts.host, opts.port);
     let mut retry_delays = [1, 2, 4].into_iter();
+    let observed_sim_hz = AtomicU64::new(0);
+    let mut attempt: usize = 0;
     loop {
-        let err = match run(opts.clone()) {
+        let attempt_started_at = Instant::now();
+        let err = match run_with_telemetry(opts.clone(), Some(&observed_sim_hz)) {
             Ok(()) => return 0,
             Err(err) => err,
         };
@@ -5539,26 +6185,49 @@ pub fn cli_main(audit_default: bool) -> i32 {
         {
             return 1;
         }
-        let Some(delay) = retry_delays.next() else {
+        let Some(base_delay) = retry_delays.next() else {
             return 1;
         };
-        println!("reconnecting in {delay}s with the same byte-rate settings");
-        thread::sleep(Duration::from_secs(delay));
+        let hz_bits = observed_sim_hz.load(Ordering::Relaxed);
+        let prior_sim_hz = (hz_bits != 0).then(|| f64::from_bits(hz_bits));
+        let remote_cooldown = remote_reconnect_cooldown(attempt, prior_sim_hz);
+        let delay = reconnect_delay_with_cooldown(
+            base_delay,
+            loopback,
+            attempt_started_at.elapsed(),
+            remote_cooldown,
+        );
+        attempt += 1;
+        let delay_label = if delay.subsec_nanos() == 0 {
+            format!("{}s", delay.as_secs())
+        } else {
+            format!("{:.1}s", delay.as_secs_f64())
+        };
+        println!("reconnecting in {delay_label} with the same byte-rate settings");
+        thread::sleep(delay);
     }
 }
 
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{
-        clear_own_ring_slot, compute_contender_deconfliction, energy_poll_delay, fire_debug,
-        invalidate_player_target, parse_cli_args, shot_history_blocks_firing,
-        take_finished_shot_record, update_energy_stall_below_10, OwnRingSlot, ShotRecord,
+        adaptive_byte_rate_cap, clear_own_ring_slot, compute_contender_deconfliction,
+        energy_poll_cooldown_elapsed, energy_poll_delay, fire_debug, invalidate_player_target,
+        is_loopback_host, is_server_loopback_ip, name_animation_frames, next_energy_poll_at,
+        parse_cli_args, poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
+        record_shot_fin_hz_samples, remote_reconnect_cooldown, sanitize_wire_name,
+        shot_history_blocks_firing, take_finished_shot_record, update_energy_stall_below_10,
+        BudgetState, OwnRingSlot, RateLimiter, ShotRecord, CRITICAL_RESERVE,
+        DEFAULT_REMOTE_BYTE_RATE, INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET, NAME_MAX_LENGTH,
+        POLL_RESERVE,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
     use crate::protocol::Point;
     use crate::strategy::{AimContext, ShotPlan};
     use std::collections::{HashMap, VecDeque};
-    use std::time::Duration;
+    use std::io::Read;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn player_leave_invalidates_reservation_for_same_coordinate_respawn() {
@@ -5888,5 +6557,319 @@ mod lifecycle_tests {
         ));
         assert!(slots[2].is_none());
         assert!(slots[3].is_some());
+    }
+
+    #[test]
+    fn rate_limiter_burst_and_adaptive_pacing_stay_within_newtonwars_bucket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut server_rx, _) = listener.accept().unwrap();
+        server_rx
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let limiter = RateLimiter::new(client, DEFAULT_REMOTE_BYTE_RATE);
+        let mut server_limit: i32 = 512;
+        let payload = b"v 20\n123.4567\n"; // 14 bytes
+        let mut sent_burst = 0usize;
+        while limiter.send(payload, CRITICAL_RESERVE, true).unwrap() {
+            sent_burst += payload.len();
+        }
+        assert!(sent_burst <= (INITIAL_BYTE_BUDGET - CRITICAL_RESERVE) as usize);
+        let mut drained = vec![0u8; 512];
+        let mut total_read = 0usize;
+        while total_read < sent_burst {
+            let n = server_rx.read(&mut drained[total_read..]).unwrap();
+            assert!(n > 0);
+            server_limit -= n as i32;
+            total_read += n;
+            assert!(server_limit >= 0, "initial burst exceeded server 512B bucket");
+        }
+        assert_eq!(total_read, sent_burst);
+
+        // Simulate degraded 30 Hz server (10.0 B/s = +1 B per 3 ticks at 30 Hz)
+        let samples = VecDeque::from([30.0, 29.9, 30.1, 30.0]);
+        limiter.update_adaptive_rate(&samples);
+        assert!((limiter.effective_rate() - 9.0).abs() < 1e-6);
+
+        // Simulate 60 seconds of saturated 30 Hz ticks (1800 ticks, +600 B refill)
+        let mut state = BudgetState {
+            writer: TcpStream::connect(addr).unwrap(),
+            base_byte_rate: DEFAULT_REMOTE_BYTE_RATE,
+            effective_byte_rate: DEFAULT_REMOTE_BYTE_RATE,
+            byte_budget: MAX_BYTE_BUDGET,
+            budget_updated_at: Instant::now(),
+        };
+        let t0 = state.budget_updated_at;
+        state.update_adaptive_rate(&samples, t0);
+        let mut server_bucket: i32 = 512;
+        for tick in 1..=1800 {
+            if tick % 3 == 0 {
+                server_bucket = (server_bucket + 1).min(512);
+            }
+            let now = t0 + Duration::from_secs_f64(tick as f64 / 30.0);
+            state.refill(now);
+            if state.byte_budget >= payload.len() as f64 + CRITICAL_RESERVE {
+                state.byte_budget -= payload.len() as f64;
+                server_bucket -= payload.len() as i32;
+                assert!(
+                    server_bucket >= 0,
+                    "tick {tick}: server bucket dropped below 0 ({server_bucket})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_byte_rate_cap_handles_sample_count_and_server_tick_rates() {
+        let too_few = VecDeque::from([30.0, 30.0, 30.0]);
+        assert_eq!(adaptive_byte_rate_cap(18.0, &too_few), 18.0);
+
+        let nominal_60hz = VecDeque::from([59.5, 60.0, 60.2, 60.1]);
+        assert!((adaptive_byte_rate_cap(18.0, &nominal_60hz) - 18.0).abs() < 1e-6);
+        assert!((adaptive_byte_rate_cap(13.5, &nominal_60hz) - 13.5).abs() < 1e-6);
+
+        let degraded_30hz = VecDeque::from([29.8, 30.0, 30.2, 30.1]);
+        assert!((adaptive_byte_rate_cap(18.0, &degraded_30hz) - 9.0).abs() < 0.05);
+        assert!((adaptive_byte_rate_cap(13.5, &degraded_30hz) - 9.0).abs() < 0.05);
+
+        let fastmode_600hz = VecDeque::from([600.0, 610.0, 595.0, 605.0]);
+        assert_eq!(adaptive_byte_rate_cap(18.0, &fastmode_600hz), 18.0);
+        assert_eq!(adaptive_byte_rate_cap(0.0, &degraded_30hz), 0.0);
+    }
+
+    #[test]
+    fn energy_poll_cooldown_and_poll_reserve_decouple_short_planner_retries() {
+        let t0 = Instant::now();
+        let delay = energy_poll_delay(false, 80.0);
+        assert_eq!(delay, Duration::from_secs_f64(2.0));
+        assert!(energy_poll_cooldown_elapsed(None, t0, delay));
+
+        let last_poll = Some(t0);
+        let short_retry = t0 + Duration::from_millis(40);
+        assert!(!energy_poll_cooldown_elapsed(last_poll, short_retry, delay));
+        assert_eq!(next_energy_poll_at(last_poll, short_retry, delay), t0 + delay);
+        assert!(energy_poll_cooldown_elapsed(last_poll, t0 + delay, delay));
+
+        assert!(!poll_budget_allows(18.0, 2.0 + POLL_RESERVE - 0.1));
+        assert!(poll_budget_allows(18.0, 2.0 + POLL_RESERVE));
+        assert!(poll_budget_allows(0.0, 0.0));
+    }
+
+    #[test]
+    fn reconnect_delay_enforces_remote_cooldown_and_keeps_loopback_fast() {
+        assert_eq!(
+            reconnect_delay(1, true, Duration::ZERO),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            reconnect_delay(4, true, Duration::from_millis(100)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            reconnect_delay(1, false, Duration::ZERO),
+            Duration::from_secs(11)
+        );
+        assert_eq!(
+            reconnect_delay(1, false, Duration::from_secs(3)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            reconnect_delay(1, false, Duration::from_secs(12)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            reconnect_delay(4, false, Duration::from_secs(12)),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn sanitize_wire_name_strips_control_and_caps_to_fifteen_ascii_chars() {
+        assert_eq!(sanitize_wire_name("Alpha\n q\r"), "Alpha q");
+        let long = "VeryLongBotNameExceedingFifteenBytes".repeat(20);
+        let sanitized = sanitize_wire_name(&long);
+        assert_eq!(sanitized.len(), NAME_MAX_LENGTH);
+        assert_eq!(sanitized, "VeryLongBotName");
+        assert_eq!(sanitize_wire_name("äöü\n\t"), "NewtonBot");
+    }
+
+    #[test]
+    fn server_loopback_ip_matches_newtonwars_exemptions() {
+        assert!(is_server_loopback_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_server_loopback_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_server_loopback_ip(IpAddr::V6(
+            "::ffff:127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_server_loopback_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))));
+        assert!(!is_server_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
+        assert!(is_loopback_host("127.0.0.1", 3490));
+        assert!(!is_loopback_host("127.0.0.2", 3490));
+    }
+
+    #[test]
+    fn short_shot_fin_updates_rate_hz_samples_without_polluting_sim_hz_samples() {
+        let mut sim_hz_samples = VecDeque::with_capacity(9);
+        let mut rate_hz_samples = VecDeque::with_capacity(9);
+
+        // 5-point ShotFin at 60 Hz takes 4/60 = 0.0667s (< 0.08s) and is skipped for both.
+        assert!(!record_shot_fin_hz_samples(
+            5,
+            4.0 / 60.0,
+            &mut sim_hz_samples,
+            &mut rate_hz_samples,
+        ));
+        assert!(sim_hz_samples.is_empty());
+        assert!(rate_hz_samples.is_empty());
+
+        // 5-point ShotFin at 24 Hz takes 4/24 = 0.1667s (>= 0.08s): feeds rate_hz_samples only.
+        for _ in 0..2 {
+            assert!(record_shot_fin_hz_samples(
+                5,
+                4.0 / 24.0,
+                &mut sim_hz_samples,
+                &mut rate_hz_samples,
+            ));
+        }
+        assert!(
+            sim_hz_samples.is_empty(),
+            "short <10-point ShotFin must not pollute sim_hz_samples"
+        );
+        assert_eq!(rate_hz_samples.len(), 2);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let _server = listener.accept().unwrap();
+        let mut state = BudgetState {
+            writer: client,
+            base_byte_rate: DEFAULT_REMOTE_BYTE_RATE,
+            effective_byte_rate: DEFAULT_REMOTE_BYTE_RATE,
+            byte_budget: INITIAL_BYTE_BUDGET,
+            budget_updated_at: Instant::now(),
+        };
+        let t0 = state.budget_updated_at;
+        state.update_adaptive_rate(&rate_hz_samples, t0);
+        // 24 Hz * (1/3) * 0.90 = 7.2 B/s, clamped promptly after 2 degraded samples.
+        assert!((state.effective_byte_rate - 7.2).abs() < 1e-6);
+
+        // >= 10-point ShotFin populates both sim_hz_samples and rate_hz_samples.
+        assert!(record_shot_fin_hz_samples(
+            16,
+            15.0 / 60.0,
+            &mut sim_hz_samples,
+            &mut rate_hz_samples,
+        ));
+        assert_eq!(sim_hz_samples.len(), 1);
+        assert_eq!(rate_hz_samples.len(), 3);
+    }
+
+    #[test]
+    fn budget_state_recovers_exactly_to_base_byte_rate() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let _server = listener.accept().unwrap();
+        let mut state = BudgetState {
+            writer: client,
+            base_byte_rate: DEFAULT_REMOTE_BYTE_RATE,
+            effective_byte_rate: DEFAULT_REMOTE_BYTE_RATE,
+            byte_budget: INITIAL_BYTE_BUDGET,
+            budget_updated_at: Instant::now(),
+        };
+        let t0 = state.budget_updated_at;
+
+        // Drop to 30 Hz -> 9.0 B/s
+        state.update_adaptive_rate(&VecDeque::from([30.0, 30.0, 30.0, 30.0]), t0);
+        assert!((state.effective_byte_rate - 9.0).abs() < 1e-6);
+
+        // Partial recovery to 59 Hz -> 17.7 B/s (within 0.5 B/s hysteresis of 18.0)
+        state.update_adaptive_rate(
+            &VecDeque::from([59.0, 59.0, 59.0, 59.0]),
+            t0 + Duration::from_secs(1),
+        );
+        assert!((state.effective_byte_rate - 17.7).abs() < 1e-6);
+
+        // Full recovery to 60 Hz -> exact 18.0 B/s even though delta (0.3) < hysteresis (0.5)
+        state.update_adaptive_rate(
+            &VecDeque::from([60.0, 60.0, 60.0, 60.0]),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(state.effective_byte_rate, DEFAULT_REMOTE_BYTE_RATE);
+    }
+
+    #[test]
+    fn remote_reconnect_cooldown_escalates_and_uses_observed_sim_hz() {
+        assert_eq!(remote_reconnect_cooldown(0, None), Duration::from_secs(11));
+        assert_eq!(remote_reconnect_cooldown(1, None), Duration::from_secs(22));
+        assert_eq!(remote_reconnect_cooldown(2, None), Duration::from_secs(44));
+        assert_eq!(remote_reconnect_cooldown(3, None), Duration::from_secs(60));
+
+        // 30 Hz -> 600/30 + 1.5 = 21.5s; 24 Hz -> 26.5s; 60 Hz -> 11.5s; invalid -> 11s
+        assert_eq!(
+            remote_reconnect_cooldown(0, Some(30.0)),
+            Duration::from_secs_f64(21.5)
+        );
+        assert_eq!(
+            remote_reconnect_cooldown(0, Some(24.0)),
+            Duration::from_secs_f64(26.5)
+        );
+        assert_eq!(
+            remote_reconnect_cooldown(0, Some(60.0)),
+            Duration::from_secs_f64(11.5)
+        );
+        assert_eq!(
+            remote_reconnect_cooldown(0, Some(f64::NAN)),
+            Duration::from_secs(11)
+        );
+        assert_eq!(
+            reconnect_delay_with_cooldown(
+                2,
+                true,
+                Duration::ZERO,
+                remote_reconnect_cooldown(2, Some(24.0)),
+            ),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            reconnect_delay_with_cooldown(
+                2,
+                false,
+                Duration::from_secs(1),
+                remote_reconnect_cooldown(1, None),
+            ),
+            Duration::from_secs(21)
+        );
+    }
+
+    #[test]
+    fn name_animation_frames_skips_empty_custom_frames_and_falls_back_safely() {
+        let custom = vec![
+            "a\nb".to_string(),
+            "🚀".to_string(),
+            "ABCDEFGHIJKLMNOPQRST".to_string(),
+            String::new(),
+        ];
+        let frames = name_animation_frames("SafeBase", None, Some(&custom)).unwrap();
+        assert_eq!(frames, vec!["ab", "ABCDEFGHIJKLMNO"]);
+
+        let all_empty = vec!["🚀".to_string(), "\n\t".to_string()];
+        assert_eq!(
+            name_animation_frames("SafeBase", None, Some(&all_empty)).unwrap(),
+            vec!["SafeBase"]
+        );
+        assert_eq!(
+            name_animation_frames("🚀", None, Some(&all_empty)).unwrap(),
+            vec!["NewtonBot"]
+        );
+
+        let args = vec![
+            "bot".to_string(),
+            "127.0.0.1".to_string(),
+            "--name".to_string(),
+            String::new(),
+        ];
+        assert!(matches!(parse_cli_args(&args, false), Err(2)));
     }
 }

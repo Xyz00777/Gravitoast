@@ -60,5 +60,6 @@ fn cli_reconnects_at_the_configured_rate_after_eof() {
     played.expect("client must open and handshake on a second connection");
     assert!(!output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("effective_limit=13.5 B/s").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("refill_rate=13.5 B/s").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("refill_cap=13.5 B/s").count(), 2, "{stdout}");
 }
