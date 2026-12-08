@@ -1782,7 +1782,6 @@ fn live_tcp_v10_multishot_fires_three_distinct_targets_before_first_finish() {
 
         let mut options = Options::new("127.0.0.1", port, "auto", "MultiVolley");
         options.protocol_version = 10;
-        options.max_multishot = 4;
         options.threads = Some(2);
         let _ = run(options);
         let (launches, acknowledgements) = server.join().unwrap();

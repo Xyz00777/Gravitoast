@@ -9,7 +9,7 @@ The bot connects to a NewtonWars TCP server (Protocol v9 compatible, with option
 ### Key Architecture & Parallelism
 
 - **Zero External Crates (`std` only)**: Builds offline cleanly with no third-party dependencies (`Cargo.toml` defines only the library and binaries).
-- **Persistent Worker Thread Pool (`src/thread_pool.rs`)**: Auto-sizes to host CPU threads (override via `--threads N` or `NW_THREADS=N`) with lock-free work chunks and nested-call recursion guards.
+- **Persistent Worker Thread Pool (`src/thread_pool.rs`)**: Sizes itself from the CPU parallelism available to the process at startup. It leaves one logical CPU's worth of headroom on systems with fewer than eight available, or two otherwise, and always uses at least one worker. Override via `--threads N` or `NW_THREADS=N`. Simultaneous batches share available workers in round-robin chunks; nested pool calls run inline.
 - **Parallel Physics Ensembles (`src/strategy.rs`)**:
   - Parallel precomputed 2D acceleration grids (`InformedGrid` `290×208` and `HiddenGrid` `145×104`) shared via `Arc`.
   - Multi-threaded full-circle angle sweeps, multi-stage trajectory brackets, limb-clearance probes, and `dt = 0.04` Verlet wire-precision verification across all worker threads.
@@ -69,6 +69,10 @@ Common options:
 - `--audit-resets`: enforce clean state snapshots across round boundaries
 
 In hidden mode, mid-game direct-angle search and subcell planet discovery run by default. The bot estimates energy locally between `OwnEnergy` reports (learning the server's regen rate, subtracting launched shot speeds, and capping at 200), and resyncs with `u` polls at most once every 2 seconds (0.75 seconds below 25 energy remotely, 0.2 seconds on loopback) when `POLL_RESERVE` budget allows. The `bot telemetry:` log reports in-game energy separately from outgoing network activity: bytes, writes, and command lines since the last sample, plus the remaining byte budget (`remaining_budget`) and live bucket refill rate (`refill_rate`, with `refill_cap` shown when clamped or explicitly configured). The byte budget is a client-side token bucket (`400` B initial / `440` B cap with `64` B reserve), staying inside the stock server's `512` B token bucket (`+1` B per 3 ticks). See [`docs/rate-limit-findings.md`](docs/rate-limit-findings.md) for the full server comparison and tuning guide.
+
+Volley size is automatic: available energy and targets determine how many shots to plan, with two slots of headroom in the server's 16-slot shot ring. Launches still go through the byte limiter and launch acknowledgment checks.
+
+Hidden prefetch retains one shortlist per eligible live target instead of stopping at a fixed total. Only a few searches run concurrently; ready plans are ranked by target priority, flight time and energy cost, then checked against the live gravity model before use.
 
 The main CLI retries transient connection errors up to three times: after `1`, `2`, and `4` seconds on loopback (`127.0.0.1`, `::ffff:127.0.0.1`, `::1`), and on remote hosts waiting at least the server's `600`-tick per-IP `block_list` cooldown (`11` seconds initially, escalating to `22` and `44` seconds capped at `60` seconds across consecutive retries, or `(600 / sim_hz).ceil() + 1.5` seconds when the prior session observed `sim_hz`) from the previous connection attempt so `block_list` expires without resetting. Each retry starts a fresh session at the same configured rate. Stock servers do not report why they closed the connection, so the bot does not treat a disconnect as a confirmed rate-limit kick or tune the rate from reconnects. Round audits do not retry.
 

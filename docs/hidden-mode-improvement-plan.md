@@ -1,5 +1,7 @@
 # Hidden Mode, Planning-Time, and Compile-Time Improvement Plan
 
+The `--multishot` examples below apply to the historical builds used for those comparisons. Current builds choose the volley size automatically.
+
 > **Resumable Engineering Handoff Document** — Pinned to baseline code commit **`0933744`** (`Improve hidden planet inference, add multishot and blind planet comparison`), audited and upgraded against baseline trial telemetry and source forensics.
 > Any agent picking up this task should read this file first, inspect the **Live Progress Ledger** in **Section 7**, and resume cleanly from the first `NOT STARTED` or `IN PROGRESS` item.
 

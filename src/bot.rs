@@ -40,6 +40,7 @@ use crate::visualizer::{
     classify_visual_planet_contact, BotVisualizer, VisualPlanetGeometry,
 };
 
+mod cached_volley;
 pub mod energy;
 pub mod fire_debug;
 mod telemetry;
@@ -60,6 +61,7 @@ pub const NAME_MARQUEE_MAX_SOURCE: usize = 64;
 const NAME_GLITCH_ALPHABET: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{};:,.<>/?|~";
 pub const DUMMY_KEEPALIVE_INTERVAL: f64 = 30.0;
+const MAX_ACTIVE_SHOTS: usize = 14;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -75,7 +77,6 @@ pub struct Options {
     pub visualize_port: u16,
     pub export_viz: Option<PathBuf>,
     pub min_slingshots: usize,
-    pub max_multishot: usize,
     pub min_shot_interval: Option<f64>,
     pub remote_byte_rate: Option<f64>,
     pub dummy: bool,
@@ -102,7 +103,6 @@ impl Options {
             visualize_port: 8080,
             export_viz: None,
             min_slingshots: 0,
-            max_multishot: 4,
             min_shot_interval: None,
             remote_byte_rate: None,
             dummy: false,
@@ -243,6 +243,7 @@ struct HiddenSearchResult {
     target: Point,
     target_id: u32,
     target_generation: usize,
+    speed_tier: f64,
     plans: Vec<ShotPlan>,
     alternate_plans: Vec<ShotPlan>,
 }
@@ -448,6 +449,7 @@ mod hidden_search_tests {
             target,
             target_id: 2,
             target_generation: 5,
+            speed_tier: 15.0,
             plans: Vec::new(),
             alternate_plans: Vec::new(),
         };
@@ -478,7 +480,7 @@ mod hidden_search_tests {
         let stamp = HiddenSearchStamp { epoch: 3, gravity_version: 7, origin };
         let updated = HiddenSearchStamp { gravity_version: 8, ..stamp };
         let mut result = HiddenSearchResult {
-            stamp, target, target_id: 2, target_generation: 5,
+            stamp, target, target_id: 2, target_generation: 5, speed_tier: 15.0,
             plans: vec![ShotPlan::new(25.0, 15.0, true, target)],
             alternate_plans: Vec::new(),
         };
@@ -1777,11 +1779,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     ));
     let replay_capture = replay_capture_enabled();
     let hidden_pipeline = hidden_pipeline_enabled();
-    let effective_max_shots = if !hidden_pipeline || options.min_slingshots > 0 {
-        1
-    } else {
-        options.max_multishot.clamp(1, 8)
-    };
+    let effective_max_shots = MAX_ACTIVE_SHOTS;
     let hidden_acc = hidden_accuracy_enabled();
 
     let loopback = is_loopback_host(&options.host, options.port);
@@ -1934,7 +1932,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut pending_volley: VecDeque<DeferredSend> = VecDeque::new();
     let mut hidden_search_jobs: Vec<HiddenSearchJob> = Vec::with_capacity(2);
     let mut hidden_search_ready: Vec<HiddenSearchResult> = Vec::with_capacity(4);
-    let mut hidden_search_recent: HashMap<Point, Instant> = HashMap::new();
+    let mut hidden_search_recent: HashMap<Point, (Instant, f64)> = HashMap::new();
     let mut hidden_search_epoch = round_epoch;
     let mut wire_unverified_cache = WireUnverifiedCache::default();
     let mut last_unverified_probe_at: Option<Instant> = None;
@@ -4093,8 +4091,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         let collect_alternates = hidden_acc;
                         let mut aiming_mode: &'static str;
                         let volley_budget = effective_max_shots
-                            .saturating_sub(live_own_shots.max(shot_history.len()))
-                            .min(14usize.saturating_sub(live_own_shots));
+                            .saturating_sub(live_own_shots.max(shot_history.len()));
 
                         if handout_first && plan.is_some() {
                             aiming_mode = "handout";
@@ -4203,7 +4200,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                          hidden_search_recent.clear();
                                          last_unverified_probe_at = None;
                                      }
-                                     hidden_search_recent.retain(|_, until| *until > now);
+                                     hidden_search_recent.retain(|_, (until, tier)| {
+                                         *until > now && *tier >= current_speed_tier
+                                     });
                                      let targets: Vec<_> = current_enemies.iter().map(|&(id, position)| {
                                          (id, position, move_generations.get(&id).copied().unwrap_or(0))
                                      }).collect();
@@ -4216,24 +4215,27 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                      });
                                      while let Some(index) = hidden_search_jobs.iter().position(|(_, job)| job.is_finished()) {
                                          let (target, job) = hidden_search_jobs.swap_remove(index);
-                                         hidden_search_recent.insert(target, now + Duration::from_millis(750));
                                          if let Ok(result) = job.join() {
                                              let target_key = (
                                                  result.target_id,
                                                  result.target,
                                                  result.target_generation,
                                              );
-                                             if result.plans.is_empty() {
+                                              if !hidden_search_result_can_revalidate(&result, stamp, &targets) {
+                                                  logger.log("hidden search completed: outcome=stale_candidate");
+                                              } else if result.plans.is_empty() {
+                                                 hidden_search_recent.insert(
+                                                     target,
+                                                     (now + Duration::from_millis(750), result.speed_tier),
+                                                 );
                                                  logger.log("hidden search completed: outcome=no_candidate");
-                                             } else if !hidden_search_result_can_revalidate(&result, stamp, &targets) {
-                                                 logger.log("hidden search completed: outcome=stale_candidate");
-                                             } else if wire_unverified_cache
+                                              } else if wire_unverified_cache
                                                  .is_suppressed(target_key, current_speed_tier)
                                              {
                                                  logger.log("hidden search completed: outcome=wire_unverified_suppressed");
-                                             } else if hidden_search_ready.len() < 4 {
-                                                 logger.log(&format!("hidden search completed; candidate cached: gravity_current={}", result.stamp.gravity_version == stamp.gravity_version));
-                                                 hidden_search_ready.push(result);
+                                              } else {
+                                                  logger.log(&format!("hidden search completed; candidate cached: gravity_current={}", result.stamp.gravity_version == stamp.gravity_version));
+                                                  cached_volley::retain_target(&mut hidden_search_ready, result);
                                              }
                                          }
                                      }
@@ -4251,14 +4253,16 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                     .hypot(b.y - ctx.origin.y),
                                             )
                                     });
-                                     for (index, target) in ranked_targets {
-                                         if hidden_search_jobs.len() == 2 || hidden_search_ready.len() + hidden_search_jobs.len() == 4 {
+                                      let search_job_limit = (crate::thread_pool::global_pool().num_threads() / 3).clamp(1, 3);
+                                      for (index, target) in ranked_targets {
+                                          if hidden_search_jobs.len() >= search_job_limit {
                                              break;
                                          }
-                                         if hidden_search_recent.contains_key(&target)
+                                         if hidden_search_recent.get(&target)
+                                                 .is_some_and(|&(_, tier)| tier >= current_speed_tier)
                                              || wire_unverified_cache
                                                  .is_suppressed(targets[index], current_speed_tier)
-                                             || hidden_search_ready.iter().any(|result| result.target == target)
+                                              || hidden_search_ready.iter().any(|result| result.target_id == targets[index].0)
                                              || hidden_search_jobs.iter().any(|(pending, _)| *pending == target)
                                          {
                                              continue;
@@ -4300,7 +4304,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                  stamp,
                                                  target,
                                                  target_id,
-                                                 target_generation,
+                                                  target_generation,
+                                                  speed_tier: current_speed_tier,
                                                 plans,
                                                 alternate_plans,
                                             }
@@ -4321,20 +4326,18 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                          weight - 0.06 * flight - 0.05 * plan.speed
                                      };
                                      let mut selected_volley: Vec<ShotPlan> = Vec::new();
-                                     while let Some((index, _)) = hidden_search_ready
-                                         .iter()
-                                         .enumerate()
-                                         .filter_map(|(index, result)| {
-                                             let plan = result.plans.first()?;
-                                             (plan.speed <= energy).then(|| (index, ready_value(result, plan)))
-                                         })
-                                         .max_by(|a, b| a.1.total_cmp(&b.1))
-                                     {
-                                         let result = hidden_search_ready.remove(index);
-                                         hidden_search_recent.insert(result.target, now + Duration::from_millis(750));
-                                         let Some(lead_plan) = result.plans.first() else {
-                                             continue;
-                                         };
+                                     let ready_choices = cached_volley::select(
+                                         &mut hidden_search_ready,
+                                         cached_volley::VolleyBudget {
+                                             slots: volley_budget.saturating_sub(pending_volley.len()),
+                                             energy: energy - pending_volley.iter().map(|shot| shot.wire_speed).sum::<f64>(),
+                                         },
+                                         ready_value,
+                                         |result, lead_plan| {
+                                         hidden_search_recent.insert(
+                                             result.target,
+                                             (now + Duration::from_millis(750), result.speed_tier),
+                                         );
                                          let choice = validate_hidden_candidate(
                                              &ctx,
                                              lead_plan,
@@ -4347,10 +4350,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                              &result.alternate_plans,
                                          );
                                          if !choice.plan.learned_field || choice.verified_hit {
-                                             alternate_plans = result.alternate_plans;
-                                             prevalidated_choice = Some(choice);
-                                             selected_volley = result.plans;
-                                             break;
+                                             return Some(choice);
                                          }
                                          logger.log(&format!(
                                              "deferred unverified cached hidden plan: {}; target=({:.1},{:.1}) speed={:.2} angle={:.4}",
@@ -4367,6 +4367,14 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                  current_speed_tier,
                                              );
                                          }
+                                         None
+                                     });
+                                     let mut choices = ready_choices.into_iter();
+                                     if let Some((result, choice)) = choices.next() {
+                                         alternate_plans = result.alternate_plans;
+                                         prevalidated_choice = Some(choice);
+                                         selected_volley.extend(result.plans.into_iter().take(1));
+                                         selected_volley.extend(choices.map(|(_, choice)| choice.plan));
                                      }
                                      if selected_volley.is_empty() {
                                          let max_sync_attempts = targets.len().clamp(1, 4);
@@ -5898,7 +5906,6 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     let mut mode = "auto".to_string();
     let mut name = "NewtonBot".to_string();
     let mut min_slingshots: usize = 0;
-    let mut max_multishot: usize = 4;
     let mut min_shot_interval: Option<f64> = None;
     let mut remote_byte_rate: Option<f64> = None;
     let mut dummy = false;
@@ -5923,7 +5930,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
             "-h" | "--help" => {
                 println!(
                     "Usage: {program} HOST [--port PORT] [--mode auto|informed|search] [--name NAME]\n\
-                     [--min-slingshots X] [--multishot N] [--min-shot-interval S] [--action-byte-rate B]\n\
+                     [--min-slingshots X] [--min-shot-interval S] [--action-byte-rate B]\n\
                      (legacy alias: --remote-byte-rate B)\n\
                      [--dummy] [--hidden-planner] [--compare-real-planets] [--animate-name] [--name-animation PRESET]\n\
                      [--name-animation-frames F1|F2] [--name-animation-interval S]\n\
@@ -5975,18 +5982,6 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                     return Err(2);
                 }
                 min_slingshots = v as usize;
-            }
-            "--multishot" => {
-                i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
-                    eprintln!("error: --multishot requires an integer in 1..=8");
-                    return Err(2);
-                };
-                if !(1..=8).contains(&v) {
-                    eprintln!("error: --multishot must be between 1 and 8");
-                    return Err(2);
-                }
-                max_multishot = v;
             }
             "--min-shot-interval" => {
                 i += 1;
@@ -6149,7 +6144,6 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     opts.visualize_port = visualize_port;
     opts.export_viz = export_viz;
     opts.min_slingshots = min_slingshots;
-    opts.max_multishot = max_multishot;
     opts.min_shot_interval = min_shot_interval;
     opts.remote_byte_rate = remote_byte_rate;
     opts.dummy = dummy;

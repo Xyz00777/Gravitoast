@@ -409,8 +409,6 @@ fn remote_bot_adapts_downward_on_24hz_server_with_short_shotfin_paths() {
             "spinner",
             "--name-animation-interval",
             "0.1",
-            "--multishot",
-            "4",
             "--threads",
             "2",
         ])

@@ -1974,7 +1974,6 @@ pub struct TrialConfig {
     pub seed: u64,
     pub output_directory: PathBuf,
     pub min_slingshots: usize,
-    pub multishot: Option<usize>,
     pub compare_real_planets: bool,
     pub rate: f64,
     pub energy_limit: f64,
@@ -2385,10 +2384,6 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
             bot_args.push("--dummy".to_string());
         }
         if !config.active_bot_count.is_some_and(|n| index >= n) {
-            if let Some(multishot) = config.multishot {
-                bot_args.push("--multishot".to_string());
-                bot_args.push(multishot.to_string());
-            }
         }
         if config.variant == Variant::Hidden
             && config.compare_real_planets
@@ -2667,7 +2662,6 @@ pub fn run_bot_trials_cli() -> i32 {
     let mut bonus_frames: usize = 64;
     let mut seed: u64 = 42;
     let mut min_slingshots: usize = 0;
-    let mut multishot: Option<usize> = None;
     let mut compare_real_planets = false;
     let mut output_dir: Option<PathBuf> = None;
     let mut bot_script: Option<PathBuf> = None;
@@ -2679,7 +2673,7 @@ pub fn run_bot_trials_cli() -> i32 {
                 println!(
                     "Usage: {program} SERVER_SOURCE [--variant both|hidden|informed] [--bots N]\n\
                      [--active-bots N] [--duration S] [--round-time S] [--rate R] [--limit L]\n\
-                     [--throttle-ms MS] [--bonus-frames F] [--seed S] [--min-slingshots X] [--multishot N]\n\
+                     [--throttle-ms MS] [--bonus-frames F] [--seed S] [--min-slingshots X]\n\
                      [--compare-real-planets] [--output-dir DIR] [--bot-script PATH]"
                 );
                 return 0;
@@ -2775,18 +2769,6 @@ pub fn run_bot_trials_cli() -> i32 {
                     return 2;
                 };
                 min_slingshots = v;
-            }
-            "--multishot" => {
-                i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
-                    eprintln!("error: --multishot requires an integer in 1..=8");
-                    return 2;
-                };
-                if !(1..=8).contains(&v) {
-                    eprintln!("error: --multishot must be between 1 and 8");
-                    return 2;
-                }
-                multishot = Some(v);
             }
             "--compare-real-planets" => compare_real_planets = true,
             "--output-dir" => {
@@ -2900,7 +2882,6 @@ pub fn run_bot_trials_cli() -> i32 {
             seed,
             output_directory: output_directory.clone(),
             min_slingshots,
-            multishot,
             compare_real_planets,
             rate,
             energy_limit,
