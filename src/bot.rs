@@ -407,9 +407,9 @@ fn validate_hidden_candidate(
             .engaged_key(ctx)
             .and_then(|key| feedback.best_outcome_for(&key))
             .cloned();
-        if engaged_wire_plan_plausible(&candidate, eng_best.as_ref(), &mut wire_context) {
+        if engaged_wire_plan_plausible(&choice.plan, eng_best.as_ref(), &mut wire_context) {
             choice.verified_hit = true;
-            choice.reason = WireChoiceReason::ObservedMissRetry;
+            choice.reason = WireChoiceReason::EngagedWireHit;
         }
     }
     if choice.reason == WireChoiceReason::BothUnmeasurable {

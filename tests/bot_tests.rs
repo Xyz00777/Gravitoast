@@ -752,6 +752,8 @@ fn engaged_wire_plausibility_accepts_clear_path_and_rejects_planet_collision() {
         observations: vec![],
     };
     assert!(engaged_wire_plan_plausible(&plan, Some(&best), &mut clear_context));
+    let near_miss = ShotPlan::new(1.8, 10.0, true, target);
+    assert!(!engaged_wire_plan_plausible(&near_miss, Some(&best), &mut clear_context));
     drop(clear_context);
 
     let mut blocked_context = WireValidationContext {
@@ -767,7 +769,7 @@ fn engaged_wire_plausibility_accepts_clear_path_and_rejects_planet_collision() {
 }
 
 #[test]
-fn observed_miss_retry_verifies_valid_retry_and_rejects_off_target_or_large_miss() {
+fn observed_miss_does_not_override_a_modeled_hit_with_a_modeled_miss() {
     let origin = Point::new(100.0, 100.0);
     let target = Point::new(300.0, 100.0);
     let other = Point::new(200.0, 91.0);
@@ -797,9 +799,9 @@ fn observed_miss_retry_verifies_valid_retry_and_rejects_off_target_or_large_miss
         observations: vec![obs],
     };
     let choice = validate_hidden_wire_plan(&original, &corrected, &mut wctx, &[]);
-    assert_eq!(choice.reason, WireChoiceReason::ObservedMissRetry);
+    assert_eq!(choice.reason, WireChoiceReason::OriginalHitPreserved);
     assert!(choice.verified_hit);
-    assert!((choice.plan.angle - wire_angle_4dp(corrected.angle)).abs() < 1e-9);
+    assert_eq!(choice.plan.angle, wire_angle_4dp(original.angle));
 
     wctx.enemies = vec![(target.x, target.y), (other.x, other.y)];
     let mut orig_miss = ShotPlan::new(0.0, 20.0, true, target);
@@ -840,7 +842,7 @@ fn observed_miss_retry_verifies_valid_retry_and_rejects_off_target_or_large_miss
 }
 
 #[test]
-fn corrected_hidden_wire_hit_is_recentered_but_observed_retry_is_preserved() {
+fn corrected_hidden_wire_hit_is_recentered() {
     let origin = Point::new(100.0, 100.0);
     let target = Point::new(900.0, 100.0);
     let mut gravity = GravityField::new();
@@ -941,10 +943,7 @@ fn aim_feedback_hidden_wire_and_handout() {
     bad_corr.exact_planets = Some(vec![]);
     bad_corr.flight_frames = 15.0;
     let choice = validate_hidden_wire_plan(&orig_exact, &bad_corr, &mut wctx, &[]);
-    assert!(
-        choice.reason == WireChoiceReason::OriginalHitPreserved
-            || choice.reason == WireChoiceReason::ObservedMissRetry
-    );
+    assert_eq!(choice.reason, WireChoiceReason::OriginalHitPreserved);
     assert!(FEEDBACK_MATCH_RADIUS > 0.0 && ENGAGE_RADIUS > 10.0);
 
     // Constrained hidden shot safety

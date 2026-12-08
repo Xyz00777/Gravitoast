@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::aim_feedback::{ShotOutcome, ENGAGE_MAX_STEP, ENGAGE_RADIUS, FEEDBACK_MATCH_RADIUS, SECANT_MAX_STEP};
+use crate::aim_feedback::{ShotOutcome, ENGAGE_MAX_STEP};
 use crate::gravity::GravityField;
 use crate::protocol::{
     angle_delta_deg, canon_f64_bits, wire_angle_4dp, Planet, Point, ARENA_MARGIN, BATTLEFIELD_H,
@@ -23,7 +23,7 @@ pub enum WireChoiceReason {
     CorrectedEligible,
     CorrectedUnmeasurable,
     OriginalHitPreserved,
-    ObservedMissRetry,
+    EngagedWireHit,
     BothUnmeasurable,
     AlternateWireHit,
     AlternatesNoWireHit,
@@ -35,7 +35,7 @@ impl WireChoiceReason {
             Self::CorrectedEligible => "corrected_wire_plan_eligible",
             Self::CorrectedUnmeasurable => "corrected_unmeasurable_original_kept",
             Self::OriginalHitPreserved => "original_predicted_hit_preserved",
-            Self::ObservedMissRetry => "correction_preferred_over_observed_miss",
+            Self::EngagedWireHit => "engaged_wire_hit",
             Self::BothUnmeasurable => "both_unmeasurable_exploration_kept",
             Self::AlternateWireHit => "alternate_route_wire_hit",
             Self::AlternatesNoWireHit => "alternate_shortlist_no_wire_hit",
@@ -512,65 +512,25 @@ pub fn validate_hidden_wire_plan(
 
     let mut chosen: ShotPlan;
     let mut reason: WireChoiceReason;
-    let mut verified_hit: bool;
     let mut chosen_eval: WireEvaluation;
 
     if !corrected_result.measurable() {
         if original_result.measurable() {
             chosen = original.clone();
             reason = WireChoiceReason::CorrectedUnmeasurable;
-            verified_hit = original_result.hit();
             chosen_eval = original_result;
         } else {
             chosen = corrected.clone();
             reason = WireChoiceReason::BothUnmeasurable;
-            verified_hit = false;
             chosen_eval = corrected_result;
         }
     } else if original_result.hit() && !corrected_result.hit() {
-        let observed = context.observations.iter().rev().find(|outcome| {
-            (outcome.key.origin.x - context.origin.x).hypot(outcome.key.origin.y - context.origin.y)
-                <= PLAYER_RADIUS
-                && (outcome.key.target.x - original.target.x)
-                    .hypot(outcome.key.target.y - original.target.y)
-                    <= PLAYER_RADIUS
-                && (outcome.key.speed - original.speed).abs() <= 0.6
-                && angle_delta_deg(wire_angle(outcome.angle), original_result.angle).abs()
-                    <= FEEDBACK_MATCH_RADIUS
-        });
-        let max_retry_dist = if context.min_slingshots > 0 {
-            80.0
-        } else {
-            ENGAGE_RADIUS.max(60.0)
-        };
-        let can_retry = observed.is_some_and(|obs| {
-            !obs.shortfall
-                && PLAYER_RADIUS < obs.distance
-                && obs.distance <= max_retry_dist
-                && corrected.target == original.target
-                && (corrected.speed - original.speed).abs() <= 0.6
-                && angle_delta_deg(corrected_result.angle, original_result.angle).abs()
-                    <= SECANT_MAX_STEP + 0.5
-                && (corrected_result.miss <= obs.distance + 4.0
-                    || original_result.confidence < 0.75)
-                && corrected_result.target_matches
-                && corrected_result.miss <= (obs.distance + 6.0).min(ENGAGE_RADIUS)
-        });
-        if can_retry {
-            chosen = corrected.clone();
-            reason = WireChoiceReason::ObservedMissRetry;
-            verified_hit = true;
-            chosen_eval = corrected_result;
-        } else {
-            chosen = original.clone();
-            reason = WireChoiceReason::OriginalHitPreserved;
-            verified_hit = original_result.hit();
-            chosen_eval = original_result;
-        }
+        chosen = original.clone();
+        reason = WireChoiceReason::OriginalHitPreserved;
+        chosen_eval = original_result;
     } else {
         chosen = corrected.clone();
         reason = WireChoiceReason::CorrectedEligible;
-        verified_hit = corrected_result.hit();
         chosen_eval = corrected_result;
     }
 
@@ -584,7 +544,6 @@ pub fn validate_hidden_wire_plan(
             if evaluation.hit() {
                 chosen = alternate.clone();
                 reason = WireChoiceReason::AlternateWireHit;
-                verified_hit = true;
                 chosen_eval = evaluation;
                 found_alt = true;
                 break;
@@ -595,9 +554,9 @@ pub fn validate_hidden_wire_plan(
         }
     }
 
+    let verified_hit = chosen_eval.hit();
     if verified_hit
         && chosen.exact_planets.is_none()
-        && reason != WireChoiceReason::ObservedMissRetry
         && chosen_eval.target_matches
         && chosen_eval.miss.is_finite()
         && chosen_eval.miss > 0.65
@@ -651,12 +610,9 @@ pub fn engaged_wire_plan_plausible(
         context.enemies[expected_index].1,
     );
     let result = evaluate_wire_plan_with_margin(&canonical, context, horizon, Some(0.5));
-    result.miss.is_finite()
-        && result.miss < 1e29
-        && result.target_matches
+    result.hit()
         && best.is_some_and(|b| {
-            result.miss <= (b.distance + 8.0).clamp(16.0, ENGAGE_RADIUS)
-                && angle_delta_deg(angle, wire_angle(b.angle)).abs() <= ENGAGE_MAX_STEP + 0.1
+            angle_delta_deg(angle, wire_angle(b.angle)).abs() <= ENGAGE_MAX_STEP + 0.1
         })
 }
 
