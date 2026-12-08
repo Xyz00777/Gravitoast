@@ -1158,8 +1158,9 @@ pub fn eval_informed_batch_par(
         min_slingshots: min_slingshots as i32,
         grid,
     });
-    let chunk = if base_dt <= 0.1 { 4 } else { 24 };
-    global_pool().par_map(angles.len(), chunk, ctx, |ctx, i| {
+    let pool = global_pool();
+    let chunk = pool.balanced_chunk_size(angles.len(), if base_dt <= 0.1 { 4 } else { 24 });
+    pool.par_map(angles.len(), chunk, ctx, |ctx, i| {
         eval_informed_single(
             ctx.ox,
             ctx.oy,
@@ -1216,7 +1217,9 @@ pub fn eval_informed_multi_dt004_par(
         min_slingshots: min_slingshots as i32,
         grid: None,
     });
-    global_pool().par_map(angles.len(), 4, ctx, |ctx, i| {
+    let pool = global_pool();
+    let chunk = pool.balanced_chunk_size(angles.len(), 4);
+    pool.par_map(angles.len(), chunk, ctx, |ctx, i| {
         let sp = ctx.speeds.as_ref().unwrap()[i];
         let hor = ctx.horizons.as_ref().unwrap()[i];
         eval_informed_single(
@@ -1508,7 +1511,7 @@ fn eval_hidden_single_impl<const TRACK_POSITIONS: bool>(
     let mut best_sq = 1e30f64;
     let mut best_signed = 1e30f64;
     let mut best_conf = 0.0f64;
-    let mut min_planet_clearance = 1e30f64;
+    let mut nearest_planet_samples = [(f64::INFINITY, 0.0, 0.0); 64];
     let mut conf_total = 0.0f64;
     let mut best_target = 0usize;
     let mut best_step = 1usize;
@@ -1519,15 +1522,14 @@ fn eval_hidden_single_impl<const TRACK_POSITIONS: bool>(
         let nx = x + vx * dt + ax * dt_sq_half;
         let ny = y + vy * dt + ay * dt_sq_half;
         if dt <= 0.1 {
-            for p in 0..n_planets {
-                let dx = nx - l_px[p];
-                let dy = ny - l_py[p];
-                if dx.abs().max(dy.abs()) - l_pr[p] > min_planet_clearance + 1e-9 {
-                    continue;
-                }
-                let clearance = dx.hypot(dy) - l_pr[p];
-                if clearance < min_planet_clearance {
-                    min_planet_clearance = clearance;
+            for (nearest, &(px, py, _, _)) in
+                nearest_planet_samples.iter_mut().zip(&planets[..n_planets])
+            {
+                let dx = nx - px;
+                let dy = ny - py;
+                let distance_sq = dx * dx + dy * dy;
+                if distance_sq < nearest.0 {
+                    *nearest = (distance_sq, dx, dy);
                 }
             }
         }
@@ -1744,6 +1746,13 @@ fn eval_hidden_single_impl<const TRACK_POSITIONS: bool>(
         }
     }
 
+    let min_planet_clearance = nearest_planet_samples[..n_planets]
+        .iter()
+        .zip(&l_pr)
+        .filter(|(nearest, _)| nearest.0.is_finite())
+        .fold(1e30_f64, |best, (&(_, dx, dy), &radius)| {
+            best.min(dx.hypot(dy) - radius)
+        });
     let miss = if best_sq < 1e29 { best_sq.sqrt() } else { 1e30 };
     SimEvalResult {
         miss,
@@ -1808,8 +1817,9 @@ pub fn eval_hidden_batch_par(
         min_slingshots: min_slingshots as i32,
         exact,
     });
-    let chunk = if dt <= 0.1 { 4 } else { 24 };
-    global_pool().par_map(angles.len(), chunk, ctx, |ctx, i| {
+    let pool = global_pool();
+    let chunk = pool.balanced_chunk_size(angles.len(), if dt <= 0.1 { 4 } else { 24 });
+    pool.par_map(angles.len(), chunk, ctx, |ctx, i| {
         eval_hidden_single(
             ctx.ox,
             ctx.oy,
@@ -1860,7 +1870,9 @@ pub fn eval_hidden_multi_dt004_par(
         min_slingshots: min_slingshots as i32,
         exact: true,
     });
-    global_pool().par_map(angles.len(), 4, ctx, |ctx, i| {
+    let pool = global_pool();
+    let chunk = pool.balanced_chunk_size(angles.len(), 4);
+    pool.par_map(angles.len(), chunk, ctx, |ctx, i| {
         let sp = ctx.speeds.as_ref().unwrap()[i];
         let ms = ctx.max_steps_arr.as_ref().unwrap()[i];
         let mef = vec![ms as f64 * 0.04 + 10.0; ctx.enemies.len()];
