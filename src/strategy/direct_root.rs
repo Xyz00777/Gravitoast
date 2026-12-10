@@ -4,12 +4,15 @@ use super::{eval_hidden_batch_par, AimContext, HiddenGrid, Point, ShotPlan};
 use crate::protocol::{angle_delta_deg, wire_angle_4dp, PLAYER_RADIUS};
 use crate::thread_pool::global_pool;
 
+#[path = "direct_root/midgame.rs"]
+mod midgame;
+
 #[path = "direct_root/root.rs"]
 mod root;
 use root::signed_miss_root;
 
-const MIDGAME_SPEED_LIMIT: usize = 3;
-const MIDGAME_TARGET_LIMIT: usize = 4;
+const MIDGAME_SPEED_LIMIT: usize = 6;
+const MIDGAME_TARGET_LIMIT: usize = 8;
 const MIDGAME_MIN_CONFIDENCE: f64 = 0.45;
 
 pub(super) struct Search<'a> {
@@ -26,16 +29,6 @@ pub(super) struct Search<'a> {
 impl Search<'_> {
     pub fn run(self) -> Option<ShotPlan> {
         self.run_with_limits(usize::MAX, usize::MAX, 0.30, false, true)
-    }
-
-    pub fn run_midgame(self) -> Option<ShotPlan> {
-        self.run_with_limits(
-            MIDGAME_SPEED_LIMIT,
-            MIDGAME_TARGET_LIMIT,
-            MIDGAME_MIN_CONFIDENCE,
-            true,
-            true,
-        )
     }
 
     fn run_with_limits(
@@ -59,18 +52,7 @@ impl Search<'_> {
         }
         target_indices.truncate(target_limit);
         let pool = global_pool();
-        let context = Arc::new(ParallelPairContext {
-            origin: self.context.origin,
-            enemies: enemy_coords,
-            planets: self.planets.to_vec(),
-            grid: self.grid,
-            obstacles: self.obstacle_data.to_vec(),
-            crashed_angles: self.crashed_angles.to_vec(),
-            clean_miss: self.clean_miss,
-            clean_flight: self.clean_flight,
-            minimum_confidence,
-            targets: target_indices,
-        });
+        let context = Arc::new(self.pair_context(enemy_coords, target_indices, minimum_confidence));
         for &speed in self.speeds.iter().take(speed_limit) {
             let results = if allow_parallel_pairs {
                 pool.par_map(context.targets.len(), 1, Arc::clone(&context), move |ctx, index| {
@@ -96,6 +78,26 @@ impl Search<'_> {
             }
         }
         None
+    }
+
+    fn pair_context(
+        &self,
+        enemies: Vec<(f64, f64)>,
+        targets: Vec<usize>,
+        minimum_confidence: f64,
+    ) -> ParallelPairContext {
+        ParallelPairContext {
+            origin: self.context.origin,
+            enemies,
+            planets: self.planets.to_vec(),
+            grid: Arc::clone(&self.grid),
+            obstacles: self.obstacle_data.to_vec(),
+            crashed_angles: self.crashed_angles.to_vec(),
+            clean_miss: self.clean_miss,
+            clean_flight: self.clean_flight,
+            minimum_confidence,
+            targets,
+        }
     }
 }
 

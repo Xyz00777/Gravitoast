@@ -194,6 +194,34 @@ fn midgame_direct_root_is_on_for_partial_learning_and_hidden_unconstrained_mode(
 }
 
 #[test]
+fn midgame_retains_each_target_and_considers_a_better_later_speed() {
+    let fixture = SearchFixture::new();
+    let mut gravity = GravityField::new();
+    let field: Vec<_> = (0..20)
+        .map(|index| Planet::new(1_000.0 + f64::from(index) * 30.0, 800.0, 5.0, 0.0))
+        .collect();
+    gravity.seed_known_planets(&field);
+    let (planets, grid) = sync_hidden_grid_with_mode(&mut gravity, HiddenGridMode::Fixed);
+    let search = Search {
+        context: &fixture.context,
+        planets: &planets,
+        grid,
+        obstacle_data: &[],
+        crashed_angles: &[],
+        speeds: &[15.0, 20.0],
+        clean_miss: 1.2,
+        clean_flight: 45.0,
+    };
+
+    let winners = search.run_midgame(&std::collections::HashSet::new());
+
+    assert_eq!(winners.len(), 2);
+    assert_eq!(winners[0].target, fixture.context.enemies[0]);
+    assert_eq!(winners[1].target, fixture.context.enemies[1]);
+    assert!(winners.iter().all(|plan| plan.speed == 20.0));
+}
+
+#[test]
 fn midgame_search_has_fixed_candidate_and_confidence_caps() {
     // Given the bounded mid-game solver settings
     let limits = (
@@ -203,7 +231,7 @@ fn midgame_search_has_fixed_candidate_and_confidence_caps() {
     );
 
     // When the solver budget is inspected
-    let within_budget = limits.0 <= 3 && limits.1 <= 4 && limits.2 >= 0.45;
+    let within_budget = limits.0 == 6 && limits.1 == 8 && limits.2 >= 0.45;
 
     // Then work remains bounded and low-confidence shots are excluded
     assert!(within_budget);

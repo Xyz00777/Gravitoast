@@ -4739,7 +4739,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                 logger.log(&format!(
                                     "hidden accuracy shortlist: collected={} validated={} result={}",
                                     alternate_plans.len(),
-                                    alternate_plans.len().min(4),
+                                    alternate_plans.len().min(crate::hidden_wire::MAX_WIRE_ALTERNATES),
                                     choice.reason.as_str()
                                 ));
                             }

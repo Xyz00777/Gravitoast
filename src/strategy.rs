@@ -3179,6 +3179,7 @@ pub fn choose_hidden_shot(
         recent_trajectories,
         alternate_plans,
         false,
+        None,
     )
 }
 
@@ -3194,6 +3195,7 @@ fn choose_hidden_shot_impl(
     recent_trajectories: &[(f64, f64, f64, f64)],
     mut alternate_plans: Option<&mut Vec<ShotPlan>>,
     fast_multishot: bool,
+    direct_followups: Option<&mut Vec<ShotPlan>>,
 ) -> Option<ShotPlan> {
     let collect_alternates = alternate_plans.is_some() && !fast_multishot;
     if let Some(ref mut alts) = alternate_plans {
@@ -3411,7 +3413,6 @@ fn choose_hidden_shot_impl(
             .iter()
             .copied()
             .filter(|&speed| speed >= 10.0 && speed <= energy)
-            .take(3)
             .collect();
         if !midgame_speeds.is_empty() {
             let (planets, grid) = sync_hidden_grid(gravity);
@@ -3439,7 +3440,14 @@ fn choose_hidden_shot_impl(
                 clean_miss: 1.2,
                 clean_flight: 45.0,
             };
-            if let Some(plan) = midgame_request.run_midgame() {
+            let mut candidates = midgame_request.run_midgame(exhausted_targets).into_iter();
+            if let Some(plan) = candidates.next() {
+                if let Some(alternates) = alternate_plans.as_deref_mut() {
+                    alternates.extend(candidates.as_slice().iter().cloned());
+                }
+                if let Some(followups) = direct_followups {
+                    followups.extend(candidates);
+                }
                 return Some(plan);
             }
         }
@@ -6417,6 +6425,7 @@ pub fn choose_hidden_multishot(
         } else {
             None
         };
+        let mut direct_followups = Vec::new();
         let candidate = choose_hidden_shot_impl(
             &plan_context,
             gravity,
@@ -6428,6 +6437,7 @@ pub fn choose_hidden_multishot(
             recent_trajectories,
             alternate,
             !plans.is_empty(),
+            Some(&mut direct_followups),
         );
         let Some(plan) = candidate else {
             break;
@@ -6443,6 +6453,20 @@ pub fn choose_hidden_multishot(
         remaining_energy -= plan.speed;
         shot_number += 1;
         plans.push(plan);
+        if !direct_followups.is_empty() {
+            for followup in direct_followups {
+                if plans.len() == cap {
+                    break;
+                }
+                if followup.speed <= remaining_energy
+                    && remove_multishot_target(followup.target, &mut rem_enemies, &mut rem_weights).is_some()
+                {
+                    remaining_energy -= followup.speed;
+                    plans.push(followup);
+                }
+            }
+            break;
+        }
     }
     plans
 }

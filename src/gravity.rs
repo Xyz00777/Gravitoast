@@ -15,6 +15,8 @@ use crate::trajectory_fit::{
 };
 
 mod discovery;
+mod joint_fit_window;
+use joint_fit_window::{FIT_ITERATIONS, FREE_POINT_RADIUS, POSITION_STEP_LIMIT, SAMPLE_RADIUS};
 
 pub const CELL_SIZE: f64 = 100.0;
 pub const VOTE_BIN_SIZE: f64 = 60.0;
@@ -1512,12 +1514,14 @@ impl GravityField {
         }
         let mut other_ax = vec![0.0; n_samples];
         let mut other_ay = vec![0.0; n_samples];
+        let mut window = joint_fit_window::JointFitWindow::default();
 
         for _sweep in 0..3 {
             for p in 0..n_planets {
                 let mut cx = px[p];
                 let mut cy = py[p];
                 let mut r = pr[p];
+                window.refresh(Point::new(cx, cy), &raw_samples, &free_pts);
                 let m = r * r * r * 0.1;
                 let r2 = r * r;
                 for (s, &(sx, sy, _, _)) in raw_samples.iter().enumerate() {
@@ -1539,26 +1543,28 @@ impl GravityField {
                     &py,
                     &pr,
                     &raw_samples,
+                    &window.samples,
                     &other_ax,
                     &other_ay,
                     &contacts[c_start..c_end],
                     &pre_pts[c_start..c_end],
-                    &free_pts,
+                    &window.free_points,
                     exclusions,
                 );
                 if cur_obj >= 1e29 {
                     continue;
                 }
-                for _iter in 0..3 {
+                for _iter in 0..FIT_ITERATIONS {
                     let mut h = [0.0f64; 9];
                     let mut g = [0.0f64; 3];
                     let m_cur = r * r * r * 0.1;
                     let r_min_sq = (r - 0.5).powi(2);
-                    let g_cnt = raw_samples
+                    let g_cnt = window.samples
                         .iter()
-                        .filter(|&&(sx, sy, _, _)| {
+                        .filter(|&&s| {
+                            let (sx, sy, _, _) = raw_samples[s];
                             let d2 = (cx - sx).powi(2) + (cy - sy).powi(2);
-                            d2 <= 210.0 * 210.0 && d2 >= r_min_sq
+                            d2 <= SAMPLE_RADIUS * SAMPLE_RADIUS && d2 >= r_min_sq
                         })
                         .count();
                     let gw = if g_cnt > 0 {
@@ -1566,11 +1572,12 @@ impl GravityField {
                     } else {
                         0.0
                     };
-                    for (s, &(sx, sy, sax, say)) in raw_samples.iter().enumerate() {
+                    for &s in &window.samples {
+                        let (sx, sy, sax, say) = raw_samples[s];
                         let dx = cx - sx;
                         let dy = cy - sy;
                         let d2 = dx * dx + dy * dy;
-                        if d2 > 210.0 * 210.0 || d2 < r_min_sq {
+                        if d2 > SAMPLE_RADIUS * SAMPLE_RADIUS || d2 < r_min_sq {
                             continue;
                         }
                         let d = d2.sqrt();
@@ -1630,8 +1637,8 @@ impl GravityField {
                         None => break,
                     };
                     let step_pos = delta[0].hypot(delta[1]);
-                    if step_pos > 4.0 {
-                        let sc = 4.0 / step_pos;
+                    if step_pos > POSITION_STEP_LIMIT {
+                        let sc = POSITION_STEP_LIMIT / step_pos;
                         delta[0] *= sc;
                         delta[1] *= sc;
                     }
@@ -1650,11 +1657,12 @@ impl GravityField {
                             &py,
                             &pr,
                             &raw_samples,
+                            &window.samples,
                             &other_ax,
                             &other_ay,
                             &contacts[c_start..c_end],
                             &pre_pts[c_start..c_end],
-                            &free_pts,
+                            &window.free_points,
                             exclusions,
                         );
                         if nobj + 1e-5 < cur_obj {
@@ -3472,6 +3480,7 @@ fn eval_planet_obj(
     py: &[f64],
     pr: &[f64],
     samples: &[(f64, f64, f64, f64)],
+    sample_indices: &[usize],
     other_ax: &[f64],
     other_ay: &[f64],
     contacts: &[(f64, f64)],
@@ -3525,11 +3534,11 @@ fn eval_planet_obj(
     let mut min_free_sq = (r + 1.0).powi(2);
     for &(fx, fy) in free_pts {
         let dx = fx - cx;
-        if dx.abs() > 42.0 {
+        if dx.abs() > FREE_POINT_RADIUS {
             continue;
         }
         let dy = fy - cy;
-        if dy.abs() > 42.0 {
+        if dy.abs() > FREE_POINT_RADIUS {
             continue;
         }
         let d2 = dx * dx + dy * dy;
@@ -3545,11 +3554,12 @@ fn eval_planet_obj(
     }
     let mut g_sum = 0.0;
     let mut g_cnt = 0usize;
-    for (s, &(sx, sy, sax, say)) in samples.iter().enumerate() {
+    for &s in sample_indices {
+        let (sx, sy, sax, say) = samples[s];
         let dx = cx - sx;
         let dy = cy - sy;
         let d2 = dx * dx + dy * dy;
-        if d2 > 210.0 * 210.0 {
+        if d2 > SAMPLE_RADIUS * SAMPLE_RADIUS {
             continue;
         }
         if d2 < r_in_sq {

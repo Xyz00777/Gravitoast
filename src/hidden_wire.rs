@@ -17,6 +17,7 @@ use crate::strategy::{
 pub const WIRE_DT: f64 = 0.04;
 pub const ORDINARY_HORIZON_FRAMES: usize = 1998;
 pub const CONSTRAINED_HORIZON_FRAMES: usize = 1998;
+pub(crate) const MAX_WIRE_ALTERNATES: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireChoiceReason {
@@ -536,7 +537,7 @@ pub fn validate_hidden_wire_plan(
 
     let mut evaluations: Vec<WireEvaluation> = unique_keys.iter().map(|k| outcomes[k]).collect();
     if !original_result.hit() && !corrected_result.hit() && !alternate_plans.is_empty() {
-        let slice_len = alternate_plans.len().min(4);
+        let slice_len = alternate_plans.len().min(MAX_WIRE_ALTERNATES);
         let alt_evals = evaluate_plan_batch(&alternate_plans[..slice_len], context, cap_frames);
         let mut found_alt = false;
         for (alternate, evaluation) in alternate_plans[..slice_len].iter().zip(alt_evals.into_iter()) {
