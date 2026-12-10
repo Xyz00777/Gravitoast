@@ -169,7 +169,10 @@ impl ShotRecord {
                     None => JsonValue::Null,
                 },
             ),
-            ("path_points".to_string(), JsonValue::Int(self.path_points as i64)),
+            (
+                "path_points".to_string(),
+                JsonValue::Int(self.path_points as i64),
+            ),
             (
                 "actual_hit_target_ids".to_string(),
                 JsonValue::Array(
@@ -179,7 +182,10 @@ impl ShotRecord {
                         .collect(),
                 ),
             ),
-            ("opponent_hit".to_string(), JsonValue::Bool(self.opponent_hit)),
+            (
+                "opponent_hit".to_string(),
+                JsonValue::Bool(self.opponent_hit),
+            ),
             ("self_hit".to_string(), JsonValue::Bool(self.self_hit)),
             (
                 "hit_prefix_length".to_string(),
@@ -222,7 +228,10 @@ impl ShotRecord {
                     None => JsonValue::Null,
                 },
             ),
-            ("score_awards".to_string(), JsonValue::Int(self.score_awards as i64)),
+            (
+                "score_awards".to_string(),
+                JsonValue::Int(self.score_awards as i64),
+            ),
         ])
     }
 }
@@ -262,7 +271,10 @@ impl TerminalCounts {
             ("player".to_string(), JsonValue::Int(self.player as i64)),
             ("planet".to_string(), JsonValue::Int(self.planet as i64)),
             ("bounds".to_string(), JsonValue::Int(self.bounds as i64)),
-            ("trace_cap".to_string(), JsonValue::Int(self.trace_cap as i64)),
+            (
+                "trace_cap".to_string(),
+                JsonValue::Int(self.trace_cap as i64),
+            ),
         ])
     }
 }
@@ -346,9 +358,7 @@ fn parse_finite(value: &str, field: &str) -> Result<f64, TrialError> {
         .parse::<f64>()
         .map_err(|_| TrialError::ShotArtifactError(format!("invalid number {field}: {value}")))?;
     if !parsed.is_finite() {
-        return Err(TrialError::ShotArtifactError(format!(
-            "non-finite {field}"
-        )));
+        return Err(TrialError::ShotArtifactError(format!("non-finite {field}")));
     }
     Ok(parsed)
 }
@@ -388,12 +398,24 @@ pub fn normalize_shot_events(
         match score.kind {
             ScoreKind::Primary => {
                 *primary_score_keys
-                    .entry((score.shot_id, score.tick, score.round_id, score.shooter, score.victim))
+                    .entry((
+                        score.shot_id,
+                        score.tick,
+                        score.round_id,
+                        score.shooter,
+                        score.victim,
+                    ))
                     .or_default() += 1;
             }
             ScoreKind::Debris => {
                 *debris_score_keys
-                    .entry((score.debris_id, score.tick, score.round_id, score.shooter, score.victim))
+                    .entry((
+                        score.debris_id,
+                        score.tick,
+                        score.round_id,
+                        score.shooter,
+                        score.victim,
+                    ))
                     .or_default() += 1;
             }
         }
@@ -511,7 +533,11 @@ pub fn normalize_shot_events(
         let status = if terminal.is_some() {
             "resolved".to_string()
         } else {
-            censored.get(&sid).copied().unwrap_or("unresolved").to_string()
+            censored
+                .get(&sid)
+                .copied()
+                .unwrap_or("unresolved")
+                .to_string()
         };
         let opponent_hit = !opponent_targets.is_empty();
         let self_hit = shot_hits.iter().any(|h| h.self_hit);
@@ -748,7 +774,8 @@ pub fn parse_shot_events(
                         let launch = launches.get(&raw_shot_id);
                         if raw_shot_id == 0
                             || raw_debris_id != 0
-                            || launch.is_none_or(|l| l.player != shooter || l.round_id != score_round)
+                            || launch
+                                .is_none_or(|l| l.player != shooter || l.round_id != score_round)
                             || shooter == victim
                         {
                             return Err(TrialError::ShotArtifactError(
@@ -823,9 +850,7 @@ pub fn parse_shot_events(
                         "non-primary launch must not enter shot artifacts".to_string(),
                     ));
                 }
-                if !(0.0..=50.0).contains(&launch.speed)
-                    || !(0.0..360.0).contains(&launch.angle)
-                {
+                if !(0.0..=50.0).contains(&launch.speed) || !(0.0..360.0).contains(&launch.angle) {
                     return Err(TrialError::ShotArtifactError(
                         "launch angle or speed outside bounds".to_string(),
                     ));
@@ -870,8 +895,10 @@ pub fn parse_shot_events(
                         "terminal before launch or duplicate terminal".to_string(),
                     ));
                 }
-                if !matches!(term.reason.as_str(), "player" | "planet" | "bounds" | "trace_cap")
-                    || !(2..=2000).contains(&term.path_points)
+                if !matches!(
+                    term.reason.as_str(),
+                    "player" | "planet" | "bounds" | "trace_cap"
+                ) || !(2..=2000).contains(&term.path_points)
                 {
                     return Err(TrialError::ShotArtifactError(
                         "invalid terminal reason or path length".to_string(),
@@ -998,7 +1025,10 @@ pub fn parse_shot_events(
     normalize_shot_events(&raw, trace_enabled)
 }
 
-pub fn parse_planet_events(output: &str, trace_enabled: bool) -> Result<Vec<PlanetRecord>, TrialError> {
+pub fn parse_planet_events(
+    output: &str,
+    trace_enabled: bool,
+) -> Result<Vec<PlanetRecord>, TrialError> {
     let mut planets = Vec::new();
     let mut current_round = 0u64;
     for line in output.lines() {
@@ -1381,16 +1411,12 @@ fn parse_planet_snapshots(output: &str) -> Vec<PlanetSnapshot> {
     for line in output.lines() {
         if let Some((_, after_marker)) = line.split_once("server announced round ") {
             server_round_seen = true;
-            if let Some(round) = after_marker
-                .split_whitespace()
-                .next()
-                .and_then(|value| {
-                    value
-                        .trim_end_matches(|ch: char| !ch.is_ascii_digit())
-                        .parse::<u32>()
-                        .ok()
-                })
-            {
+            if let Some(round) = after_marker.split_whitespace().next().and_then(|value| {
+                value
+                    .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+                    .parse::<u32>()
+                    .ok()
+            }) {
                 active_round = Some(active_round.map_or(round, |active: u32| active.max(round)));
             }
         } else if !server_round_seen
@@ -1452,7 +1478,11 @@ fn intent_matches_record(record: &ShotRecord, intent: &LaunchIntent) -> bool {
         && angle_delta_deg(record.angle, ang).abs() <= 1e-4
 }
 
-pub fn accuracy_for_player(records: &[ShotRecord], output: &str, player_name: &str) -> ShotAccuracy {
+pub fn accuracy_for_player(
+    records: &[ShotRecord],
+    output: &str,
+    player_name: &str,
+) -> ShotAccuracy {
     let mut intents = parse_launch_intents(output);
     let mut planned = 0usize;
     let mut resolved = 0usize;
@@ -1517,8 +1547,9 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), TrialError> {
         if file_type.is_dir() {
             copy_dir_filtered(&src_path, &dst_path)?;
         } else if file_type.is_file() {
-            fs::copy(&src_path, &dst_path)
-                .map_err(|e| TrialError::ProcessError(format!("copy {}: {e}", src_path.display())))?;
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                TrialError::ProcessError(format!("copy {}: {e}", src_path.display()))
+            })?;
         }
     }
     Ok(())
@@ -1555,11 +1586,15 @@ pub fn prepare_test_server(
         || code.matches(planet_line).count() != 1
     {
         return Err(TrialError::AnchorError(
-            "upstream simulation.c did not match the expected test instrumentation points".to_string(),
+            "upstream simulation.c did not match the expected test instrumentation points"
+                .to_string(),
         ));
     }
     code = code.replace(score_line, score_probe);
-    code = code.replace(bonus_line, &format!("p->extrapoints = p->framesalive/{bonus_frames};"));
+    code = code.replace(
+        bonus_line,
+        &format!("p->extrapoints = p->framesalive/{bonus_frames};"),
+    );
     code = code.replace(
         planet_line,
         &format!(
@@ -1741,7 +1776,9 @@ static void bottest_record_terminal(SimShot* s, const char* reason)
         "BOTTEST_SCORE",
         "BOTTEST_ROUND",
     ];
-    if telemetry_anchors.iter().any(|a| code.matches(a).count() != 1)
+    if telemetry_anchors
+        .iter()
+        .any(|a| code.matches(a).count() != 1)
         || updated_header.matches("bottest_terminal_tick").count() != 1
     {
         return Err(TrialError::AnchorError(
@@ -1777,7 +1814,10 @@ static void bottest_record_terminal(SimShot* s, const char* reason)
     }
     fs::write(
         &net_path,
-        net_code.replace(r#"#define PORT "3490""#, r#"#define PORT getenv("BOTTEST_PORT")"#),
+        net_code.replace(
+            r#"#define PORT "3490""#,
+            r#"#define PORT getenv("BOTTEST_PORT")"#,
+        ),
     )
     .map_err(|e| TrialError::ProcessError(format!("write network.c: {e}")))?;
 
@@ -1917,7 +1957,9 @@ fn monitor(children: &mut [&mut LoggedProcess], duration: f64) -> Vec<String> {
             return exited;
         }
         if Instant::now() >= next_progress {
-            let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64();
             let confirmed: usize = children
                 .iter()
                 .map(|c| c.text().matches("shot accepted:").count())
@@ -1929,7 +1971,8 @@ fn monitor(children: &mut [&mut LoggedProcess], duration: f64) -> Vec<String> {
             let _ = std::io::stdout().flush();
             next_progress = Instant::now() + Duration::from_secs(10);
         }
-        let step = Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now()));
+        let step =
+            Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now()));
         if !step.is_zero() {
             thread::sleep(step);
         }
@@ -2004,6 +2047,8 @@ pub struct BotOutcome {
     pub intended_hit_rate: Option<f64>,
     pub kills_per_shot: Option<f64>,
     pub kills_per_minute: f64,
+    pub energy_spent: f64,
+    pub energy_per_kill: Option<f64>,
     pub mean_planning_ms: Option<f64>,
     pub max_planning_ms: Option<f64>,
     pub mean_total_aim_ms: Option<f64>,
@@ -2057,15 +2102,26 @@ impl BotOutcome {
                 "other_opponent_hits".to_string(),
                 JsonValue::Int(self.other_opponent_hits as i64),
             ),
-            ("intended_hit_rate".to_string(), opt_f(self.intended_hit_rate)),
+            (
+                "intended_hit_rate".to_string(),
+                opt_f(self.intended_hit_rate),
+            ),
             ("kills_per_shot".to_string(), opt_f(self.kills_per_shot)),
             (
                 "kills_per_minute".to_string(),
                 JsonValue::Float(self.kills_per_minute),
             ),
+            (
+                "energy_spent".to_string(),
+                JsonValue::Float(self.energy_spent),
+            ),
+            ("energy_per_kill".to_string(), opt_f(self.energy_per_kill)),
             ("mean_planning_ms".to_string(), opt_f(self.mean_planning_ms)),
             ("max_planning_ms".to_string(), opt_f(self.max_planning_ms)),
-            ("mean_total_aim_ms".to_string(), opt_f(self.mean_total_aim_ms)),
+            (
+                "mean_total_aim_ms".to_string(),
+                opt_f(self.mean_total_aim_ms),
+            ),
             ("max_total_aim_ms".to_string(), opt_f(self.max_total_aim_ms)),
         ])
     }
@@ -2102,7 +2158,10 @@ impl TrialPlanetAccuracy {
                 JsonValue::Int(self.bots_evaluated as i64),
             ),
             ("round_id".to_string(), JsonValue::Int(self.round_id as i64)),
-            ("mean_matched".to_string(), JsonValue::Float(self.mean_matched)),
+            (
+                "mean_matched".to_string(),
+                JsonValue::Float(self.mean_matched),
+            ),
             (
                 "true_planets".to_string(),
                 JsonValue::Int(self.true_planets as i64),
@@ -2111,8 +2170,14 @@ impl TrialPlanetAccuracy {
                 "mean_false_positives".to_string(),
                 JsonValue::Float(self.mean_false_positives),
             ),
-            ("mean_pos_err".to_string(), JsonValue::Float(self.mean_pos_err)),
-            ("max_pos_err".to_string(), JsonValue::Float(self.max_pos_err)),
+            (
+                "mean_pos_err".to_string(),
+                JsonValue::Float(self.mean_pos_err),
+            ),
+            (
+                "max_pos_err".to_string(),
+                JsonValue::Float(self.max_pos_err),
+            ),
             (
                 "mean_radius_err".to_string(),
                 JsonValue::Float(self.mean_radius_err),
@@ -2184,9 +2249,15 @@ impl TrialOutcome {
                     .map(JsonValue::Float)
                     .unwrap_or(JsonValue::Null),
             ),
-            ("terminal_counts".to_string(), shots.terminal_counts.to_json()),
+            (
+                "terminal_counts".to_string(),
+                shots.terminal_counts.to_json(),
+            ),
             ("status_counts".to_string(), shots.status_counts.to_json()),
-            ("score_rows".to_string(), JsonValue::Int(shots.score_rows as i64)),
+            (
+                "score_rows".to_string(),
+                JsonValue::Int(shots.score_rows as i64),
+            ),
             (
                 "primary_score_rows".to_string(),
                 JsonValue::Int(shots.primary_score_rows as i64),
@@ -2234,6 +2305,27 @@ fn parse_aim_speed_angles(output: &str) -> (Vec<f64>, Vec<f64>) {
     (speeds, angles)
 }
 
+fn accepted_shot_energy(output: &str) -> f64 {
+    output
+        .lines()
+        .filter(|line| line.starts_with("shot accepted:"))
+        .filter_map(|line| extract_key_f64(line, "speed="))
+        .filter(|speed| speed.is_finite() && *speed > 0.0)
+        .sum()
+}
+
+fn energy_per_kill(energy_spent: f64, kills: i64) -> Option<f64> {
+    if kills > 0 {
+        Some(energy_spent / kills as f64)
+    } else {
+        None
+    }
+}
+
+fn kills_per_minute(kills: i64, duration_seconds: f64) -> f64 {
+    kills as f64 * 60.0 / duration_seconds
+}
+
 fn parse_learning_progress(output: &str) -> Option<(usize, usize)> {
     let mut last = None;
     for line in output.lines() {
@@ -2242,8 +2334,7 @@ fn parse_learning_progress(output: &str) -> Option<(usize, usize)> {
         };
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.len() >= 8 {
-            if let (Ok(paths), Ok(regions)) =
-                (parts[0].parse::<usize>(), parts[6].parse::<usize>())
+            if let (Ok(paths), Ok(regions)) = (parts[0].parse::<usize>(), parts[6].parse::<usize>())
             {
                 last = Some((paths, regions));
             }
@@ -2383,8 +2474,7 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         if config.active_bot_count.is_some_and(|n| index >= n) {
             bot_args.push("--dummy".to_string());
         }
-        if !config.active_bot_count.is_some_and(|n| index >= n) {
-        }
+        if !config.active_bot_count.is_some_and(|n| index >= n) {}
         if config.variant == Variant::Hidden
             && config.compare_real_planets
             && !config.active_bot_count.is_some_and(|n| index >= n)
@@ -2432,9 +2522,7 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         let latest_snapshots: Vec<(Option<u32>, Vec<(f64, f64, f64, f64)>)> = outputs
             .iter()
             .enumerate()
-            .filter(|(index, _)| {
-                !config.active_bot_count.is_some_and(|count| *index >= count)
-            })
+            .filter(|(index, _)| !config.active_bot_count.is_some_and(|count| *index >= count))
             .filter_map(|(_, (_, output))| {
                 parse_planet_snapshots(output)
                     .pop()
@@ -2522,6 +2610,7 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         let accuracy = accuracy_for_player(&shots, &output, &name);
         let (speeds, angles) = parse_aim_speed_angles(&output);
         let accepted_shots = output.matches("shot accepted:").count();
+        let energy_spent = accepted_shot_energy(&output);
         let planning_ms: Vec<f64> = output
             .lines()
             .filter_map(|l| extract_key_f64(l, "planning_ms="))
@@ -2564,10 +2653,26 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
             kills: score.kills,
             deaths: score.deaths,
             aims: output.matches("aiming with").count(),
-            speed_min: if speed_min.is_finite() { speed_min } else { 0.0 },
-            speed_max: if speed_max.is_finite() { speed_max } else { 0.0 },
-            angle_min: if angle_min.is_finite() { angle_min } else { 0.0 },
-            angle_max: if angle_max.is_finite() { angle_max } else { 0.0 },
+            speed_min: if speed_min.is_finite() {
+                speed_min
+            } else {
+                0.0
+            },
+            speed_max: if speed_max.is_finite() {
+                speed_max
+            } else {
+                0.0
+            },
+            angle_min: if angle_min.is_finite() {
+                angle_min
+            } else {
+                0.0
+            },
+            angle_max: if angle_max.is_finite() {
+                angle_max
+            } else {
+                0.0
+            },
             paths,
             planet_regions,
             failures,
@@ -2584,7 +2689,9 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
             } else {
                 None
             },
-            kills_per_minute: score.kills as f64 * 60.0 / config.duration,
+            kills_per_minute: kills_per_minute(score.kills, config.duration),
+            energy_spent,
+            energy_per_kill: energy_per_kill(energy_spent, score.kills),
             mean_planning_ms: mean(&planning_ms),
             max_planning_ms: max_v(&planning_ms),
             mean_total_aim_ms: mean(&total_aim_ms),
@@ -2688,7 +2795,12 @@ pub fn run_bot_trials_cli() -> i32 {
             }
             "--bots" => {
                 i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                let Ok(v) = args
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .parse::<usize>()
+                else {
                     eprintln!("error: --bots requires an integer");
                     return 2;
                 };
@@ -2700,7 +2812,12 @@ pub fn run_bot_trials_cli() -> i32 {
             }
             "--active-bots" => {
                 i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                let Ok(v) = args
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .parse::<usize>()
+                else {
                     eprintln!("error: --active-bots requires an integer");
                     return 2;
                 };
@@ -2716,7 +2833,12 @@ pub fn run_bot_trials_cli() -> i32 {
             }
             "--round-time" => {
                 i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                let Ok(v) = args
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .parse::<usize>()
+                else {
                     eprintln!("error: --round-time requires an integer");
                     return 2;
                 };
@@ -2740,7 +2862,12 @@ pub fn run_bot_trials_cli() -> i32 {
             }
             "--throttle-ms" => {
                 i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                let Ok(v) = args
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .parse::<usize>()
+                else {
                     eprintln!("error: --throttle-ms requires an integer");
                     return 2;
                 };
@@ -2748,7 +2875,12 @@ pub fn run_bot_trials_cli() -> i32 {
             }
             "--bonus-frames" => {
                 i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                let Ok(v) = args
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .parse::<usize>()
+                else {
                     eprintln!("error: --bonus-frames requires an integer");
                     return 2;
                 };
@@ -2764,7 +2896,12 @@ pub fn run_bot_trials_cli() -> i32 {
             }
             "--min-slingshots" | "--slingshots" => {
                 i += 1;
-                let Ok(v) = args.get(i).map(String::as_str).unwrap_or("").parse::<usize>() else {
+                let Ok(v) = args
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .parse::<usize>()
+                else {
                     eprintln!("error: --min-slingshots requires an integer");
                     return 2;
                 };
@@ -2826,17 +2963,24 @@ pub fn run_bot_trials_cli() -> i32 {
     let resolved_bot = if let Some(custom) = bot_script {
         fs::canonicalize(&custom).unwrap_or(custom)
     } else {
-        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("target/release/newtonwars_bot"));
+        let exe =
+            env::current_exe().unwrap_or_else(|_| PathBuf::from("target/release/newtonwars_bot"));
         exe.with_file_name("newtonwars_bot")
     };
     if !resolved_bot.is_file() {
-        eprintln!("error: bot binary does not exist: {}", resolved_bot.display());
+        eprintln!(
+            "error: bot binary does not exist: {}",
+            resolved_bot.display()
+        );
         return 2;
     }
 
     let output_directory = output_dir.unwrap_or_else(default_timestamp_dir);
     if output_directory.exists() {
-        eprintln!("error: output directory already exists: {}", output_directory.display());
+        eprintln!(
+            "error: output directory already exists: {}",
+            output_directory.display()
+        );
         return 2;
     }
     if let Err(e) = fs::create_dir_all(&output_directory) {
@@ -2905,14 +3049,17 @@ pub fn run_bot_trials_cli() -> i32 {
             result.bots.len(),
             result.planet_layouts
         );
-        println!("  bot             points  kills deaths shots  intended/resolved rate  aims  errors resets");
+        println!("  bot             points  kills deaths shots  intended/resolved rate     k/m  e/kill  aims errors resets");
         for bot in &result.bots {
             let intended_rate = match bot.intended_hit_rate {
                 None => "-".to_string(),
                 Some(r) => format!("{:.1}%", r * 100.0),
             };
+            let energy_per_kill = bot
+                .energy_per_kill
+                .map_or_else(|| "-".to_string(), |value| format!("{value:.1}"));
             println!(
-                "  {:<15} {:>6} {:>6} {:>6} {:>5} {:>3}/{:<3} {:>8} {:>5} {:>7} {:>6}",
+                "  {:<15} {:>6} {:>6} {:>6} {:>5} {:>3}/{:<3} {:>8} {:>7.1} {:>7} {:>5} {:>6} {:>6}",
                 bot.name,
                 bot.points,
                 bot.kills,
@@ -2921,6 +3068,8 @@ pub fn run_bot_trials_cli() -> i32 {
                 bot.intended_hits,
                 bot.resolved_target_shots,
                 intended_rate,
+                bot.kills_per_minute,
+                energy_per_kill,
                 bot.aims,
                 bot.failures,
                 bot.resets
@@ -2978,8 +3127,14 @@ pub fn run_bot_trials_cli() -> i32 {
         ("round_time".to_string(), JsonValue::Int(round_time as i64)),
         ("rate".to_string(), JsonValue::Float(rate)),
         ("energy_limit".to_string(), JsonValue::Float(energy_limit)),
-        ("throttle_ms".to_string(), JsonValue::Int(throttle_ms as i64)),
-        ("bonus_frames".to_string(), JsonValue::Int(bonus_frames as i64)),
+        (
+            "throttle_ms".to_string(),
+            JsonValue::Int(throttle_ms as i64),
+        ),
+        (
+            "bonus_frames".to_string(),
+            JsonValue::Int(bonus_frames as i64),
+        ),
         (
             "bot_script".to_string(),
             JsonValue::Str(resolved_bot.to_string_lossy().into_owned()),
@@ -2993,7 +3148,11 @@ pub fn run_bot_trials_cli() -> i32 {
         return 1;
     }
     println!("Saved logs and report: {}", output_directory.display());
-    if failed { 1 } else { 0 }
+    if failed {
+        1
+    } else {
+        0
+    }
 }
 
 // ---------- Handout Comparison Matrix Runner ----------
@@ -3072,7 +3231,10 @@ pub fn run_handout_comparison_cli() -> i32 {
     };
     let abs_server = fs::canonicalize(&server).unwrap_or(server);
     if !abs_server.is_dir() {
-        eprintln!("error: server source directory does not exist: {}", abs_server.display());
+        eprintln!(
+            "error: server source directory does not exist: {}",
+            abs_server.display()
+        );
         return 2;
     }
     if let Err(e) = fs::create_dir_all(&root) {
@@ -3080,26 +3242,92 @@ pub fn run_handout_comparison_cli() -> i32 {
         return 2;
     }
     let abs_root = fs::canonicalize(&root).unwrap_or(root);
-    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("target/release/run_handout_comparison"));
+    let exe = env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("target/release/run_handout_comparison"));
     let runner_bin = exe.with_file_name("run_bot_trials");
     let trial_bot_bin = exe.with_file_name("handout_trial_bot");
 
     let specs = [
-        (AlgorithmMode::Current, ScorecardConfig::Visible, "informed", 0usize),
+        (
+            AlgorithmMode::Current,
+            ScorecardConfig::Visible,
+            "informed",
+            0usize,
+        ),
         (AlgorithmMode::Current, ScorecardConfig::Hidden, "hidden", 0),
-        (AlgorithmMode::Current, ScorecardConfig::Slingshot1, "informed", 1),
-        (AlgorithmMode::Current, ScorecardConfig::Slingshot2, "informed", 2),
-        (AlgorithmMode::Current, ScorecardConfig::Slingshot3, "informed", 3),
-        (AlgorithmMode::Handout, ScorecardConfig::Visible, "informed", 0),
+        (
+            AlgorithmMode::Current,
+            ScorecardConfig::Slingshot1,
+            "informed",
+            1,
+        ),
+        (
+            AlgorithmMode::Current,
+            ScorecardConfig::Slingshot2,
+            "informed",
+            2,
+        ),
+        (
+            AlgorithmMode::Current,
+            ScorecardConfig::Slingshot3,
+            "informed",
+            3,
+        ),
+        (
+            AlgorithmMode::Handout,
+            ScorecardConfig::Visible,
+            "informed",
+            0,
+        ),
         (AlgorithmMode::Handout, ScorecardConfig::Hidden, "hidden", 0),
-        (AlgorithmMode::Handout, ScorecardConfig::Slingshot1, "informed", 1),
-        (AlgorithmMode::Handout, ScorecardConfig::Slingshot2, "informed", 2),
-        (AlgorithmMode::Handout, ScorecardConfig::Slingshot3, "informed", 3),
-        (AlgorithmMode::Combined, ScorecardConfig::Visible, "informed", 0),
-        (AlgorithmMode::Combined, ScorecardConfig::Hidden, "hidden", 0),
-        (AlgorithmMode::Combined, ScorecardConfig::Slingshot1, "informed", 1),
-        (AlgorithmMode::Combined, ScorecardConfig::Slingshot2, "informed", 2),
-        (AlgorithmMode::Combined, ScorecardConfig::Slingshot3, "informed", 3),
+        (
+            AlgorithmMode::Handout,
+            ScorecardConfig::Slingshot1,
+            "informed",
+            1,
+        ),
+        (
+            AlgorithmMode::Handout,
+            ScorecardConfig::Slingshot2,
+            "informed",
+            2,
+        ),
+        (
+            AlgorithmMode::Handout,
+            ScorecardConfig::Slingshot3,
+            "informed",
+            3,
+        ),
+        (
+            AlgorithmMode::Combined,
+            ScorecardConfig::Visible,
+            "informed",
+            0,
+        ),
+        (
+            AlgorithmMode::Combined,
+            ScorecardConfig::Hidden,
+            "hidden",
+            0,
+        ),
+        (
+            AlgorithmMode::Combined,
+            ScorecardConfig::Slingshot1,
+            "informed",
+            1,
+        ),
+        (
+            AlgorithmMode::Combined,
+            ScorecardConfig::Slingshot2,
+            "informed",
+            2,
+        ),
+        (
+            AlgorithmMode::Combined,
+            ScorecardConfig::Slingshot3,
+            "informed",
+            3,
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -3107,10 +3335,22 @@ pub fn run_handout_comparison_cli() -> i32 {
         let key = format!("{}-{}", mode.as_str(), cfg.as_str());
         let output = abs_root.join(&key);
         if output.exists() {
-            println!("[{:02}/{:02}] SKIP existing {} {}", idx + 1, specs.len(), mode.as_str(), cfg.as_str());
+            println!(
+                "[{:02}/{:02}] SKIP existing {} {}",
+                idx + 1,
+                specs.len(),
+                mode.as_str(),
+                cfg.as_str()
+            );
             continue;
         }
-        println!("[{:02}/{:02}] {} {}", idx + 1, specs.len(), mode.as_str(), cfg.as_str());
+        println!(
+            "[{:02}/{:02}] {} {}",
+            idx + 1,
+            specs.len(),
+            mode.as_str(),
+            cfg.as_str()
+        );
         let mut cmd = Command::new(&runner_bin);
         cmd.args([
             abs_server.to_string_lossy().as_ref(),
@@ -3283,7 +3523,11 @@ pub fn build_scorecard(
     ];
     let expected: HashSet<String> = modes
         .iter()
-        .flat_map(|m| configs.iter().map(move |c| format!("{}-{}", m.as_str(), c.as_str())))
+        .flat_map(|m| {
+            configs
+                .iter()
+                .map(move |c| format!("{}-{}", m.as_str(), c.as_str()))
+        })
         .collect();
     let mut found = BTreeMap::new();
     collect_runs_recursive(root, &expected, &mut found)?;
@@ -3305,10 +3549,12 @@ pub fn build_scorecard(
     for (key, dir) in &found {
         let (mode, config) = parse_scorecard_key(key)?;
         let summary_path = dir.join("summary.json");
-        let raw = fs::read_to_string(&summary_path)
-            .map_err(|e| TrialError::ScorecardError(format!("cannot read {}: {e}", summary_path.display())))?;
-        let doc = JsonValue::parse(&raw)
-            .map_err(|e| TrialError::ScorecardError(format!("cannot parse {}: {e}", summary_path.display())))?;
+        let raw = fs::read_to_string(&summary_path).map_err(|e| {
+            TrialError::ScorecardError(format!("cannot read {}: {e}", summary_path.display()))
+        })?;
+        let doc = JsonValue::parse(&raw).map_err(|e| {
+            TrialError::ScorecardError(format!("cannot parse {}: {e}", summary_path.display()))
+        })?;
         let duration_ok = doc
             .get("duration")
             .and_then(JsonValue::as_f64)
@@ -3345,10 +3591,22 @@ pub fn build_scorecard(
         let mut planet_layouts = 0i64;
 
         for v in variants {
-            opp_hits += v.get("opponent_hit_shots").and_then(JsonValue::as_i64).unwrap_or(0);
-            self_hits += v.get("self_hit_shots").and_then(JsonValue::as_i64).unwrap_or(0);
-            resolved_launches += v.get("resolved_launches").and_then(JsonValue::as_i64).unwrap_or(0);
-            planet_layouts += v.get("planet_layouts").and_then(JsonValue::as_i64).unwrap_or(0);
+            opp_hits += v
+                .get("opponent_hit_shots")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            self_hits += v
+                .get("self_hit_shots")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            resolved_launches += v
+                .get("resolved_launches")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            planet_layouts += v
+                .get("planet_layouts")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
             if let Some(blist) = v.get("bots").and_then(JsonValue::as_array) {
                 for b in blist {
                     if let Some(target_name) = real_bot {
@@ -3391,7 +3649,11 @@ pub fn build_scorecard(
             .sum();
         let shots: i64 = selected_bots
             .iter()
-            .map(|b| b.get("accepted_shots").and_then(JsonValue::as_i64).unwrap_or(0))
+            .map(|b| {
+                b.get("accepted_shots")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0)
+            })
             .sum();
         let corrections: i64 = selected_bots
             .iter()
@@ -3444,7 +3706,9 @@ pub fn build_scorecard(
             } else {
                 None
             },
-            kills_per_minute: Some(kills as f64 / (selected_bots.len() as f64 * (SCORECARD_DURATION as f64 / 60.0))),
+            kills_per_minute: Some(
+                kills as f64 / (selected_bots.len() as f64 * (SCORECARD_DURATION as f64 / 60.0)),
+            ),
             opponent_hit_shots: opp_hits,
             self_hit_shots: self_hits,
             opponent_hit_rate: if resolved_launches > 0 {
@@ -3465,10 +3729,27 @@ pub fn build_scorecard(
     fs::create_dir_all(output)
         .map_err(|e| TrialError::ScorecardError(format!("mkdir {}: {e}", output.display())))?;
     let columns = [
-        "mode", "config", "bots", "points", "kills", "kill_min", "kill_max", "deaths",
-        "accepted_shots", "feedback_corrections", "kills_per_shot", "kills_per_minute",
-        "opponent_hit_shots", "self_hit_shots", "opponent_hit_rate", "mean_planning_ms",
-        "max_planning_ms", "mean_total_aim_ms", "max_total_aim_ms", "failures", "resets",
+        "mode",
+        "config",
+        "bots",
+        "points",
+        "kills",
+        "kill_min",
+        "kill_max",
+        "deaths",
+        "accepted_shots",
+        "feedback_corrections",
+        "kills_per_shot",
+        "kills_per_minute",
+        "opponent_hit_shots",
+        "self_hit_shots",
+        "opponent_hit_rate",
+        "mean_planning_ms",
+        "max_planning_ms",
+        "mean_total_aim_ms",
+        "max_total_aim_ms",
+        "failures",
+        "resets",
         "planet_layouts",
     ];
     let opt_str = |v: Option<f64>| match v {
@@ -3479,14 +3760,8 @@ pub fn build_scorecard(
     let mut md_lines = vec![
         "# Handout scorecard".to_string(),
         String::new(),
-        format!(
-            "| {} |",
-            columns.join(" | ")
-        ),
-        format!(
-            "| {} |",
-            vec!["---"; columns.len()].join(" | ")
-        ),
+        format!("| {} |", columns.join(" | ")),
+        format!("| {} |", vec!["---"; columns.len()].join(" | ")),
     ];
     for r in &rows {
         let vals = [
@@ -3518,8 +3793,11 @@ pub fn build_scorecard(
     }
     fs::write(output.join("comparison.csv"), csv_out)
         .map_err(|e| TrialError::ScorecardError(format!("write comparison.csv: {e}")))?;
-    fs::write(output.join("comparison.md"), format!("{}\n", md_lines.join("\n")))
-        .map_err(|e| TrialError::ScorecardError(format!("write comparison.md: {e}")))?;
+    fs::write(
+        output.join("comparison.md"),
+        format!("{}\n", md_lines.join("\n")),
+    )
+    .map_err(|e| TrialError::ScorecardError(format!("write comparison.md: {e}")))?;
 
     Ok(rows)
 }
@@ -3609,5 +3887,71 @@ mod planet_snapshot_tests {
                 .collect::<Vec<_>>(),
             vec![Some(1), Some(2)]
         );
+    }
+}
+
+#[cfg(test)]
+mod bot_energy_metrics_tests {
+    use super::{
+        accepted_shot_energy, energy_per_kill, kills_per_minute, BotOutcome, ShotAccuracy,
+    };
+
+    #[test]
+    fn accepted_shot_energy_and_efficiency_match_trial_accuracy_metrics() {
+        let output = concat!(
+            "shot accepted: speed=15.0, angle=2.00°\n",
+            "shot accepted: speed=8.0, angle=3.00°\n",
+            "shot accepted: speed=12.5, angle=4.00°\n",
+            "debug: shot accepted: speed=99.0\n",
+        );
+        let energy_spent = accepted_shot_energy(output);
+        let accuracy = ShotAccuracy {
+            planned_shots: 3,
+            resolved_shots: 2,
+            intended_hits: 1,
+            other_opponent_hits: 0,
+        };
+
+        assert_eq!(energy_spent, 35.5);
+        assert_eq!(energy_per_kill(energy_spent, 5), Some(7.1));
+        assert_eq!(energy_per_kill(energy_spent, 0), None);
+        assert_eq!(kills_per_minute(7, 120.0), 3.5);
+        assert_eq!(accuracy.intended_hit_rate(), Some(0.5));
+
+        let outcome = BotOutcome {
+            name: "Gravitoast".to_string(),
+            points: 7,
+            kills: 5,
+            deaths: 1,
+            aims: 3,
+            speed_min: 8.0,
+            speed_max: 15.0,
+            angle_min: 2.0,
+            angle_max: 4.0,
+            paths: 4,
+            planet_regions: 20,
+            failures: 0,
+            resets: 0,
+            accepted_shots: 3,
+            feedback_corrections: 0,
+            planned_shots: accuracy.planned_shots,
+            resolved_target_shots: accuracy.resolved_shots,
+            intended_hits: accuracy.intended_hits,
+            other_opponent_hits: accuracy.other_opponent_hits,
+            intended_hit_rate: accuracy.intended_hit_rate(),
+            kills_per_shot: Some(5.0 / 3.0),
+            kills_per_minute: kills_per_minute(5, 120.0),
+            energy_spent,
+            energy_per_kill: energy_per_kill(energy_spent, 5),
+            mean_planning_ms: None,
+            max_planning_ms: None,
+            mean_total_aim_ms: None,
+            max_total_aim_ms: None,
+        };
+        let json = outcome.to_json().to_compact_string();
+        assert!(json.contains("\"energy_spent\":35.5"));
+        assert!(json.contains("\"energy_per_kill\":7.1"));
+        assert!(json.contains("\"kills_per_minute\":2.5"));
+        assert!(json.contains("\"intended_hit_rate\":0.5"));
     }
 }

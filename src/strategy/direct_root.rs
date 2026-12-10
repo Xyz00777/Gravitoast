@@ -1,7 +1,11 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{eval_hidden_batch_par, AimContext, HiddenGrid, Point, ShotPlan};
-use crate::protocol::{angle_delta_deg, wire_angle_4dp, PLAYER_RADIUS};
+use super::{
+    eval_hidden_batch_par, hidden_flight_penalty, incoming_race_penalty, should_keep_fast_opener,
+    speed_cost_weight, AimContext, HiddenGrid, Point, ShotPlan,
+};
+use crate::protocol::{angle_delta_deg, canon_f64_bits, wire_angle_4dp, PLAYER_RADIUS};
 use crate::thread_pool::global_pool;
 
 #[path = "direct_root/midgame.rs"]
@@ -24,13 +28,84 @@ pub(super) struct Search<'a> {
     pub speeds: &'a [f64],
     pub clean_miss: f64,
     pub clean_flight: f64,
+    pub energy: f64,
+    pub fast_multishot: bool,
 }
 
 impl Search<'_> {
     pub fn run(self) -> Option<ShotPlan> {
-        self.run_with_limits(usize::MAX, usize::MAX, 0.30, false, true)
+        self.run_excluding(&HashSet::new())
     }
 
+    pub(in crate::strategy) fn run_excluding(
+        self,
+        exhausted: &HashSet<(Point, u64)>,
+    ) -> Option<ShotPlan> {
+        self.run_limited(usize::MAX, usize::MAX, 0.30, false, true, exhausted)
+    }
+
+    pub(in crate::strategy) fn run_quick(
+        self,
+        exhausted: &HashSet<(Point, u64)>,
+    ) -> Option<ShotPlan> {
+        let weight = |index: usize| {
+            self.context
+                .enemy_weights
+                .get(index)
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let mut targets: Vec<usize> = (0..self.context.enemies.len()).collect();
+        targets.sort_by(|&left, &right| {
+            weight(right).total_cmp(&weight(left)).then_with(|| {
+                self.context.enemies[left]
+                    .dist(self.context.origin)
+                    .total_cmp(&self.context.enemies[right].dist(self.context.origin))
+            })
+        });
+        targets.truncate(6);
+        let pairs: Vec<(f64, usize)> = self
+            .speeds
+            .iter()
+            .flat_map(|&speed| {
+                targets.iter().filter_map(move |&target| {
+                    (!exhausted.contains(&(self.context.enemies[target], canon_f64_bits(speed))))
+                        .then_some((speed, target))
+                })
+            })
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+
+        let enemy_coords: Vec<(f64, f64)> = self
+            .context
+            .enemies
+            .iter()
+            .map(|enemy| (enemy.x, enemy.y))
+            .collect();
+        let mut context = self.pair_context_with_distance(enemy_coords, Vec::new(), 0.35, 850.0);
+        context.clean_miss = 1.2;
+        context.clean_flight = 55.0;
+        let pairs = Arc::new((context, pairs));
+        let results = global_pool().par_map(
+            pairs.1.len(),
+            1,
+            Arc::clone(&pairs),
+            |(context, pairs), index| evaluate_pair(context, pairs[index]),
+        );
+        let mut candidates = Vec::new();
+        for ((_, target), result) in pairs.1.iter().copied().zip(results) {
+            let Some((plan, quality)) = result else {
+                continue;
+            };
+            let score = weight(target) + quality;
+            candidates.push((score, plan));
+        }
+        self.best_candidate(candidates)
+    }
+
+    #[cfg(test)]
     fn run_with_limits(
         self,
         speed_limit: usize,
@@ -39,25 +114,68 @@ impl Search<'_> {
         rank_targets_by_evidence: bool,
         allow_parallel_pairs: bool,
     ) -> Option<ShotPlan> {
+        self.run_limited(
+            speed_limit,
+            target_limit,
+            minimum_confidence,
+            rank_targets_by_evidence,
+            allow_parallel_pairs,
+            &HashSet::new(),
+        )
+    }
+
+    fn run_limited(
+        self,
+        speed_limit: usize,
+        target_limit: usize,
+        minimum_confidence: f64,
+        rank_targets_by_evidence: bool,
+        allow_parallel_pairs: bool,
+        exhausted: &HashSet<(Point, u64)>,
+    ) -> Option<ShotPlan> {
         let enemy_coords: Vec<(f64, f64)> = self
             .context
             .enemies
             .iter()
             .map(|enemy| (enemy.x, enemy.y))
             .collect();
-        let weight = |index: usize| self.context.enemy_weights.get(index).copied().unwrap_or(0.0);
+        let weight = |index: usize| {
+            self.context
+                .enemy_weights
+                .get(index)
+                .copied()
+                .unwrap_or(0.0)
+        };
         let mut target_indices: Vec<usize> = (0..enemy_coords.len()).collect();
         if rank_targets_by_evidence {
             target_indices.sort_by(|&left, &right| weight(right).total_cmp(&weight(left)));
         }
         target_indices.truncate(target_limit);
         let pool = global_pool();
-        let context = Arc::new(self.pair_context(enemy_coords, target_indices, minimum_confidence));
+        let mut candidates = Vec::new();
         for &speed in self.speeds.iter().take(speed_limit) {
-            let results = if allow_parallel_pairs {
-                pool.par_map(context.targets.len(), 1, Arc::clone(&context), move |ctx, index| {
-                    evaluate_pair(ctx, (speed, ctx.targets[index]))
+            let speed_targets: Vec<usize> = target_indices
+                .iter()
+                .copied()
+                .filter(|&target| {
+                    !exhausted.contains(&(self.context.enemies[target], canon_f64_bits(speed)))
                 })
+                .collect();
+            if speed_targets.is_empty() {
+                continue;
+            }
+            let context = Arc::new(self.pair_context(
+                enemy_coords.clone(),
+                speed_targets,
+                minimum_confidence,
+            ));
+            let results = if allow_parallel_pairs {
+                pool.par_map(
+                    context.targets.len(),
+                    1,
+                    Arc::clone(&context),
+                    move |ctx, index| evaluate_pair(ctx, (speed, ctx.targets[index])),
+                )
             } else {
                 context
                     .targets
@@ -65,19 +183,54 @@ impl Search<'_> {
                     .map(|&target| evaluate_pair(&context, (speed, target)))
                     .collect()
             };
-            if let Some((_, plan)) = results
-                .into_iter()
-                .zip(&context.targets)
-                .rev()
-                .filter_map(|(result, &target)| {
-                    result.map(|(plan, quality)| (weight(target) + quality, plan))
-                })
-                .max_by(|left, right| left.0.total_cmp(&right.0))
-            {
-                return Some(plan);
+            for (result, &target) in results.into_iter().zip(&context.targets) {
+                let Some((plan, quality)) = result else {
+                    continue;
+                };
+                let score = weight(target) + quality;
+                candidates.push((score, plan));
             }
         }
-        None
+        self.best_candidate(candidates)
+    }
+
+    fn best_candidate(&self, candidates: Vec<(f64, ShotPlan)>) -> Option<ShotPlan> {
+        candidates
+            .iter()
+            .filter_map(|(score, plan)| {
+                if self.fast_multishot || plan.speed >= 15.0 {
+                    return Some((*score, plan.clone()));
+                }
+                let target_index = self
+                    .context
+                    .enemies
+                    .iter()
+                    .position(|target| *target == plan.target)?;
+                let Some(fast_flight) = candidates
+                    .iter()
+                    .filter(|(_, candidate)| {
+                        candidate.target == plan.target && candidate.speed >= 15.0
+                    })
+                    .map(|(_, candidate)| candidate.flight_frames)
+                    .filter(|flight| flight.is_finite())
+                    .min_by(f64::total_cmp)
+                else {
+                    return Some((*score, plan.clone()));
+                };
+                let loses_race = self.context.competitive_pressure
+                    || incoming_race_penalty(
+                        self.context
+                            .enemy_incoming
+                            .get(target_index)
+                            .copied()
+                            .flatten(),
+                        plan.flight_frames,
+                    ) > 0.0;
+                (!should_keep_fast_opener(self.energy, loses_race, plan.flight_frames, fast_flight))
+                    .then_some((*score, plan.clone()))
+            })
+            .max_by(|left, right| left.0.total_cmp(&right.0))
+            .map(|(_, plan)| plan)
     }
 
     fn pair_context(
@@ -86,16 +239,34 @@ impl Search<'_> {
         targets: Vec<usize>,
         minimum_confidence: f64,
     ) -> ParallelPairContext {
+        self.pair_context_with_distance(enemies, targets, minimum_confidence, 550.0)
+    }
+
+    fn pair_context_with_distance(
+        &self,
+        enemies: Vec<(f64, f64)>,
+        targets: Vec<usize>,
+        minimum_confidence: f64,
+        max_distance: f64,
+    ) -> ParallelPairContext {
         ParallelPairContext {
             origin: self.context.origin,
             enemies,
+            enemy_incoming: self.context.enemy_incoming.clone(),
             planets: self.planets.to_vec(),
             grid: Arc::clone(&self.grid),
             obstacles: self.obstacle_data.to_vec(),
             crashed_angles: self.crashed_angles.to_vec(),
             clean_miss: self.clean_miss,
             clean_flight: self.clean_flight,
+            speed_cost_weight: speed_cost_weight(
+                self.energy,
+                self.context.enemies.len(),
+                self.fast_multishot,
+            ),
+            fast_multishot: self.fast_multishot,
             minimum_confidence,
+            max_distance,
             targets,
         }
     }
@@ -104,13 +275,17 @@ impl Search<'_> {
 struct ParallelPairContext {
     origin: super::Point,
     enemies: Vec<(f64, f64)>,
+    enemy_incoming: Vec<Option<(f64, f64)>>,
     planets: Vec<(f64, f64, f64, f64)>,
     grid: Arc<HiddenGrid>,
     obstacles: Vec<(f64, f64, f64, f64)>,
     crashed_angles: Vec<(f64, f64)>,
     clean_miss: f64,
     clean_flight: f64,
+    speed_cost_weight: f64,
+    fast_multishot: bool,
     minimum_confidence: f64,
+    max_distance: f64,
     targets: Vec<usize>,
 }
 
@@ -123,7 +298,7 @@ fn evaluate_pair(
     let enemy = Point::new(enemy_coords[target_index].0, enemy_coords[target_index].1);
     let offsets = [-8.0, -4.0, 0.0, 4.0, 8.0];
     let distance = (enemy.x - origin_x).hypot(enemy.y - origin_y);
-    if !distance.is_finite() || distance > 550.0 || distance <= PLAYER_RADIUS {
+    if !distance.is_finite() || distance > context.max_distance || distance <= PLAYER_RADIUS {
         return None;
     }
     let bearing = (origin_y - enemy.y)
@@ -221,13 +396,23 @@ fn evaluate_pair(
         || center_result.miss > context.clean_miss
         || center_result.confidence < context.minimum_confidence
         || center_result.flight_frames > context.clean_flight
+        || (speed < 10.0 && center_result.flight_frames > 42.0)
+        || (context.fast_multishot && speed >= 10.0 && center_result.flight_frames > 55.0)
         || !avoids_crashed_angle(speed, center, &context.crashed_angles)
     {
         return None;
     }
     let mut plan = ShotPlan::new(center, speed, true, enemy);
     plan.flight_frames = center_result.flight_frames;
-    let quality = center_result.confidence - 0.06 * plan.flight_frames - 0.25 * worst_miss;
+    let quality = center_result.confidence
+        - 0.06 * plan.flight_frames
+        - 0.25 * worst_miss
+        - incoming_race_penalty(
+            context.enemy_incoming.get(target_index).copied().flatten(),
+            plan.flight_frames,
+        )
+        - hidden_flight_penalty(plan.flight_frames);
+    let quality = quality - context.speed_cost_weight * plan.speed;
     Some((plan, quality))
 }
 

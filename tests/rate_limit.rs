@@ -64,7 +64,9 @@ struct ServerRunStats {
     kicked: bool,
     min_limit: i32,
     shots_received: usize,
+    shot_times: Vec<Instant>,
     poll_times: Vec<Instant>,
+    poll_energies: Vec<f64>,
 }
 
 fn drive_newtonwars_bucket_server(
@@ -79,6 +81,7 @@ fn drive_newtonwars_bucket_server(
         run_duration,
         emit_degraded_traces,
         16,
+        false,
     )
 }
 
@@ -88,6 +91,7 @@ fn drive_newtonwars_bucket_server_with_trace_len(
     run_duration: Duration,
     emit_degraded_traces: bool,
     trace_len: usize,
+    move_target_diagonally: bool,
 ) -> io::Result<ServerRunStats> {
     handshake(&mut stream)?;
     stream.set_nonblocking(true)?;
@@ -97,15 +101,19 @@ fn drive_newtonwars_bucket_server_with_trace_len(
     let mut kicked = false;
     let mut tick_counter: u64 = 0;
     let mut shots_received: usize = 0;
+    let mut shot_times: Vec<Instant> = Vec::new();
     let mut poll_times: Vec<Instant> = Vec::new();
+    let mut poll_energies: Vec<f64> = Vec::new();
     let mut line_buf: Vec<u8> = Vec::new();
     let mut recv_buf = [0u8; 128];
     let mut current_speed: f64 = 10.0;
+    let mut current_energy: f64 = 20.0;
     let mut pending_own_shot_fin: Option<(Instant, f64, f64)> = None;
     let mut next_trace_at = Instant::now() + Duration::from_millis(100);
     let mut active_trace: Option<(Instant, f64)> = None;
     let mut trace_idx = 0usize;
     let mut player2_x: f32 = 400.0;
+    let mut player2_y: f32 = 200.0;
 
     let tick_period = Duration::from_secs_f64(1.0 / sim_hz);
     let started_at = Instant::now();
@@ -144,7 +152,10 @@ fn drive_newtonwars_bucket_server_with_trace_len(
                 if now >= fin_at {
                     let _ = stream.write_all(&pack_shot_fin_v9(1, ang, spd, trace_len));
                     player2_x += 12.0;
-                    let _ = stream.write_all(&pack_pos(2, player2_x, 200.0));
+                    if move_target_diagonally {
+                        player2_y += 12.0;
+                    }
+                    let _ = stream.write_all(&pack_pos(2, player2_x, player2_y));
                     let _ = stream.flush();
                     pending_own_shot_fin = None;
                 }
@@ -166,6 +177,8 @@ fn drive_newtonwars_bucket_server_with_trace_len(
                         line_buf.clear();
                         if line == "u" {
                             poll_times.push(Instant::now());
+                            poll_energies.push(current_energy);
+                            current_energy = 60.0;
                             let _ = stream.write_all(&pack_msg(8, 1, &60.0f64.to_le_bytes()));
                             let _ = stream.flush();
                         } else if let Some(spd_str) = line.strip_prefix("v ") {
@@ -178,7 +191,10 @@ fn drive_newtonwars_bucket_server_with_trace_len(
                         {
                             if let Ok(ang) = line.parse::<f64>() {
                                 shots_received += 1;
-                                let _ = stream.write_all(&pack_shot_begin_v9(1, ang, current_speed));
+                                shot_times.push(Instant::now());
+                                current_energy = (current_energy - current_speed).max(0.0);
+                                let _ =
+                                    stream.write_all(&pack_shot_begin_v9(1, ang, current_speed));
                                 let _ = stream.flush();
                                 pending_own_shot_fin = Some((
                                     Instant::now()
@@ -206,7 +222,9 @@ fn drive_newtonwars_bucket_server_with_trace_len(
         kicked,
         min_limit,
         shots_received,
+        shot_times,
         poll_times,
+        poll_energies,
     })
 }
 
@@ -242,9 +260,16 @@ fn remote_bot_respects_server_token_bucket_with_active_firing_and_name_animation
     let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert!(!stats.kicked, "server kicked bot (min_limit={})", stats.min_limit);
+    assert!(
+        !stats.kicked,
+        "server kicked bot (min_limit={})",
+        stats.min_limit
+    );
     assert!(stats.min_limit >= 0, "min_limit={}", stats.min_limit);
-    assert!(stats.shots_received >= 1, "expected bot to fire at least once");
+    assert!(
+        stats.shots_received >= 1,
+        "expected bot to fire at least once"
+    );
     assert!(
         stdout.contains("remaining_budget=") && stdout.contains("refill_rate=18.0 B/s"),
         "expected remaining_budget and default 18.0 B/s refill_rate in telemetry:\n{stdout}"
@@ -253,11 +278,72 @@ fn remote_bot_respects_server_token_bucket_with_active_firing_and_name_animation
         !stdout.contains("refill_cap="),
         "expected default 60 Hz telemetry to omit redundant refill_cap:\n{stdout}"
     );
-    for pair in stats.poll_times.windows(2) {
+    for (index, pair) in stats.poll_times.windows(2).enumerate() {
         let gap = pair[1].saturating_duration_since(pair[0]);
+        if stats.poll_energies[index + 1] >= 25.0 {
+            assert!(
+                gap >= Duration::from_millis(1800),
+                "remote u\\n poll interval was too fast ({gap:?} at energy {:.1})",
+                stats.poll_energies[index + 1]
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_bot_uses_synced_energy_for_fast_followup_without_early_polls() {
+    let listener = TcpListener::bind("127.0.0.2:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_newtonwars_bot"))
+        .args(["127.0.0.2", "--port", &port, "--threads", "2"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        drive_newtonwars_bucket_server_with_trace_len(
+            stream,
+            60.0,
+            Duration::from_millis(3400),
+            false,
+            16,
+            true,
+        )
+    });
+
+    let stats = srv.join().unwrap().unwrap();
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        !stats.kicked,
+        "server kicked bot (min_limit={})",
+        stats.min_limit
+    );
+    assert!(stats.min_limit >= 0, "min_limit={}", stats.min_limit);
+    assert!(
+        stats.shots_received >= 2,
+        "expected a remote follow-up shot; got {} shot(s):\n{stdout}",
+        stats.shots_received
+    );
+    let followup_gap = stats.shot_times[1].saturating_duration_since(stats.shot_times[0]);
+    assert!(
+        followup_gap < Duration::from_millis(500),
+        "remote follow-up shot waited {followup_gap:?}:\n{stdout}"
+    );
+    for (index, pair) in stats.poll_times.windows(2).enumerate() {
+        let gap = pair[1].saturating_duration_since(pair[0]);
+        let minimum_gap = if stats.poll_energies[index + 1] >= 25.0 {
+            Duration::from_millis(1800)
+        } else {
+            Duration::from_millis(750)
+        };
         assert!(
-            gap >= Duration::from_millis(1800),
-            "remote u\\n poll interval was too fast ({gap:?} < 2.0s)"
+            gap >= minimum_gap,
+            "remote u\\n poll interval was too fast ({gap:?} at energy {:.1}; expected {minimum_gap:?})",
+            stats.poll_energies[index + 1]
         );
     }
 }
@@ -290,7 +376,11 @@ fn remote_bot_adapts_downward_on_degraded_server_and_avoids_kick() {
     let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert!(!stats.kicked, "30 Hz server kicked bot (min_limit={})", stats.min_limit);
+    assert!(
+        !stats.kicked,
+        "30 Hz server kicked bot (min_limit={})",
+        stats.min_limit
+    );
     assert!(
         stdout.contains("refill_cap=18.0 B/s"),
         "expected refill_cap=18.0 B/s when clamped on 30 Hz server:\n{stdout}"
@@ -386,8 +476,14 @@ fn remote_reconnect_waits_for_block_list_cooldown_without_resetting_server_timer
     let (accepted, early_rejected) = res.unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert_eq!(early_rejected, 0, "bot retried while server block_list was active:\n{stdout}");
-    assert_eq!(accepted, 2, "bot should reconnect cleanly once block_list expires:\n{stdout}");
+    assert_eq!(
+        early_rejected, 0,
+        "bot retried while server block_list was active:\n{stdout}"
+    );
+    assert_eq!(
+        accepted, 2,
+        "bot should reconnect cleanly once block_list expires:\n{stdout}"
+    );
     assert!(
         stdout.contains("reconnecting in 1"),
         "expected >=10s remote reconnect delay log:\n{stdout}"
@@ -424,6 +520,7 @@ fn remote_bot_adapts_downward_on_24hz_server_with_short_shotfin_paths() {
             Duration::from_secs(10),
             true,
             5,
+            false,
         )
     });
 

@@ -8,6 +8,7 @@ pub struct EnergyEstimator {
     baseline: f64,
     baseline_at: Instant,
     rate: f64,
+    rate_observed: bool,
 }
 
 impl EnergyEstimator {
@@ -16,6 +17,7 @@ impl EnergyEstimator {
             baseline: initial.min(ENERGY_LIMIT),
             baseline_at: now,
             rate: rate.clamp(MIN_RATE, MAX_RATE),
+            rate_observed: false,
         }
     }
 
@@ -32,6 +34,18 @@ impl EnergyEstimator {
             .max(0.0)
     }
 
+    pub fn conservative_estimate(&self, now: Instant) -> f64 {
+        let energy = if self.rate_observed {
+            let elapsed = now
+                .saturating_duration_since(self.baseline_at)
+                .as_secs_f64();
+            self.baseline + 0.85 * self.rate * elapsed
+        } else {
+            self.baseline
+        };
+        energy.min(ENERGY_LIMIT).max(0.0)
+    }
+
     pub fn observe(&mut self, value: f64, now: Instant) {
         let elapsed = now
             .saturating_duration_since(self.baseline_at)
@@ -40,6 +54,7 @@ impl EnergyEstimator {
         if elapsed >= 0.15 && value > self.baseline && value <= expected + 6.0 {
             let measured = ((value - self.baseline) / elapsed).clamp(MIN_RATE, MAX_RATE);
             self.rate = (self.rate * 0.6 + measured * 0.4).clamp(MIN_RATE, MAX_RATE);
+            self.rate_observed = true;
         }
         self.baseline = value.min(ENERGY_LIMIT);
         self.baseline_at = now;
@@ -109,5 +124,28 @@ mod tests {
         assert!((estimator.rate() - 8.8).abs() < 0.01);
         estimator.observe(60.0, now + Duration::from_secs(4));
         assert!((estimator.rate() - 9.28).abs() < 0.01);
+    }
+
+    #[test]
+    fn conservative_estimate_does_not_speculate_before_rate_observation() {
+        let now = Instant::now();
+        let mut estimator = EnergyEstimator::new(60.0, 10.0, now);
+        estimator.record_spend(15.0, now);
+
+        assert_eq!(
+            estimator.conservative_estimate(now + Duration::from_secs(5)),
+            45.0
+        );
+    }
+
+    #[test]
+    fn conservative_estimate_uses_discounted_measured_regen() {
+        let now = Instant::now();
+        let mut estimator = EnergyEstimator::new(20.0, 10.0, now);
+        estimator.observe(30.0, now + Duration::from_secs(1));
+
+        assert!(
+            (estimator.conservative_estimate(now + Duration::from_secs(3)) - 47.0).abs() < 0.01
+        );
     }
 }
