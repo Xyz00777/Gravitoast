@@ -3336,7 +3336,7 @@ fn choose_hidden_mature_shot<G: GravityEvalContext>(
             min_slingshots,
             true,
         );
-        let mut coarse: Vec<MatureHiddenCandidate> = coarse_results
+        let coarse: Vec<MatureHiddenCandidate> = coarse_results
             .into_iter()
             .enumerate()
             .filter_map(|(index, result)| {
@@ -3401,24 +3401,7 @@ fn choose_hidden_mature_shot<G: GravityEvalContext>(
                 })
             })
             .collect();
-        coarse.sort_by(|a, b| {
-            a.cost
-                .partial_cmp(&b.cost)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mut finalists = Vec::with_capacity(finalist_cap);
-        for candidate in coarse {
-            if finalists.iter().all(|other: &MatureHiddenCandidate| {
-                other.target_index != candidate.target_index
-                    || angle_delta_deg(other.angle, candidate.angle).abs() > 1.2
-            }) {
-                finalists.push(candidate);
-            }
-            if finalists.len() >= finalist_cap {
-                break;
-            }
-        }
+        let finalists = select_mature_hidden_finalists(coarse, finalist_cap);
 
         for candidate in finalists {
             let fine_offsets = [-0.12, -0.06, -0.03, 0.0, 0.03, 0.06, 0.12];
@@ -3717,6 +3700,178 @@ fn choose_hidden_mature_shot<G: GravityEvalContext>(
         }
     }
     best_extended.map(|(_, plan)| plan)
+}
+
+fn select_mature_hidden_finalists(
+    candidates: Vec<MatureHiddenCandidate>,
+    finalist_cap: usize,
+) -> Vec<MatureHiddenCandidate> {
+    let mut ranked: Vec<(usize, MatureHiddenCandidate)> =
+        candidates.into_iter().enumerate().collect();
+    if finalist_cap == 0 || ranked.is_empty() {
+        return Vec::new();
+    }
+    if ranked
+        .iter()
+        .any(|(_, candidate)| !candidate.cost.is_finite())
+    {
+        ranked.sort_by(|left, right| {
+            left.1
+                .cost
+                .partial_cmp(&right.1.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        return mature_hidden_diverse_prefix(&ranked, finalist_cap, ranked.len());
+    }
+    let mut prefix_len = finalist_cap.min(ranked.len());
+
+    loop {
+        ranked.select_nth_unstable_by(prefix_len.saturating_sub(1), |left, right| {
+            left.1
+                .cost
+                .partial_cmp(&right.1.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        ranked[..prefix_len].sort_by(|left, right| {
+            left.1
+                .cost
+                .partial_cmp(&right.1.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+
+        let finalists = mature_hidden_diverse_prefix(&ranked, finalist_cap, prefix_len);
+        if finalists.len() == finalist_cap || prefix_len == ranked.len() {
+            return finalists;
+        }
+        prefix_len = (prefix_len.saturating_mul(2)).min(ranked.len());
+    }
+}
+
+fn mature_hidden_diverse_prefix(
+    ranked: &[(usize, MatureHiddenCandidate)],
+    finalist_cap: usize,
+    prefix_len: usize,
+) -> Vec<MatureHiddenCandidate> {
+    let mut finalists: Vec<MatureHiddenCandidate> = Vec::with_capacity(finalist_cap);
+    for (_, candidate) in ranked.iter().take(prefix_len) {
+        if finalists.iter().all(|other| {
+            other.target_index != candidate.target_index
+                || angle_delta_deg(other.angle, candidate.angle).abs() > 1.2
+        }) {
+            finalists.push(*candidate);
+            if finalists.len() >= finalist_cap {
+                break;
+            }
+        }
+    }
+    finalists
+}
+
+#[cfg(test)]
+mod mature_finalist_selection_tests {
+    use super::{
+        angle_delta_deg, select_mature_hidden_finalists, MatureHiddenCandidate, SimEvalResult,
+    };
+
+    fn candidate(target_index: usize, angle: f64, cost: f64) -> MatureHiddenCandidate {
+        MatureHiddenCandidate {
+            angle,
+            result: SimEvalResult::default(),
+            target_index,
+            cost,
+        }
+    }
+
+    fn full_stable_sort_oracle(
+        candidates: &[MatureHiddenCandidate],
+        finalist_cap: usize,
+    ) -> Vec<MatureHiddenCandidate> {
+        let mut ranked = candidates.to_vec();
+        ranked.sort_by(|left, right| {
+            left.cost
+                .partial_cmp(&right.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut finalists: Vec<MatureHiddenCandidate> = Vec::with_capacity(finalist_cap);
+        for candidate in ranked {
+            if finalists.iter().all(|other| {
+                other.target_index != candidate.target_index
+                    || angle_delta_deg(other.angle, candidate.angle).abs() > 1.2
+            }) {
+                finalists.push(candidate);
+                if finalists.len() >= finalist_cap {
+                    break;
+                }
+            }
+        }
+        finalists
+    }
+
+    fn assert_same_selection(candidates: Vec<MatureHiddenCandidate>, finalist_cap: usize) {
+        let expected = full_stable_sort_oracle(&candidates, finalist_cap);
+        let actual = select_mature_hidden_finalists(candidates, finalist_cap);
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(actual.target_index, expected.target_index);
+            assert_eq!(actual.angle.to_bits(), expected.angle.to_bits());
+            assert_eq!(actual.cost.to_bits(), expected.cost.to_bits());
+        }
+    }
+
+    #[test]
+    fn finite_ties_preserve_original_positions_and_angle_wrap() {
+        let candidates = vec![
+            candidate(0, 359.7, 1.0),
+            candidate(0, 0.3, 1.0),
+            candidate(1, 42.0, 1.0),
+            candidate(2, 90.0, 1.0),
+        ];
+        let finalists = select_mature_hidden_finalists(candidates.clone(), 4);
+        assert_eq!(
+            finalists
+                .iter()
+                .map(|candidate| candidate.angle)
+                .collect::<Vec<_>>(),
+            [359.7, 42.0, 90.0]
+        );
+        assert_same_selection(candidates, 4);
+    }
+
+    #[test]
+    fn clustered_prefix_expands_until_two_or_four_diverse_candidates_are_found() {
+        for (cluster_size, cap) in [(2, 2), (5, 2), (3, 4), (9, 4)] {
+            let mut candidates: Vec<_> = (0..cluster_size)
+                .map(|index| candidate(0, index as f64 * 0.1, index as f64))
+                .collect();
+            candidates.extend(
+                (0..6).map(|index| {
+                    candidate(index + 1, 20.0 + index as f64 * 3.0, 10.0 + index as f64)
+                }),
+            );
+            let finalists = select_mature_hidden_finalists(candidates.clone(), cap);
+            let naive_prefix =
+                full_stable_sort_oracle(&candidates[..cap.min(candidates.len())], cap);
+            if cluster_size == 5 && cap == 2 {
+                assert_eq!(candidates.len(), 11);
+                assert_eq!(finalists.len(), 2);
+                assert_eq!(naive_prefix.len(), 1);
+            }
+            assert_same_selection(candidates, cap);
+        }
+    }
+
+    #[test]
+    fn non_finite_costs_retain_legacy_stable_sort_order() {
+        let candidates = vec![
+            candidate(0, 0.0, f64::NAN),
+            candidate(1, 10.0, 1.0),
+            candidate(2, 20.0, f64::INFINITY),
+            candidate(3, 30.0, 0.5),
+        ];
+        assert_same_selection(candidates, 4);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
