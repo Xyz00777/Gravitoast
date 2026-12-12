@@ -4351,7 +4351,7 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
     let enemy_weights = &context.enemy_weights;
     let origin_x = context.origin.x;
     let origin_y = context.origin.y;
-    let distances: Vec<f64> = context
+    let mut distances: Vec<f64> = context
         .enemies
         .iter()
         .map(|e| (e.x - origin_x).hypot(e.y - origin_y))
@@ -4433,13 +4433,7 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
     } else if paths_seen >= 4 {
         hidden_speed_order(context, energy, fast_multishot)
     } else {
-        let mut sorted_d = distances.clone();
-        sorted_d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let med_dist = if sorted_d.is_empty() {
-            400.0
-        } else {
-            sorted_d[sorted_d.len() / 2]
-        };
+        let med_dist = exact_distance_median(&mut distances);
         let est_conf = (regions
             .iter()
             .map(|r| {
@@ -7618,6 +7612,83 @@ pub(crate) fn choose_hidden_multishot_eval<G: GravityEvalContext>(
         }
     }
     plans
+}
+
+fn exact_distance_median(distances: &mut [f64]) -> f64 {
+    if distances.is_empty() {
+        return 400.0;
+    }
+
+    let middle = distances.len() / 2;
+    if distances.iter().all(|distance| distance.is_finite()) {
+        let (_, median, _) = distances.select_nth_unstable_by(middle, |left, right| {
+            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        *median
+    } else {
+        distances
+            .sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        distances[middle]
+    }
+}
+
+#[cfg(test)]
+mod distance_median_tests {
+    use super::exact_distance_median;
+
+    fn sorted_median(values: &[f64]) -> f64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        if sorted.is_empty() {
+            400.0
+        } else {
+            sorted[sorted.len() / 2]
+        }
+    }
+
+    #[test]
+    fn partial_selection_matches_sorted_reference_for_finite_distances() {
+        let fixtures: &[&[f64]] = &[
+            &[],
+            &[9.0, 1.0, 5.0],
+            &[9.0, 1.0, 5.0, 3.0],
+            &[4.0, 2.0, 2.0, 8.0, 2.0],
+            &[f64::MAX, 1.0, 4.0],
+            &[0.0, 0.0, f64::MAX, f64::MAX],
+        ];
+        for values in fixtures {
+            let mut selected = values.to_vec();
+            assert_eq!(exact_distance_median(&mut selected), sorted_median(values));
+        }
+
+        let mut state = 0x9e37_79b9_u64;
+        for length in 0..128 {
+            let mut values: Vec<f64> = (0..length)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    (state % 1_000_001) as f64
+                })
+                .collect();
+            assert_eq!(exact_distance_median(&mut values), sorted_median(&values));
+        }
+    }
+
+    #[test]
+    fn non_finite_distances_keep_the_sorted_comparator_behavior() {
+        for values in [
+            &[f64::INFINITY, 2.0, 1.0][..],
+            &[f64::NAN, 2.0, 1.0][..],
+            &[1.0, f64::NEG_INFINITY, 5.0, f64::NAN][..],
+        ] {
+            let mut selected = values.to_vec();
+            assert_eq!(
+                exact_distance_median(&mut selected).to_bits(),
+                sorted_median(values).to_bits()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
