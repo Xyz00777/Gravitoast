@@ -259,6 +259,16 @@ struct HiddenSearchResult {
 
 type HiddenSearchJob = (Point, JoinHandle<HiddenSearchResult>);
 
+fn report_hidden_search_join<T>(logger: &DebugLogger, joined: thread::Result<T>) -> Option<T> {
+    match joined {
+        Ok(result) => Some(result),
+        Err(_) => {
+            logger.log("hidden search completed: outcome=worker_panicked");
+            None
+        }
+    }
+}
+
 fn hidden_search_result_is_current(
     result: &HiddenSearchResult,
     stamp: HiddenSearchStamp,
@@ -471,15 +481,57 @@ fn validate_hidden_candidate(
 
 #[cfg(test)]
 mod hidden_search_tests {
+    use std::fs;
     use std::time::{Duration, Instant};
 
     use super::{
         filter_aim_context_enemies, hidden_search_result_can_revalidate,
-        hidden_search_result_is_current, max_affordable_speed_tier,
-        should_probe_after_wire_unverified_stall, AimContext, HiddenSearchResult,
+        hidden_search_result_is_current, max_affordable_speed_tier, report_hidden_search_join,
+        should_probe_after_wire_unverified_stall, AimContext, DebugLogger, HiddenSearchResult,
         HiddenSearchStamp, ShotPlan, WireUnverifiedCache, WIRE_UNVERIFIED_PROBE_COOLDOWN,
     };
     use crate::protocol::Point;
+
+    fn test_logger(name: &str) -> (DebugLogger, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("newtonwars-{name}-{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        (
+            DebugLogger {
+                path: Some(path.clone()),
+            },
+            path,
+        )
+    }
+
+    #[test]
+    fn failed_hidden_search_join_logs_once_without_panic_payload() {
+        let (logger, path) = test_logger("failed-join");
+        let job = std::thread::spawn(|| panic!("sensitive panic payload"));
+
+        let result = report_hidden_search_join(&logger, job.join());
+
+        assert!(result.is_none());
+        let log = fs::read_to_string(&path).expect("join failure is logged");
+        assert_eq!(
+            log.matches("hidden search completed: outcome=worker_panicked")
+                .count(),
+            1
+        );
+        assert!(!log.contains("sensitive panic payload"));
+        fs::remove_file(path).expect("test log is removed");
+    }
+
+    #[test]
+    fn successful_hidden_search_join_preserves_result_without_failure_log() {
+        let (logger, path) = test_logger("successful-join");
+        let job = std::thread::spawn(|| 42);
+
+        let result = report_hidden_search_join(&logger, job.join());
+
+        assert_eq!(result, Some(42));
+        assert!(!path.exists());
+    }
 
     #[test]
     fn hidden_search_results_reject_stale_snapshot_or_path() {
@@ -4763,7 +4815,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                         {
                                             let (target, job) =
                                                 hidden_search_jobs.swap_remove(index);
-                                            if let Ok(result) = job.join() {
+                                            if let Some(result) =
+                                                report_hidden_search_join(&logger, job.join())
+                                            {
                                                 let target_key = (
                                                     result.target_id,
                                                     result.target,
