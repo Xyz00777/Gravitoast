@@ -709,7 +709,7 @@ fn sync_hidden_grid_with_mode_eval<G: GravityEvalContext>(
         }
     }
 
-    let cell_list = gravity.cell_residuals_list();
+    let cell_list = gravity.shared_cell_residuals_list();
     let adaptive_tiles = if adaptive_enabled {
         let adaptive_samples = gravity.adaptive_residual_samples();
         AdaptiveTiles::build(&adaptive_samples)

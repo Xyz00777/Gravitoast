@@ -377,7 +377,7 @@ pub struct GravitySnapshot {
     pub free_space: HashMap<(i32, i32), Vec<(f64, f64)>>,
     pub cached_planets: Option<Vec<PlanetRegion>>,
     unfiltered_regions: Vec<PlanetRegion>,
-    cached_residuals_list: Option<(Vec<(f64, f64, f64, f64)>, Vec<CellResidualEntry>)>,
+    cached_residuals_list: Option<(Vec<(f64, f64, f64, f64)>, Arc<[CellResidualEntry]>)>,
     runtime_config: RuntimeConfig,
 }
 
@@ -388,7 +388,7 @@ pub struct WorkerGravityCache {
     bound_key: Option<GravitySnapshotKey>,
     planets: Option<Vec<(f64, f64, f64, f64)>>,
     regions: Option<Vec<PlanetRegion>>,
-    residuals_list: Option<Vec<CellResidualEntry>>,
+    residuals_list: Option<Arc<[CellResidualEntry]>>,
     local_cells: HashMap<(i32, i32), (f64, f64, f64)>,
     local_residuals: HashMap<(i32, i32), (f64, f64, f64)>,
     local_accel: HashMap<(i32, i32), (f64, f64, f64)>,
@@ -404,7 +404,7 @@ pub(crate) trait GravityEvalContext {
     fn runtime_config(&self) -> RuntimeConfig;
     fn planet_regions(&mut self) -> Vec<PlanetRegion>;
     fn planet_tuple(&mut self) -> Vec<(f64, f64, f64, f64)>;
-    fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry>;
+    fn shared_cell_residuals_list(&mut self) -> Arc<[CellResidualEntry]>;
     fn adaptive_residual_samples(&mut self) -> Vec<crate::adaptive_gravity::Observation>;
 }
 
@@ -437,7 +437,7 @@ pub struct GravityField {
     pub residual_cache: HashMap<(i32, i32), (f64, f64, f64)>,
     residual_cells: HashMap<(i32, i32), (f64, f64, f64, usize)>,
     residual_version: isize,
-    cached_residuals_list: Option<Vec<CellResidualEntry>>,
+    cached_residuals_list: Option<Arc<[CellResidualEntry]>>,
     cached_residuals_samples: isize,
     cached_residuals_version: isize,
     trajectory_observations: Vec<TrajectoryObservation>,
@@ -590,7 +590,7 @@ impl GravityField {
             self.cached_planet_tuple
                 .as_ref()
                 .zip(self.cached_residuals_list.as_ref())
-                .map(|(planets, list)| (planets.clone(), list.clone()))
+                .map(|(planets, list)| (planets.clone(), Arc::clone(list)))
         } else {
             None
         };
@@ -696,16 +696,21 @@ impl GravityField {
 
     /// Return `(center_x, center_y, rx, ry, reliability, count)` on 50x50 sub-cells.
     pub fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry> {
+        self.shared_cell_residuals_list().to_vec()
+    }
+
+    /// Return the cached residual work list with shared ownership.
+    pub fn shared_cell_residuals_list(&mut self) -> Arc<[CellResidualEntry]> {
         if let Some(ref cached) = self.cached_residuals_list {
             if self.cached_residuals_samples == self.samples as isize
                 && self.cached_residuals_version == self.planet_version as isize
             {
-                return cached.clone();
+                return Arc::clone(cached);
             }
         }
         let planets = self.planet_tuple();
-        let out = compute_cell_residuals_list(&self.cells, &planets);
-        self.cached_residuals_list = Some(out.clone());
+        let out: Arc<[CellResidualEntry]> = compute_cell_residuals_list(&self.cells, &planets).into();
+        self.cached_residuals_list = Some(Arc::clone(&out));
         self.cached_residuals_samples = self.samples as isize;
         self.cached_residuals_version = self.planet_version as isize;
         out
@@ -3931,12 +3936,15 @@ impl WorkerGravityCache {
         self.resolve_planets(snapshot, use_cache)
     }
 
-    pub fn cell_residuals_list(&mut self, snapshot: &GravitySnapshot) -> Vec<CellResidualEntry> {
+    pub fn shared_cell_residuals_list(
+        &mut self,
+        snapshot: &GravitySnapshot,
+    ) -> Arc<[CellResidualEntry]> {
         let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
         if use_cache {
             if let Some(ref cached) = self.residuals_list {
                 self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
-                return cached.clone();
+                return Arc::clone(cached);
             }
         }
         let planets = self.resolve_planets(snapshot, use_cache);
@@ -3944,18 +3952,23 @@ impl WorkerGravityCache {
             if let Some((ref snap_planets, ref snap_list)) = snapshot.cached_residuals_list {
                 if *snap_planets == planets {
                     self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
-                    let list = snap_list.clone();
-                    self.residuals_list = Some(list.clone());
+                    let list = Arc::clone(snap_list);
+                    self.residuals_list = Some(Arc::clone(&list));
                     return list;
                 }
             }
         }
         self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
-        let list = compute_cell_residuals_list(&snapshot.cells, &planets);
+        let list: Arc<[CellResidualEntry]> =
+            compute_cell_residuals_list(&snapshot.cells, &planets).into();
         if use_cache {
-            self.residuals_list = Some(list.clone());
+            self.residuals_list = Some(Arc::clone(&list));
         }
         list
+    }
+
+    pub fn cell_residuals_list(&mut self, snapshot: &GravitySnapshot) -> Vec<CellResidualEntry> {
+        self.shared_cell_residuals_list(snapshot).to_vec()
     }
 
     pub(crate) fn adaptive_residual_samples(
@@ -4141,8 +4154,8 @@ impl GravityEvalContext for GravityField {
         GravityField::planet_tuple(self)
     }
 
-    fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry> {
-        GravityField::cell_residuals_list(self)
+    fn shared_cell_residuals_list(&mut self) -> Arc<[CellResidualEntry]> {
+        GravityField::shared_cell_residuals_list(self)
     }
 
     fn adaptive_residual_samples(&mut self) -> Vec<crate::adaptive_gravity::Observation> {
@@ -4183,8 +4196,8 @@ impl GravityEvalContext for SnapshotGravityEval<'_> {
         self.cache.planet_tuple(self.snapshot)
     }
 
-    fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry> {
-        self.cache.cell_residuals_list(self.snapshot)
+    fn shared_cell_residuals_list(&mut self) -> Arc<[CellResidualEntry]> {
+        self.cache.shared_cell_residuals_list(self.snapshot)
     }
 
     fn adaptive_residual_samples(&mut self) -> Vec<crate::adaptive_gravity::Observation> {
@@ -4596,6 +4609,45 @@ mod tests {
         assert!(gravity.acceleration_cache.is_empty());
         assert!(gravity.residual_cache.is_empty());
         assert!(gravity.residual_cells.is_empty());
+    }
+
+    #[test]
+    fn shared_residual_list_reuses_storage_and_preserves_order() {
+        let mut gravity = GravityField::new();
+        gravity.observe_drop_acceleration(Point::new(101.0, 101.0), Point::new(1.0, 2.0));
+        gravity.observe_drop_acceleration(Point::new(11.0, 11.0), Point::new(3.0, 4.0));
+
+        let first = gravity.shared_cell_residuals_list();
+        let second = gravity.shared_cell_residuals_list();
+
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 2);
+        assert!(first[0].0 < first[1].0);
+        assert_eq!(first[0], (11.0, 11.0, 3.0, 4.0, 1.0 / 6.0, 1));
+        assert_eq!(first[1], (101.0, 101.0, 1.0, 2.0, 1.0 / 6.0, 1));
+    }
+
+    #[test]
+    fn residual_list_snapshot_survives_sample_and_planet_invalidation() {
+        let mut gravity = GravityField::new();
+        gravity.observe_drop_acceleration(Point::new(11.0, 11.0), Point::new(3.0, 4.0));
+        let held = gravity.shared_cell_residuals_list();
+
+        gravity.observe_drop_acceleration(Point::new(12.0, 12.0), Point::new(5.0, 6.0));
+        let after_sample = gravity.shared_cell_residuals_list();
+
+        assert!(!std::sync::Arc::ptr_eq(&held, &after_sample));
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0], (11.0, 11.0, 3.0, 4.0, 1.0 / 6.0, 1));
+        assert_eq!(after_sample.len(), 1);
+        assert_eq!(after_sample[0].5, 2);
+
+        gravity.bump_planet_version();
+        let after_planet_version = gravity.shared_cell_residuals_list();
+
+        assert!(!std::sync::Arc::ptr_eq(&after_sample, &after_planet_version));
+        assert_eq!(after_sample, after_planet_version);
+        assert_eq!(after_sample[0].5, 2);
     }
 
     #[test]
