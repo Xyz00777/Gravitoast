@@ -7,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -46,7 +46,10 @@ mod cached_volley;
 pub mod energy;
 pub mod fire_debug;
 mod incoming;
+mod name_animation_stop;
 mod telemetry;
+
+use name_animation_stop::NameAnimationStop;
 
 pub const NAME_MAX_LENGTH: usize = 15;
 pub const NAME_ANIMATION_SPINNER: &[&str] = &["|", "/", "-", "\\"];
@@ -1979,7 +1982,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
         );
     }
 
-    let anim_stop = Arc::new(AtomicBool::new(false));
+    let anim_stop = Arc::new(NameAnimationStop::default());
     let mut anim_handle: Option<JoinHandle<()>> = None;
     if options.name_animation.is_some() || options.name_animation_frames.is_some() {
         let interval = options
@@ -2008,8 +2011,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                 let mut updated_at = Instant::now();
                 let max_tokens = (NAME_MAX_LENGTH + 3) as f64;
                 for frame in frames.iter().cycle() {
-                    thread::sleep(Duration::from_secs_f64(interval));
-                    if anim_stop_flag.load(Ordering::Relaxed) {
+                    if anim_stop_flag.wait(Duration::from_secs_f64(interval)) {
                         break;
                     }
                     let payload = format!("n {frame}\n");
@@ -6874,7 +6876,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
         }
     })();
 
-    anim_stop.store(true, Ordering::Relaxed);
+    anim_stop.stop();
     if let Some(h) = anim_handle {
         drop(limiter);
         let _ = h.join();
