@@ -435,6 +435,9 @@ pub struct GravityField {
     cached_planet_tuple: Option<Vec<(f64, f64, f64, f64)>>,
     planet_tuple_version: isize,
     pub residual_cache: HashMap<(i32, i32), (f64, f64, f64)>,
+    cache_metrics_enabled: bool,
+    cache_hits: u64,
+    cache_misses: u64,
     residual_cells: HashMap<(i32, i32), (f64, f64, f64, usize)>,
     residual_version: isize,
     cached_residuals_list: Option<Arc<[CellResidualEntry]>>,
@@ -478,6 +481,9 @@ impl GravityField {
             cached_planet_tuple: None,
             planet_tuple_version: -1,
             residual_cache: HashMap::new(),
+            cache_metrics_enabled: false,
+            cache_hits: 0,
+            cache_misses: 0,
             residual_cells: HashMap::new(),
             residual_version: -1,
             cached_residuals_list: None,
@@ -511,6 +517,17 @@ impl GravityField {
 
     pub fn coverage(&self) -> usize {
         self.cells.len()
+    }
+
+    pub(crate) fn set_cache_metrics_enabled(&mut self, enabled: bool) {
+        self.cache_metrics_enabled = enabled;
+    }
+
+    pub(crate) fn take_cache_metrics(&mut self) -> (u64, u64) {
+        let counts = (self.cache_hits, self.cache_misses);
+        self.cache_hits = 0;
+        self.cache_misses = 0;
+        counts
     }
 
     pub fn trajectory_observations(&self) -> &[TrajectoryObservation] {
@@ -583,7 +600,8 @@ impl GravityField {
         key: GravitySnapshotKey,
         unfiltered_regions: Vec<PlanetRegion>,
     ) -> GravitySnapshot {
-        let cached_residuals_list = if self.cached_residuals_samples == self.samples as isize
+        let cached_residuals_list = if !self.cache_metrics_enabled
+            && self.cached_residuals_samples == self.samples as isize
             && self.cached_residuals_version == self.planet_version as isize
             && self.planet_tuple_version == self.planet_version as isize
         {
@@ -784,7 +802,13 @@ impl GravityField {
             (py / RESIDUAL_GRID).floor() as i32,
         );
         if let Some(&cached) = self.residual_cache.get(&key) {
+            if self.cache_metrics_enabled {
+                self.cache_hits = self.cache_hits.saturating_add(1);
+            }
             return cached;
+        }
+        if self.cache_metrics_enabled {
+            self.cache_misses = self.cache_misses.saturating_add(1);
         }
         let result = self.compute_residual_at_key(key);
         self.residual_cache.insert(key, result);
@@ -2960,6 +2984,8 @@ impl GravityField {
     }
 
     pub fn clear(&mut self) {
+        self.cache_hits = 0;
+        self.cache_misses = 0;
         self.cells.clear();
         self.samples = 0;
         self.paths_seen = 0;
@@ -4503,6 +4529,38 @@ mod tests {
         PlanetRegion, TrajectoryObservation, WorkerGravityCache,
     };
     use crate::protocol::{Planet, Point};
+
+    #[test]
+    fn residual_cache_metrics_are_opt_in_and_count_hits() {
+        // Given metrics disabled by default, When one residual key is read,
+        // Then no diagnostic counters are maintained.
+        let mut disabled = GravityField::new();
+        disabled.residual_at_xy(40.0, 60.0);
+        disabled.residual_at_xy(40.0, 60.0);
+        assert_eq!(disabled.take_cache_metrics(), (0, 0));
+
+        // Given cache metrics enabled, When one key misses then hits,
+        // Then only those diagnostic events are reported.
+        let mut enabled = GravityField::new();
+        enabled.set_cache_metrics_enabled(true);
+        enabled.residual_at_xy(40.0, 60.0);
+        enabled.residual_at_xy(40.0, 60.0);
+        assert_eq!(enabled.take_cache_metrics(), (1, 1));
+        assert_eq!(enabled.take_cache_metrics(), (0, 0));
+    }
+
+    #[test]
+    fn clear_resets_cache_metrics_without_disabling_them() {
+        let mut field = GravityField::new();
+        field.set_cache_metrics_enabled(true);
+        field.residual_at_xy(40.0, 60.0);
+        field.residual_at_xy(40.0, 60.0);
+
+        field.clear();
+        field.residual_at_xy(40.0, 60.0);
+
+        assert_eq!(field.take_cache_metrics(), (0, 1));
+    }
 
     #[test]
     fn close_binary_planet_contact_with_opposite_normal_is_not_merged() {

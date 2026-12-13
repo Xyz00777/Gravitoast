@@ -100,6 +100,7 @@ pub mod energy;
 pub mod fire_debug;
 mod incoming;
 mod name_animation_stop;
+mod perf_metrics;
 mod telemetry;
 
 use name_animation_stop::NameAnimationStop;
@@ -2498,6 +2499,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut comparison_truth_fresh = false;
     let mut gravity = GravityField::new();
     gravity.set_runtime_config(runtime_config);
+    let mut perf_metrics = perf_metrics::PerfMetrics::from_env();
+    gravity.set_cache_metrics_enabled(perf_metrics.gravity_enabled());
     let mut feedback = AimFeedback::new();
     let mut informed = false;
     let mut compare_announced = false;
@@ -2668,9 +2671,23 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                             .map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
                     )
                 });
-                let fire_report =
-                    if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
-                        let report = fire_debug.report(&fire_debug::FireReport {
+                let gravity_counts = if perf_metrics.gravity_enabled() {
+                    gravity.take_cache_metrics()
+                } else {
+                    (0, 0)
+                };
+                let campaign_report = perf_metrics.report(
+                    gravity_counts,
+                    (gravity.acceleration_cache.len(), gravity.residual_cache.len()),
+                );
+                let telemetry_line = match (telemetry_line, campaign_report) {
+                    (Some(telemetry), Some(campaign)) => Some(format!("{telemetry}\n{campaign}")),
+                    (Some(telemetry), None) => Some(telemetry),
+                    (None, Some(campaign)) => Some(campaign),
+                    (None, None) => None,
+                };
+                let fire_report = if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
+                    let report = fire_debug.report(&fire_debug::FireReport {
                             now_s,
                             energy: _last_known_energy,
                             live_shots: live_own_shots,
@@ -5785,6 +5802,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                             }
 
                             let planning_ms = planning_started.elapsed().as_secs_f64() * 1000.0;
+                            perf_metrics.record_planning(planning_ms);
                             if plan.is_none()
                                 && handout_planning
                                 && gravity.paths_seen < 12
