@@ -8,9 +8,10 @@ use std::sync::Arc;
 static NEXT_GRAVITY_FIELD_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::protocol::{Point, Planet, BATTLEFIELD_H, BATTLEFIELD_W};
+use crate::runtime_config::RuntimeConfig;
 use crate::thread_pool::global_pool;
 use crate::trajectory_fit::{
-    fit_planets_with_contacts, holdout_accepts_planets,
+    fit_planets_with_contacts_and_coupled, holdout_accepts_planets,
     removal_preserves_local_trajectory_loss, PlanetFit, TrajectoryObservation,
 };
 
@@ -61,23 +62,6 @@ pub fn spawn_band_ok(
     let min_p = potentials.iter().copied().fold(f64::INFINITY, f64::min);
     let max_p = potentials.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     max_p - min_p <= SPAWN_POTENTIAL_BAND + tolerance
-}
-
-fn handout_spawn_filter_enabled() -> bool {
-    let mode_ok = matches!(
-        std::env::var("NW_HANDOUT_MODE").ok().as_deref(),
-        Some("handout") | Some("combined")
-    );
-    let spawn_ok = std::env::var("NW_HANDOUT_SPAWN").ok().as_deref() == Some("1");
-    mode_ok && spawn_ok
-}
-
-fn hidden_accuracy_enabled() -> bool {
-    std::env::var("NW_HIDDEN_ACCURACY").ok().as_deref() != Some("0")
-}
-
-fn subcell_discovery_enabled() -> bool {
-    std::env::var("NW_GRAVITY_SUBCELL_DISCOVERY").ok().as_deref() != Some("0")
 }
 
 /// Independent A/B toggle for immutable gravity snapshots and worker-local caches.
@@ -394,6 +378,7 @@ pub struct GravitySnapshot {
     pub cached_planets: Option<Vec<PlanetRegion>>,
     unfiltered_regions: Vec<PlanetRegion>,
     cached_residuals_list: Option<(Vec<(f64, f64, f64, f64)>, Vec<CellResidualEntry>)>,
+    runtime_config: RuntimeConfig,
 }
 
 /// Worker-local mutable evaluation scratch/cache bound to a validated [`GravitySnapshotKey`].
@@ -416,6 +401,7 @@ pub(crate) trait GravityEvalContext {
     fn samples(&self) -> usize;
     fn cells_len(&self) -> usize;
     fn paths_seen(&self) -> usize;
+    fn runtime_config(&self) -> RuntimeConfig;
     fn planet_regions(&mut self) -> Vec<PlanetRegion>;
     fn planet_tuple(&mut self) -> Vec<(f64, f64, f64, f64)>;
     fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry>;
@@ -458,6 +444,7 @@ pub struct GravityField {
     primary_traces_seen: usize,
     cached_snapshot: Option<Arc<GravitySnapshot>>,
     snapshot_telemetry: GravityCacheTelemetry,
+    runtime_config: Option<RuntimeConfig>,
 }
 
 pub struct ReadonlyFieldEvaluator<'a> {
@@ -500,7 +487,26 @@ impl GravityField {
             primary_traces_seen: 0,
             cached_snapshot: None,
             snapshot_telemetry: GravityCacheTelemetry::default(),
+            runtime_config: None,
         }
+    }
+
+    /// Install an immutable startup configuration on this gravity field.
+    pub fn set_runtime_config(&mut self, config: RuntimeConfig) {
+        self.runtime_config = Some(config);
+        self.cached_snapshot = None;
+        self.cached_planet_tuple = None;
+        self.planet_tuple_version = -1;
+    }
+
+    /// Return the installed startup configuration, or resolve from env for standalone callers.
+    pub fn runtime_config(&self) -> RuntimeConfig {
+        self.runtime_config.unwrap_or_else(RuntimeConfig::from_env)
+    }
+
+    /// Return the installed startup configuration if one was explicitly configured.
+    pub fn configured_runtime_config(&self) -> Option<RuntimeConfig> {
+        self.runtime_config
     }
 
     pub fn coverage(&self) -> usize {
@@ -519,7 +525,10 @@ impl GravityField {
         &self,
         regions: &[PlanetRegion],
     ) -> ReadonlyFieldEvaluator<'_> {
-        ReadonlyFieldEvaluator::new(self, planet_tuple_from_regions(regions))
+        ReadonlyFieldEvaluator::new(
+            self,
+            planet_tuple_from_regions(regions, self.runtime_config().hidden_accuracy),
+        )
     }
 
     #[cfg(test)]
@@ -597,6 +606,7 @@ impl GravityField {
             cached_planets: self.cached_planets.clone(),
             unfiltered_regions,
             cached_residuals_list,
+            runtime_config: self.runtime_config(),
         }
     }
 
@@ -661,7 +671,8 @@ impl GravityField {
             || self.planet_tuple_version != self.planet_version as isize
         {
             let regions = self.planet_regions(&[], &[]);
-            let new_tuple = planet_tuple_from_regions(&regions);
+            let new_tuple =
+                planet_tuple_from_regions(&regions, self.runtime_config().hidden_accuracy);
             if self.cached_planet_tuple.as_ref() != Some(&new_tuple) {
                 self.cached_planet_tuple = Some(new_tuple);
                 self.residual_cells.clear();
@@ -677,7 +688,10 @@ impl GravityField {
                 return cached.clone();
             }
         }
-        planet_tuple_from_regions(&self.planet_regions_readonly(&[], &[]))
+        planet_tuple_from_regions(
+            &self.planet_regions_readonly(&[], &[]),
+            self.runtime_config().hidden_accuracy,
+        )
     }
 
     /// Return `(center_x, center_y, rx, ry, reliability, count)` on 50x50 sub-cells.
@@ -1881,7 +1895,7 @@ impl GravityField {
         }
         let mut keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
         keys.sort_unstable();
-        let res_samples = if subcell_discovery_enabled() {
+        let res_samples = if self.runtime_config().gravity_subcell_discovery {
             let samples = discovery::subcell_residual_samples(&self.cells, &self.impact_clusters);
             if samples.len() >= 4 {
                 samples
@@ -2788,10 +2802,11 @@ impl GravityField {
                 .iter()
                 .map(|cluster| cluster.contacts.clone())
                 .collect();
-            let fitted = fit_planets_with_contacts(
+            let fitted = fit_planets_with_contacts_and_coupled(
                 &self.trajectory_observations,
                 &initial,
                 &contacts,
+                self.runtime_config().experiment_coupled_fit,
             );
             if fitted.final_loss < fitted.initial_loss {
                 let candidate_clusters: Vec<ImpactCluster> = fitted
@@ -3000,7 +3015,7 @@ impl GravityField {
     ) -> Vec<(f64, f64, f64)> {
         let exclusions = dedup_points(player_positions, spawn_points);
         let regions = self.planet_regions(player_positions, spawn_points);
-        let acc_flag = hidden_accuracy_enabled();
+        let acc_flag = self.runtime_config().hidden_accuracy;
         let mut result = Vec::new();
         for region in regions {
             let mut confidence = 1.0;
@@ -3064,7 +3079,12 @@ impl GravityField {
             .as_deref()
             .map(<[PlanetRegion]>::to_vec)
             .unwrap_or_else(|| self.compute_planets(self.impact_clusters.clone()).0);
-        filter_planet_regions_from(base_regions, player_positions, spawn_points)
+        filter_planet_regions_from(
+            base_regions,
+            player_positions,
+            spawn_points,
+            self.runtime_config().handout_spawn_filter_enabled(),
+        )
     }
 
     fn refresh_planets(&mut self) {
@@ -3366,8 +3386,9 @@ impl GravityField {
     fn filter_handout_spawn_regions(
         regions: Vec<PlanetRegion>,
         spawn_points: &[Point],
+        enabled: bool,
     ) -> Vec<PlanetRegion> {
-        if !handout_spawn_filter_enabled() {
+        if !enabled {
             return regions;
         }
         regions
@@ -3408,8 +3429,10 @@ impl GravityField {
 
 }
 
-fn planet_tuple_from_regions(regions: &[PlanetRegion]) -> Vec<(f64, f64, f64, f64)> {
-    let acc_flag = hidden_accuracy_enabled();
+fn planet_tuple_from_regions(
+    regions: &[PlanetRegion],
+    acc_flag: bool,
+) -> Vec<(f64, f64, f64, f64)> {
     regions
         .iter()
         .map(|region| {
@@ -3435,6 +3458,7 @@ fn filter_planet_regions_from(
     base_regions: Vec<PlanetRegion>,
     player_positions: &[Point],
     spawn_points: &[Point],
+    handout_spawn_filter: bool,
 ) -> Vec<PlanetRegion> {
     let exclusions = dedup_points(player_positions, spawn_points);
     let regions = base_regions
@@ -3453,7 +3477,7 @@ fn filter_planet_regions_from(
             region
         })
         .collect();
-    GravityField::filter_handout_spawn_regions(regions, spawn_points)
+    GravityField::filter_handout_spawn_regions(regions, spawn_points, handout_spawn_filter)
 }
 
 fn max_clear_radius_in(free_space: &HashMap<(i32, i32), Vec<(f64, f64)>>, x: f64, y: f64) -> f64 {
@@ -3664,11 +3688,15 @@ impl GravitySnapshot {
             self.unfiltered_regions.clone(),
             player_positions,
             spawn_points,
+            self.runtime_config.handout_spawn_filter_enabled(),
         )
     }
 
     pub fn planet_tuple(&self) -> Vec<(f64, f64, f64, f64)> {
-        planet_tuple_from_regions(&self.planet_regions(&[], &[]))
+        planet_tuple_from_regions(
+            &self.planet_regions(&[], &[]),
+            self.runtime_config.hidden_accuracy,
+        )
     }
 
     pub(crate) fn adaptive_residual_samples(
@@ -3838,7 +3866,7 @@ impl WorkerGravityCache {
         self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
         let computed = if use_cache {
             let regions = self.resolve_default_regions(snapshot, true);
-            planet_tuple_from_regions(&regions)
+            planet_tuple_from_regions(&regions, snapshot.runtime_config.hidden_accuracy)
         } else {
             snapshot.planet_tuple()
         };
@@ -3882,7 +3910,12 @@ impl WorkerGravityCache {
         } else {
             snapshot.unfiltered_regions.clone()
         };
-        filter_planet_regions_from(base, player_positions, spawn_points)
+        filter_planet_regions_from(
+            base,
+            player_positions,
+            spawn_points,
+            snapshot.runtime_config.handout_spawn_filter_enabled(),
+        )
     }
 
     pub fn try_planet_tuple(
@@ -4096,6 +4129,10 @@ impl GravityEvalContext for GravityField {
         self.paths_seen
     }
 
+    fn runtime_config(&self) -> RuntimeConfig {
+        GravityField::runtime_config(self)
+    }
+
     fn planet_regions(&mut self) -> Vec<PlanetRegion> {
         GravityField::planet_regions(self, &[], &[])
     }
@@ -4132,6 +4169,10 @@ impl GravityEvalContext for SnapshotGravityEval<'_> {
 
     fn paths_seen(&self) -> usize {
         self.snapshot.paths_seen
+    }
+
+    fn runtime_config(&self) -> RuntimeConfig {
+        self.snapshot.runtime_config
     }
 
     fn planet_regions(&mut self) -> Vec<PlanetRegion> {

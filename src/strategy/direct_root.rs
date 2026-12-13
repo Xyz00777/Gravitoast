@@ -416,10 +416,6 @@ fn evaluate_pair(
     Some((plan, quality))
 }
 
-pub(super) fn enabled(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
 pub(super) const fn early_enabled(enabled: bool, paths_seen: usize, min_slingshots: usize) -> bool {
     enabled && paths_seen > 0 && paths_seen < 4 && min_slingshots == 0
 }

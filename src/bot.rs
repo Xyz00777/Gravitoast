@@ -19,8 +19,8 @@ use crate::gravity::{
     GravitySnapshot, SnapshotGravityEval, WorkerGravityCache,
 };
 use crate::handout::{
-    drop_acceleration, empirical_plan, handout_active, handout_mode, reverse_trace_candidates,
-    ExternalArc, HandoutMode, ReverseInput,
+    drop_acceleration, empirical_plan, handout_active, reverse_trace_candidates, ExternalArc,
+    HandoutMode, ReverseInput,
 };
 use crate::hidden_wire::{
     constrained_hidden_shot_safe, engaged_wire_plan_plausible, retry_hidden_route,
@@ -33,6 +33,7 @@ use crate::protocol::{
     Planet, Point, ServerConfig, ServerMessage, BATTLEFIELD_H, BATTLEFIELD_W, ENERGY_RESERVE,
     PLAYER_RADIUS, PROTOCOL_VERSION,
 };
+use crate::runtime_config::{RuntimeConfig, StartupHandoutMode};
 use crate::strategy::{
     available_speeds, choose_hidden_fast_followup_eval, choose_hidden_multishot,
     choose_hidden_multishot_eval, choose_hidden_quick_opener, choose_informed_multishot,
@@ -91,6 +92,7 @@ pub struct Options {
     pub threads: Option<usize>,
     pub audit_resets: bool,
     pub debug_log_path: Option<PathBuf>,
+    pub runtime_config: Option<RuntimeConfig>,
 }
 
 impl Options {
@@ -122,6 +124,7 @@ impl Options {
             threads: None,
             audit_resets: false,
             debug_log_path: None,
+            runtime_config: None,
         }
     }
 }
@@ -1578,18 +1581,6 @@ fn run_dummy(
     }
 }
 
-fn replay_capture_enabled() -> bool {
-    env::var("NW_REPLAY_CAPTURE").ok().as_deref() == Some("1")
-}
-
-fn hidden_pipeline_enabled() -> bool {
-    env::var("NW_HIDDEN_PIPELINE").ok().as_deref() != Some("0")
-}
-
-fn hidden_accuracy_enabled() -> bool {
-    env::var("NW_HIDDEN_ACCURACY").ok().as_deref() != Some("0")
-}
-
 fn update_energy_stall_below_10(
     state: Option<(f64, f64)>,
     now: f64,
@@ -2056,13 +2047,20 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
             "--compare-real-planets cannot be combined with --hidden-planner",
         ));
     }
-    if let Some(threads) = options.threads {
+    let runtime_config = options
+        .runtime_config
+        .unwrap_or_else(RuntimeConfig::from_env);
+    if let Some(threads) = options.threads.or(runtime_config.threads) {
         set_global_thread_count(threads);
     }
     let session_start = Instant::now();
     let mono_secs = |inst: Instant| inst.saturating_duration_since(session_start).as_secs_f64();
 
-    let selected_handout_mode = handout_mode();
+    let selected_handout_mode = match runtime_config.handout_mode {
+        StartupHandoutMode::Off => HandoutMode::Off,
+        StartupHandoutMode::Handout => HandoutMode::Handout,
+        StartupHandoutMode::Combined => HandoutMode::Combined,
+    };
     let (handout_enabled, handout_first) = match selected_handout_mode {
         HandoutMode::Off => (false, false),
         HandoutMode::Handout => (true, true),
@@ -2073,10 +2071,10 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
         "session start: host={} port={} mode={} name={}",
         options.host, options.port, options.mode, options.name
     ));
-    let replay_capture = replay_capture_enabled();
-    let hidden_pipeline = hidden_pipeline_enabled();
+    let replay_capture = runtime_config.replay_capture;
+    let hidden_pipeline = runtime_config.hidden_pipeline;
     let effective_max_shots = MAX_ACTIVE_SHOTS;
-    let hidden_acc = hidden_accuracy_enabled();
+    let hidden_acc = runtime_config.hidden_accuracy;
 
     let loopback = is_loopback_host(&options.host, options.port);
     let base_byte_rate = options.remote_byte_rate.unwrap_or(if loopback {
@@ -2189,6 +2187,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut comparison_truth_planets: Vec<Planet> = Vec::new();
     let mut comparison_truth_fresh = false;
     let mut gravity = GravityField::new();
+    gravity.set_runtime_config(runtime_config);
     let mut feedback = AimFeedback::new();
     let mut informed = false;
     let mut compare_announced = false;
@@ -2246,6 +2245,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut hidden_search_recent: HashMap<Point, (Instant, f64)> = HashMap::new();
     let mut hidden_search_epoch = round_epoch;
     let mut wire_unverified_cache = WireUnverifiedCache::default();
+    let use_gravity_snapshot = gravity_snapshot_enabled();
     let mut last_unverified_probe_at: Option<Instant> = None;
     let mut peer_last_primary_shot: HashMap<u32, f64> = HashMap::new();
     let mut awaiting_launch_ack = false;
@@ -5207,7 +5207,6 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                         let search_job_limit =
                                             (crate::thread_pool::global_pool().num_threads() / 3)
                                                 .clamp(1, 3);
-                                        let use_gravity_snapshot = gravity_snapshot_enabled();
                                         let mut search_snapshot: Option<Arc<GravitySnapshot>> =
                                             None;
                                         for (index, target) in ranked_targets {
@@ -7229,8 +7228,12 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
         return Err(2);
     }
 
+    let runtime_config = RuntimeConfig::from_env();
+    let effective_debug = debug_level.max(fire_debug::DebugLevel::from_startup_level(
+        runtime_config.debug_level,
+    ));
     let mut opts = Options::new(host, port, mode, name);
-    opts.debug_level = debug_level.max(fire_debug::DebugLevel::from_env());
+    opts.debug_level = effective_debug;
     opts.name_animation = preset;
     opts.name_animation_frames = name_animation_frames;
     opts.name_animation_interval = name_animation_interval;
@@ -7246,6 +7249,8 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     opts.protocol_version = protocol_version;
     opts.threads = threads;
     opts.audit_resets = audit_resets;
+    opts.runtime_config =
+        Some(runtime_config.with_cli_overrides(effective_debug.to_startup_level(), threads));
     Ok(opts)
 }
 

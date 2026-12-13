@@ -707,7 +707,7 @@ pub fn retry_hidden_route(
     original: &ShotPlan,
     context: &mut WireValidationContext<'_>,
 ) -> Option<WirePlanChoice> {
-    if std::env::var("NW_HIDDEN_ROUTE_RETRY").ok().as_deref() != Some("1")
+    if !context.gravity.runtime_config().hidden_route_retry
         || context.min_slingshots != 0
         || context.gravity.paths_seen < 4
     {

@@ -356,7 +356,7 @@ pub struct PlannerGridMetadata {
 
 /// Returns metadata for the exact cached grid identity without building or refitting it.
 pub fn cached_hidden_grid_metadata(gravity: &GravityField) -> Option<PlannerGridMetadata> {
-    let mode = if std::env::var("NW_HIDDEN_ADAPTIVE_GRID").ok().as_deref() == Some("1") {
+    let mode = if gravity.runtime_config().hidden_adaptive_grid {
         HiddenGridMode::Adaptive
     } else {
         HiddenGridMode::Fixed
@@ -402,14 +402,33 @@ pub fn cached_hidden_grid_metadata_with_mode(
 
 #[cfg(test)]
 mod planner_grid_snapshot_tests {
-    use super::{cached_hidden_grid_metadata, hidden_grid_cache};
+    use super::{cached_hidden_grid_metadata, hidden_grid_cache, sync_hidden_grid};
     use crate::gravity::GravityField;
+    use crate::runtime_config::RuntimeConfig;
 
     #[test]
     fn planner_metadata_lookup_does_not_wait_for_cache_lock() {
         let gravity = GravityField::new();
         let _guard = hidden_grid_cache().lock().unwrap();
         assert!(cached_hidden_grid_metadata(&gravity).is_none());
+    }
+
+    #[test]
+    fn installed_runtime_config_controls_grid_and_survives_clear() {
+        let mut gravity = GravityField::new();
+        let cfg = RuntimeConfig {
+            hidden_adaptive_grid: true,
+            ..RuntimeConfig::default()
+        };
+        gravity.set_runtime_config(cfg);
+
+        // Even if process env does not enable NW_HIDDEN_ADAPTIVE_GRID, installed config wins.
+        let (_, grid) = sync_hidden_grid(&mut gravity);
+        assert!(grid.adaptive_enabled());
+        assert!(cached_hidden_grid_metadata(&gravity).is_some());
+
+        gravity.clear();
+        assert_eq!(gravity.configured_runtime_config(), Some(cfg));
     }
 }
 
@@ -494,7 +513,7 @@ fn sync_mature_hidden_grid_eval<G: GravityEvalContext>(
     let samples = gravity.samples();
     let cells_len = gravity.cells_len();
     let current_planets = gravity.planet_tuple();
-    let adaptive_enabled = std::env::var("NW_HIDDEN_ADAPTIVE_GRID").ok().as_deref() == Some("1");
+    let adaptive_enabled = gravity.runtime_config().hidden_adaptive_grid;
     {
         let guard = hidden_mature_grid_cache().lock().unwrap();
         if let Some(cached) = guard.as_ref() {
@@ -640,7 +659,7 @@ pub fn sync_hidden_grid_snapshot(
 fn sync_hidden_grid_eval<G: GravityEvalContext>(
     gravity: &mut G,
 ) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
-    let mode = if std::env::var("NW_HIDDEN_ADAPTIVE_GRID").ok().as_deref() == Some("1") {
+    let mode = if gravity.runtime_config().hidden_adaptive_grid {
         HiddenGridMode::Adaptive
     } else {
         HiddenGridMode::Fixed
@@ -3073,12 +3092,14 @@ fn select_hidden_finalists(
     finalists
 }
 
-fn clearance_adjusted_cost(cost: f64, miss: f64, confidence: f64, clearance: f64) -> f64 {
-    if std::env::var("NW_HIDDEN_CLEARANCE_RANK").ok().as_deref() != Some("0")
-        && miss <= PLAYER_RADIUS
-        && confidence >= 0.30
-        && clearance < 1e29
-    {
+fn clearance_adjusted_cost(
+    cost: f64,
+    miss: f64,
+    confidence: f64,
+    clearance: f64,
+    clearance_rank_enabled: bool,
+) -> f64 {
+    if clearance_rank_enabled && miss <= PLAYER_RADIUS && confidence >= 0.30 && clearance < 1e29 {
         cost + (18.0 - clearance).max(0.0) * 0.12 - 0.015 * clearance.clamp(0.0, 120.0)
     } else {
         cost
@@ -3205,6 +3226,7 @@ fn choose_hidden_mature_shot<G: GravityEvalContext>(
     crashed_angles: &[(f64, f64)],
     exhausted_targets: &HashSet<(Point, u64)>,
     fast_multishot: bool,
+    direct_root_enabled: bool,
 ) -> Option<ShotPlan> {
     if context.enemies.is_empty() {
         return None;
@@ -3252,9 +3274,7 @@ fn choose_hidden_mature_shot<G: GravityEvalContext>(
     let enemy_weights = &context.enemy_weights;
     let mut best_extended: Option<(f64, ShotPlan)> = None;
 
-    if std::env::var("NW_EXPERIMENT_DIRECT_ROOT").ok().as_deref() != Some("0")
-        && min_slingshots == 0
-    {
+    if direct_root_enabled && min_slingshots == 0 {
         let request = direct_root::Search {
             context,
             planets: &planets,
@@ -3806,7 +3826,8 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
     if let Some(ref mut alts) = alternate_plans {
         alts.clear();
     }
-    let hit_robustness_enabled = std::env::var("NW_HIDDEN_HIT_ROBUST").ok().as_deref() != Some("0");
+    let runtime_cfg = gravity.runtime_config();
+    let hit_robustness_enabled = runtime_cfg.hidden_hit_robust;
     let min_slingshots = context.min_slingshots;
     let paths_seen = gravity.paths_seen();
     let speeds = if min_slingshots > 0 {
@@ -3844,6 +3865,7 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
             crashed_angles,
             exhausted_targets,
             fast_multishot,
+            runtime_cfg.experiment_direct_root,
         ) {
             return Some(mature_plan);
         }
@@ -3913,7 +3935,7 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
                     .any(|&bang| angle_delta_deg(inf_plan.angle, bang).abs() <= 1.4)
             {
                 let mut selected_plan = inf_plan.clone();
-                if std::env::var("NW_HIDDEN_MASS_ROBUST").ok().as_deref() == Some("1") {
+                if runtime_cfg.hidden_mass_robust {
                     let mut cands = vec![inf_plan.clone()];
                     for scale in [0.9, 1.1] {
                         let model: Vec<Planet> = detected_planets
@@ -4097,11 +4119,7 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
 
     let (planets_tuple, hid_grid) = sync_hidden_grid_eval(gravity);
     if direct_root::early_enabled(
-        direct_root::enabled(
-            std::env::var("NW_EXPERIMENT_EARLY_DIRECT_ROOT")
-                .ok()
-                .as_deref(),
-        ),
+        runtime_cfg.experiment_early_direct_root,
         paths_seen,
         min_slingshots,
     ) {
@@ -4157,9 +4175,8 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
     } else {
         3.5
     };
-    let clearance_extra = std::env::var("NW_HIDDEN_CLEARANCE")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
+    let clearance_extra = runtime_cfg
+        .hidden_clearance
         .unwrap_or(default_clearance)
         .max(0.0);
     let obstacle_data: Vec<(f64, f64, f64, f64)> = obstacles
@@ -5007,7 +5024,13 @@ fn choose_hidden_shot_impl<G: GravityEvalContext>(
             }
             - engagement_bonus
             - target_bonus;
-        let cost = clearance_adjusted_cost(raw_cost, best_miss, best_cert, best_clearance);
+        let cost = clearance_adjusted_cost(
+            raw_cost,
+            best_miss,
+            best_cert,
+            best_clearance,
+            runtime_cfg.hidden_clearance_rank,
+        );
         let not_hit = best_miss > PLAYER_RADIUS || best_cert < 0.30;
 
         let mut neighbor_robust = false;
