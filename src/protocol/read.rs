@@ -17,6 +17,13 @@ pub fn read_exact_bytes<R: Read>(reader: &mut R, size: usize) -> io::Result<Vec<
 }
 
 #[inline]
+fn read_exact_array<R: Read, const N: usize>(reader: &mut R) -> io::Result<[u8; N]> {
+    let mut buf = [0; N];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+#[inline]
 pub fn u32_le(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -75,14 +82,14 @@ pub fn read_server_message<R: Read>(
     reader: &mut R,
     protocol_version: u32,
 ) -> io::Result<ServerMessage> {
-    let hdr = read_exact_bytes(reader, 8)?;
+    let hdr = read_exact_array::<_, 8>(reader)?;
     let msg_type = u32_le(&hdr[0..4]);
     let player_id = u32_le(&hdr[4..8]);
     match msg_type {
         1 => Ok(ServerMessage::OwnId(player_id)),
         2 => Ok(ServerMessage::PlayerLeave(player_id)),
         3 => {
-            let b = read_exact_bytes(reader, 8)?;
+            let b = read_exact_array::<_, 8>(reader)?;
             let x = f32_le(&b[0..4]) as f64;
             let y = f32_le(&b[4..8]) as f64;
             Ok(ServerMessage::PlayerPos {
@@ -92,7 +99,7 @@ pub fn read_server_message<R: Read>(
         }
         5 => {
             if protocol_version >= 10 {
-                let b = read_exact_bytes(reader, 28)?;
+                let b = read_exact_array::<_, 28>(reader)?;
                 Ok(ServerMessage::ShotBegin {
                     player_id,
                     angle: f64_le(&b[0..8]),
@@ -101,7 +108,7 @@ pub fn read_server_message<R: Read>(
                     round_id: Some(u32_le(&b[24..28])),
                 })
             } else {
-                let b = read_exact_bytes(reader, 16)?;
+                let b = read_exact_array::<_, 16>(reader)?;
                 Ok(ServerMessage::ShotBegin {
                     player_id,
                     angle: f64_le(&b[0..8]),
@@ -113,7 +120,7 @@ pub fn read_server_message<R: Read>(
         }
         6 => {
             let (angle, speed, count, shot_id, round_id) = if protocol_version >= 10 {
-                let b = read_exact_bytes(reader, 32)?;
+                let b = read_exact_array::<_, 32>(reader)?;
                 (
                     f64_le(&b[0..8]),
                     f64_le(&b[8..16]),
@@ -122,7 +129,7 @@ pub fn read_server_message<R: Read>(
                     Some(u32_le(&b[28..32])),
                 )
             } else {
-                let b = read_exact_bytes(reader, 20)?;
+                let b = read_exact_array::<_, 20>(reader)?;
                 (
                     f64_le(&b[0..8]),
                     f64_le(&b[8..16]),
@@ -131,10 +138,10 @@ pub fn read_server_message<R: Read>(
                     None,
                 )
             };
-            let byte_len = checked_shot_path_bytes(count)?;
-            let raw = read_exact_bytes(reader, byte_len)?;
+            let _ = checked_shot_path_bytes(count)?;
             let mut path = reserve_records(count)?;
-            for chunk in raw.chunks_exact(8) {
+            for _ in 0..count {
+                let chunk = read_exact_array::<_, 8>(reader)?;
                 path.push(Point::new(
                     f32_le(&chunk[0..4]) as f64,
                     f32_le(&chunk[4..8]) as f64,
@@ -150,11 +157,11 @@ pub fn read_server_message<R: Read>(
             })
         }
         7 => {
-            let b = read_exact_bytes(reader, 4)?;
+            let b = read_exact_array::<_, 4>(reader)?;
             Ok(ServerMessage::GameMode(u32_le(&b[0..4])))
         }
         8 => {
-            let b = read_exact_bytes(reader, 8)?;
+            let b = read_exact_array::<_, 8>(reader)?;
             Ok(ServerMessage::OwnEnergy {
                 player_id,
                 energy: f64_le(&b[0..8]),
@@ -162,7 +169,7 @@ pub fn read_server_message<R: Read>(
         }
         9 => {
             let count = player_id as usize;
-            let sz_b = read_exact_bytes(reader, 4)?;
+            let sz_b = read_exact_array::<_, 4>(reader)?;
             let record_size = u32_le(&sz_b[0..4]) as usize;
             if record_size != 32 {
                 return Err(io::Error::new(
@@ -170,10 +177,10 @@ pub fn read_server_message<R: Read>(
                     format!("unsupported planet record size: {record_size}"),
                 ));
             }
-            let byte_len = checked_planet_record_bytes(count)?;
-            let raw = read_exact_bytes(reader, byte_len)?;
+            let _ = checked_planet_record_bytes(count)?;
             let mut planets = reserve_records(count)?;
-            for chunk in raw.chunks_exact(32) {
+            for _ in 0..count {
+                let chunk = read_exact_array::<_, 32>(reader)?;
                 planets.push(Planet::new(
                     f64_le(&chunk[0..8]),
                     f64_le(&chunk[8..16]),
@@ -184,11 +191,11 @@ pub fn read_server_message<R: Read>(
             Ok(ServerMessage::Planets(planets))
         }
         12 => {
-            let b = read_exact_bytes(reader, 4)?;
+            let b = read_exact_array::<_, 4>(reader)?;
             Ok(ServerMessage::RoundId(u32_le(&b[0..4])))
         }
         13 => {
-            let b = read_exact_bytes(reader, 52)?;
+            let b = read_exact_array::<_, 52>(reader)?;
             Ok(ServerMessage::BotConfig(ServerConfig {
                 battlefield_width: f64_le(&b[0..8]),
                 battlefield_height: f64_le(&b[8..16]),
