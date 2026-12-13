@@ -161,6 +161,27 @@ pub fn matching_shot_index(
     speed: f64,
     origin: Point,
 ) -> Option<usize> {
+    if ack_history_single_pass_enabled() {
+        return matching_shot_index_single_pass(history, angle, speed, origin);
+    }
+
+    matching_shot_index_legacy(history, angle, speed, origin)
+}
+
+fn ack_history_single_pass_enabled() -> bool {
+    ack_history_single_pass_enabled_from(std::env::var("NW_PERF_ACK_HISTORY").ok().as_deref())
+}
+
+fn ack_history_single_pass_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+fn matching_shot_index_legacy(
+    history: &[ShotRecord],
+    angle: f64,
+    speed: f64,
+    origin: Point,
+) -> Option<usize> {
     let matches: Vec<usize> = history
         .iter()
         .enumerate()
@@ -186,6 +207,34 @@ pub fn matching_shot_index(
         }
     }
     None
+}
+
+fn matching_shot_index_single_pass(
+    history: &[ShotRecord],
+    angle: f64,
+    speed: f64,
+    origin: Point,
+) -> Option<usize> {
+    let mut first_match: Option<usize> = None;
+    let mut duplicates_agree = true;
+
+    for (idx, record) in history.iter().enumerate() {
+        if angle != record.angle || speed != record.speed || origin != record.origin {
+            continue;
+        }
+
+        match first_match {
+            None => first_match = Some(idx),
+            Some(first_idx) => {
+                let first = &history[first_idx];
+                duplicates_agree &= record.origin == first.origin
+                    && record.target_pid == first.target_pid
+                    && record.target_point == first.target_point;
+            }
+        }
+    }
+
+    first_match.filter(|_| duplicates_agree)
 }
 
 fn shot_history_blocks_firing(history_len: usize, live_shots: usize, cap: usize) -> bool {
@@ -7310,15 +7359,16 @@ pub fn cli_main(audit_default: bool) -> i32 {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{
-        adaptive_byte_rate_cap, clear_own_ring_slot, compute_contender_deconfliction,
-        energy_poll_cooldown_elapsed, energy_poll_delay, fire_debug, invalidate_player_target,
-        is_loopback_host, is_server_loopback_ip, name_animation_frames, next_energy_poll_at,
-        parse_cli_args, poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
-        record_shot_fin_hz_samples, remote_reconnect_cooldown, sanitize_wire_name,
-        shot_history_blocks_firing, take_finished_shot_record, update_energy_stall_below_10,
-        BudgetState, OwnRingSlot, RateLimiter, ShotRecord, CRITICAL_RESERVE,
-        DEFAULT_REMOTE_BYTE_RATE, INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET, NAME_MAX_LENGTH,
-        POLL_RESERVE,
+        ack_history_single_pass_enabled_from, adaptive_byte_rate_cap, clear_own_ring_slot,
+        compute_contender_deconfliction, energy_poll_cooldown_elapsed, energy_poll_delay,
+        fire_debug, invalidate_player_target, is_loopback_host, is_server_loopback_ip,
+        matching_shot_index_legacy, matching_shot_index_single_pass, name_animation_frames,
+        next_energy_poll_at, parse_cli_args, poll_budget_allows, reconnect_delay,
+        reconnect_delay_with_cooldown, record_shot_fin_hz_samples, remote_reconnect_cooldown,
+        sanitize_wire_name, shot_history_blocks_firing, take_finished_shot_record,
+        update_energy_stall_below_10, BudgetState, OwnRingSlot, RateLimiter, ShotRecord,
+        CRITICAL_RESERVE, DEFAULT_REMOTE_BYTE_RATE, INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET,
+        NAME_MAX_LENGTH, POLL_RESERVE,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
     use crate::protocol::Point;
@@ -7388,6 +7438,67 @@ mod lifecycle_tests {
         assert_eq!(removed.map(|record| record.seq), Some(1));
         assert_eq!(history.len(), 3);
         assert!(!shot_history_blocks_firing(history.len(), 0, 4));
+    }
+
+    #[test]
+    fn single_pass_shot_history_matching_matches_legacy_results() {
+        // Given histories with no, one, equivalent duplicate, or conflicting duplicate matches,
+        // When each matcher searches for the same launch, Then both choose identical results.
+        let origin = Point::new(100.0, 200.0);
+        let target = Point::new(300.0, 400.0);
+        let mut history = Vec::new();
+        for (seq, target_pid, target_point, angle) in [
+            (0, Some(7), target, 19.0),
+            (1, Some(8), target, 20.0),
+            (2, Some(8), target, 20.0),
+            (3, Some(9), target, 20.0),
+        ] {
+            history.push(ShotRecord {
+                seq,
+                angle,
+                speed: 20.0,
+                origin,
+                context: AimContext::new(origin, Vec::new(), 0, 0),
+                plan: ShotPlan::new(angle, 20.0, false, target_point),
+                target_pid,
+                target_generation: 0,
+                target_point,
+                safety_expires_at: 100.0,
+                target_moved: false,
+                server_shot_id: None,
+                server_round_id: None,
+            });
+        }
+
+        for (angle, expected) in [(21.0, None), (19.0, Some(0)), (20.0, None)] {
+            assert_eq!(
+                matching_shot_index_legacy(&history, angle, 20.0, origin),
+                matching_shot_index_single_pass(&history, angle, 20.0, origin)
+            );
+            assert_eq!(
+                matching_shot_index_legacy(&history, angle, 20.0, origin),
+                expected
+            );
+        }
+
+        let equivalent_duplicates = &history[1..3];
+        assert_eq!(
+            matching_shot_index_legacy(equivalent_duplicates, 20.0, 20.0, origin),
+            matching_shot_index_single_pass(equivalent_duplicates, 20.0, 20.0, origin)
+        );
+        assert_eq!(
+            matching_shot_index_single_pass(equivalent_duplicates, 20.0, 20.0, origin),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn ack_history_toggle_defaults_on_and_disables_on_zero() {
+        // Given unset, enabled, and opt-out values, When the toggle is parsed,
+        // Then only the explicit zero value disables the single-pass path.
+        assert!(ack_history_single_pass_enabled_from(None));
+        assert!(ack_history_single_pass_enabled_from(Some("1")));
+        assert!(!ack_history_single_pass_enabled_from(Some("0")));
     }
 
     #[test]
