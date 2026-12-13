@@ -2124,6 +2124,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let hidden_pipeline = runtime_config.hidden_pipeline;
     let effective_max_shots = MAX_ACTIVE_SHOTS;
     let hidden_acc = runtime_config.hidden_accuracy;
+    let periodic_telemetry =
+        telemetry::periodic_telemetry_enabled(env::var("NW_PERIODIC_TELEMETRY").ok().as_deref());
 
     let loopback = is_loopback_host(&options.host, options.port);
     let base_byte_rate = options.remote_byte_rate.unwrap_or(if loopback {
@@ -2399,15 +2401,16 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                 } else {
                     String::new()
                 };
-                println!(
-                "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} remaining_budget={remaining_budget} refill_rate={refill_rate}{max_refill_suffix}",
-                telemetry_energy.map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
-            );
-                let _ = io::stdout().flush();
-                if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
-                    println!(
-                        "{}",
-                        fire_debug.report(&fire_debug::FireReport {
+                let telemetry_line = periodic_telemetry.then(|| {
+                    format!(
+                        "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} remaining_budget={remaining_budget} refill_rate={refill_rate}{max_refill_suffix}",
+                        telemetry_energy
+                            .map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
+                    )
+                });
+                let fire_report =
+                    if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
+                        let report = fire_debug.report(&fire_debug::FireReport {
                             now_s,
                             energy: _last_known_energy,
                             live_shots: live_own_shots,
@@ -2423,10 +2426,21 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                 .and_then(|at| at.checked_duration_since(now_inst)),
                             search_jobs: hidden_search_jobs.len(),
                             search_ready: hidden_search_ready.len(),
-                        })
-                    );
-                    let _ = io::stdout().flush();
-                    fire_debug_line_at = now_inst + Duration::from_secs(1);
+                        });
+                        fire_debug_line_at = now_inst + Duration::from_secs(1);
+                        Some(report)
+                    } else {
+                        None
+                    };
+                match telemetry::write_periodic(
+                    &mut io::stdout().lock(),
+                    telemetry_line.as_deref(),
+                    fire_report.as_deref(),
+                )? {
+                    telemetry::FlushOutcome::NotNeeded | telemetry::FlushOutcome::Flushed => {}
+                    telemetry::FlushOutcome::Failed(error_kind) => {
+                        eprintln!("periodic telemetry flush failed: {error_kind:?}");
+                    }
                 }
                 telemetry_window_at = now_inst;
                 next_telemetry_at = now_inst + Duration::from_secs(1);
