@@ -80,6 +80,101 @@ fn subcell_discovery_enabled() -> bool {
     std::env::var("NW_GRAVITY_SUBCELL_DISCOVERY").ok().as_deref() != Some("0")
 }
 
+/// Independent A/B toggle for immutable gravity snapshots and worker-local caches.
+pub fn gravity_snapshot_enabled() -> bool {
+    std::env::var("NW_PERF_GRAVITY_SNAPSHOT").ok().as_deref() != Some("0")
+}
+
+#[inline]
+fn mix_u64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_snapshot_checksum(
+    field_id: u64,
+    planet_version: usize,
+    samples: usize,
+    paths_seen: usize,
+    cells: &HashMap<(i32, i32), AccelerationCell>,
+    impact_clusters: &[ImpactCluster],
+    free_space: &HashMap<(i32, i32), Vec<(f64, f64)>>,
+    cached_planets: Option<&[PlanetRegion]>,
+) -> u64 {
+    let mut h = mix_u64(field_id ^ 0x517c_c1b7_2722_0a95);
+    h = mix_u64(h ^ planet_version as u64);
+    h = mix_u64(h ^ samples as u64);
+    h = mix_u64(h ^ paths_seen as u64);
+    h = mix_u64(h ^ cells.len() as u64);
+    h = mix_u64(h ^ impact_clusters.len() as u64);
+    h = mix_u64(h ^ free_space.len() as u64);
+
+    // Order-independent mixing across HashMap entries keeps checksums deterministic.
+    let mut cells_xor = 0u64;
+    let mut cells_sum = 0u64;
+    for (&(kx, ky), cell) in cells {
+        let mut ch = mix_u64(((kx as i64 as u64) << 32) ^ (ky as u32 as u64));
+        ch = mix_u64(ch ^ cell.count as u64);
+        ch = mix_u64(ch ^ cell.raw.len() as u64);
+        ch = mix_u64(ch ^ cell.x_total.to_bits());
+        ch = mix_u64(ch ^ cell.y_total.to_bits());
+        ch = mix_u64(ch ^ cell.position_x_total.to_bits());
+        ch = mix_u64(ch ^ cell.position_y_total.to_bits());
+        ch = mix_u64(ch ^ cell.squared_acceleration_total.to_bits());
+        ch = mix_u64(ch ^ cell.mean_ax.to_bits());
+        ch = mix_u64(ch ^ cell.mean_ay.to_bits());
+        ch = mix_u64(ch ^ cell.center_x.to_bits());
+        ch = mix_u64(ch ^ cell.center_y.to_bits());
+        ch = mix_u64(ch ^ cell.cached_consistency.to_bits());
+        cells_xor ^= ch;
+        cells_sum = cells_sum.wrapping_add(ch);
+    }
+    h = mix_u64(h ^ cells_xor);
+    h = mix_u64(h ^ cells_sum);
+
+    for cluster in impact_clusters {
+        h = mix_u64(h ^ cluster.center_x.to_bits());
+        h = mix_u64(h ^ cluster.center_y.to_bits());
+        h = mix_u64(h ^ cluster.radius.to_bits());
+        h = mix_u64(h ^ cluster.mass.to_bits());
+        h = mix_u64(h ^ cluster.hits as u64);
+        h = mix_u64(h ^ cluster.contacts.len() as u64);
+    }
+
+    let mut free_xor = 0u64;
+    let mut free_sum = 0u64;
+    for (&(bx, by), bucket) in free_space {
+        let mut bh = mix_u64(((bx as i64 as u64) << 32) ^ (by as u32 as u64));
+        bh = mix_u64(bh ^ bucket.len() as u64);
+        for &(fx, fy) in bucket {
+            bh = mix_u64(bh ^ fx.to_bits());
+            bh = mix_u64(bh ^ fy.to_bits());
+        }
+        free_xor ^= bh;
+        free_sum = free_sum.wrapping_add(bh);
+    }
+    h = mix_u64(h ^ free_xor);
+    h = mix_u64(h ^ free_sum);
+
+    if let Some(regions) = cached_planets {
+        h = mix_u64(h ^ 0xa5a5_5a5a_f0f0_0f0f);
+        h = mix_u64(h ^ regions.len() as u64);
+        for region in regions {
+            h = mix_u64(h ^ region.x.to_bits());
+            h = mix_u64(h ^ region.y.to_bits());
+            h = mix_u64(h ^ region.radius.to_bits());
+            h = mix_u64(h ^ region.mass.to_bits());
+            h = mix_u64(h ^ region.hits as u64);
+            h = mix_u64(h ^ region.supporting_paths as u64);
+            h = mix_u64(h ^ region.ray_intersections as u64);
+        }
+    }
+    h
+}
+
 fn trajectory_focus_and_curvature(observation: &TrajectoryObservation) -> (Point, f64) {
     let path = &observation.path;
     if path.len() < 3 {
@@ -251,6 +346,94 @@ impl AccelerationCell {
 
 pub type CellResidualEntry = (f64, f64, f64, f64, f64, usize);
 
+/// Bounded hit/miss and invalidation counters for snapshot and worker-local gravity caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GravityCacheTelemetry {
+    pub snapshot_hits: u64,
+    pub snapshot_misses: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub invalidations: u64,
+    pub checksum_rejections: u64,
+}
+
+/// Validation failure returned when a gravity snapshot is stale or corrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GravitySnapshotError {
+    StaleSnapshot {
+        expected: GravitySnapshotKey,
+        actual: GravitySnapshotKey,
+    },
+    ChecksumMismatch {
+        expected: u64,
+        actual: u64,
+    },
+}
+
+/// Generation and integrity identity for an immutable [`GravitySnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GravitySnapshotKey {
+    pub field_id: u64,
+    pub planet_version: usize,
+    pub samples: usize,
+    pub cells_len: usize,
+    pub checksum: u64,
+}
+
+/// Immutable learned gravity-field state shared across worker threads via [`Arc`].
+#[derive(Debug, Clone)]
+pub struct GravitySnapshot {
+    pub key: GravitySnapshotKey,
+    pub id: u64,
+    pub planet_version: usize,
+    pub samples: usize,
+    pub paths_seen: usize,
+    pub cells: HashMap<(i32, i32), AccelerationCell>,
+    pub impact_clusters: Vec<ImpactCluster>,
+    pub free_space: HashMap<(i32, i32), Vec<(f64, f64)>>,
+    pub cached_planets: Option<Vec<PlanetRegion>>,
+    unfiltered_regions: Vec<PlanetRegion>,
+    cached_residuals_list: Option<(Vec<(f64, f64, f64, f64)>, Vec<CellResidualEntry>)>,
+}
+
+/// Worker-local mutable evaluation scratch/cache bound to a validated [`GravitySnapshotKey`].
+#[derive(Debug, Clone)]
+pub struct WorkerGravityCache {
+    caching_enabled: bool,
+    bound_key: Option<GravitySnapshotKey>,
+    planets: Option<Vec<(f64, f64, f64, f64)>>,
+    regions: Option<Vec<PlanetRegion>>,
+    residuals_list: Option<Vec<CellResidualEntry>>,
+    local_cells: HashMap<(i32, i32), (f64, f64, f64)>,
+    local_residuals: HashMap<(i32, i32), (f64, f64, f64)>,
+    local_accel: HashMap<(i32, i32), (f64, f64, f64)>,
+    telemetry: GravityCacheTelemetry,
+}
+
+pub(crate) trait GravityEvalContext {
+    fn field_id(&self) -> u64;
+    fn planet_version(&self) -> usize;
+    fn samples(&self) -> usize;
+    fn cells_len(&self) -> usize;
+    fn paths_seen(&self) -> usize;
+    fn planet_regions(&mut self) -> Vec<PlanetRegion>;
+    fn planet_tuple(&mut self) -> Vec<(f64, f64, f64, f64)>;
+    fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry>;
+    fn adaptive_residual_samples(&mut self) -> Vec<crate::adaptive_gravity::Observation>;
+}
+
+/// Pairs an immutable [`GravitySnapshot`] with a worker-local [`WorkerGravityCache`].
+pub(crate) struct SnapshotGravityEval<'a> {
+    pub snapshot: &'a GravitySnapshot,
+    pub cache: &'a mut WorkerGravityCache,
+}
+
+impl<'a> SnapshotGravityEval<'a> {
+    pub(crate) fn new(snapshot: &'a GravitySnapshot, cache: &'a mut WorkerGravityCache) -> Self {
+        Self { snapshot, cache }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GravityField {
     pub id: u64,
@@ -273,6 +456,8 @@ pub struct GravityField {
     cached_residuals_version: isize,
     trajectory_observations: Vec<TrajectoryObservation>,
     primary_traces_seen: usize,
+    cached_snapshot: Option<Arc<GravitySnapshot>>,
+    snapshot_telemetry: GravityCacheTelemetry,
 }
 
 pub struct ReadonlyFieldEvaluator<'a> {
@@ -281,6 +466,7 @@ pub struct ReadonlyFieldEvaluator<'a> {
     local_cells: HashMap<(i32, i32), (f64, f64, f64)>,
     local_residuals: HashMap<(i32, i32), (f64, f64, f64)>,
     local_accel: HashMap<(i32, i32), (f64, f64, f64)>,
+    telemetry: GravityCacheTelemetry,
 }
 
 impl Default for GravityField {
@@ -312,6 +498,8 @@ impl GravityField {
             cached_residuals_version: -1,
             trajectory_observations: Vec::new(),
             primary_traces_seen: 0,
+            cached_snapshot: None,
+            snapshot_telemetry: GravityCacheTelemetry::default(),
         }
     }
 
@@ -350,37 +538,114 @@ impl GravityField {
         )
     }
 
+    pub fn snapshot_telemetry(&self) -> GravityCacheTelemetry {
+        self.snapshot_telemetry
+    }
+
+    pub fn take_snapshot_telemetry(&mut self) -> GravityCacheTelemetry {
+        std::mem::take(&mut self.snapshot_telemetry)
+    }
+
+    pub fn snapshot_checksum(&self) -> u64 {
+        compute_snapshot_checksum(
+            self.id,
+            self.planet_version,
+            self.samples,
+            self.paths_seen,
+            &self.cells,
+            &self.impact_clusters,
+            &self.free_space,
+            self.cached_planets.as_deref(),
+        )
+    }
+
+    pub fn snapshot_key(&self) -> GravitySnapshotKey {
+        GravitySnapshotKey {
+            field_id: self.id,
+            planet_version: self.planet_version,
+            samples: self.samples,
+            cells_len: self.cells.len(),
+            checksum: self.snapshot_checksum(),
+        }
+    }
+
+    fn build_snapshot(
+        &self,
+        key: GravitySnapshotKey,
+        unfiltered_regions: Vec<PlanetRegion>,
+    ) -> GravitySnapshot {
+        let cached_residuals_list = if self.cached_residuals_samples == self.samples as isize
+            && self.cached_residuals_version == self.planet_version as isize
+            && self.planet_tuple_version == self.planet_version as isize
+        {
+            self.cached_planet_tuple
+                .as_ref()
+                .zip(self.cached_residuals_list.as_ref())
+                .map(|(planets, list)| (planets.clone(), list.clone()))
+        } else {
+            None
+        };
+        GravitySnapshot {
+            key,
+            id: self.id,
+            planet_version: self.planet_version,
+            samples: self.samples,
+            paths_seen: self.paths_seen,
+            cells: self.cells.clone(),
+            impact_clusters: self.impact_clusters.clone(),
+            free_space: self.free_space.clone(),
+            cached_planets: self.cached_planets.clone(),
+            unfiltered_regions,
+            cached_residuals_list,
+        }
+    }
+
+    /// Build or reuse an immutable [`Arc<GravitySnapshot>`] for worker evaluation.
+    pub fn snapshot(&mut self) -> Arc<GravitySnapshot> {
+        self.snapshot_with_reuse(gravity_snapshot_enabled())
+    }
+
+    /// Build an immutable snapshot, optionally reusing `cached_snapshot` when unmodified.
+    pub fn snapshot_with_reuse(&mut self, reuse_cached: bool) -> Arc<GravitySnapshot> {
+        if self.cached_planets.is_none() {
+            self.refresh_planets();
+        }
+        let key = self.snapshot_key();
+        if reuse_cached {
+            if let Some(ref existing) = self.cached_snapshot {
+                if existing.key == key {
+                    self.snapshot_telemetry.snapshot_hits =
+                        self.snapshot_telemetry.snapshot_hits.saturating_add(1);
+                    return Arc::clone(existing);
+                }
+                self.snapshot_telemetry.invalidations =
+                    self.snapshot_telemetry.invalidations.saturating_add(1);
+            }
+        }
+        self.snapshot_telemetry.snapshot_misses =
+            self.snapshot_telemetry.snapshot_misses.saturating_add(1);
+        let unfiltered_regions = self.cached_planets.clone().unwrap_or_default();
+        let built = Arc::new(self.build_snapshot(key, unfiltered_regions));
+        self.cached_snapshot = reuse_cached.then(|| Arc::clone(&built));
+        built
+    }
+
+    /// Build an immutable snapshot from a shared `&GravityField` without mutating field caches.
+    pub fn readonly_snapshot(&self) -> Arc<GravitySnapshot> {
+        let key = self.snapshot_key();
+        let unfiltered_regions = self
+            .cached_planets
+            .as_deref()
+            .map(<[PlanetRegion]>::to_vec)
+            .unwrap_or_else(|| self.compute_planets(self.impact_clusters.clone()).0);
+        Arc::new(self.build_snapshot(key, unfiltered_regions))
+    }
+
     pub(crate) fn adaptive_residual_samples(
         &mut self,
     ) -> Vec<crate::adaptive_gravity::Observation> {
         let planets = self.planet_tuple();
-        let mut observations = Vec::new();
-        for cell in self.cells.values() {
-            for (raw, &path_id) in cell.raw.iter().zip(&cell.raw_path_ids) {
-                if path_id == usize::MAX {
-                    continue;
-                }
-                let (x, y, observed_x, observed_y) = *raw;
-                let mut fixed_x = 0.0;
-                let mut fixed_y = 0.0;
-                for &(px, py, radius_sq, mass) in &planets {
-                    let dx = px - x;
-                    let dy = py - y;
-                    let distance_sq = (dx * dx + dy * dy).max(radius_sq).max(1e-6);
-                    let factor = mass / (distance_sq * distance_sq.sqrt());
-                    fixed_x += dx * factor;
-                    fixed_y += dy * factor;
-                }
-                observations.push(crate::adaptive_gravity::Observation {
-                    x,
-                    y,
-                    dx: observed_x - fixed_x,
-                    dy: observed_y - fixed_y,
-                    shot: path_id as u64,
-                });
-            }
-        }
-        observations
+        compute_adaptive_residual_samples(&self.cells, &planets)
     }
 
     pub fn impact_points(&self) -> Vec<Point> {
@@ -425,73 +690,7 @@ impl GravityField {
             }
         }
         let planets = self.planet_tuple();
-        let mut keys: Vec<(i32, i32)> = self.cells.keys().copied().collect();
-        keys.sort_unstable();
-
-        let mut out = Vec::new();
-        for key in keys {
-            let sample = &self.cells[&key];
-            if sample.raw.is_empty() {
-                continue;
-            }
-            let mut quads: HashMap<(i32, i32), Vec<(f64, f64, f64, f64)>> = HashMap::new();
-            for &raw in &sample.raw {
-                let qkey = (
-                    (raw.0 / 50.0).floor() as i32,
-                    (raw.1 / 50.0).floor() as i32,
-                );
-                quads.entry(qkey).or_default().push(raw);
-            }
-            let mut qkeys: Vec<(i32, i32)> = quads.keys().copied().collect();
-            qkeys.sort_unstable();
-            for qk in qkeys {
-                let q_raw = &quads[&qk];
-                let cx = q_raw.iter().map(|r| r.0).sum::<f64>() / q_raw.len() as f64;
-                let cy = q_raw.iter().map(|r| r.1).sum::<f64>() / q_raw.len() as f64;
-                let mut sx = 0.0;
-                let mut sy = 0.0;
-                let mut valid = 0usize;
-                for &(px, py, ax, ay) in q_raw {
-                    let mut pax = 0.0;
-                    let mut pay = 0.0;
-                    let mut overlaps = false;
-                    for &(pcx, pcy, r2, pm) in &planets {
-                        let dx = pcx - px;
-                        let dy = pcy - py;
-                        let mut d2 = dx * dx + dy * dy;
-                        if d2 < r2 * 0.90 {
-                            overlaps = true;
-                            break;
-                        }
-                        if d2 < r2 {
-                            d2 = r2;
-                        }
-                        let f = pm / (d2 * d2.sqrt());
-                        pax += dx * f;
-                        pay += dy * f;
-                    }
-                    if overlaps {
-                        continue;
-                    }
-                    sx += ax - pax;
-                    sy += ay - pay;
-                    valid += 1;
-                }
-                if valid > 0 {
-                    let rel = (valid as f64 / 6.0).min(1.0) * sample.cached_consistency;
-                    if rel > 0.0 {
-                        out.push((
-                            cx,
-                            cy,
-                            sx / valid as f64,
-                            sy / valid as f64,
-                            rel,
-                            q_raw.len(),
-                        ));
-                    }
-                }
-            }
-        }
+        let out = compute_cell_residuals_list(&self.cells, &planets);
         self.cached_residuals_list = Some(out.clone());
         self.cached_residuals_samples = self.samples as isize;
         self.cached_residuals_version = self.planet_version as isize;
@@ -500,36 +699,7 @@ impl GravityField {
 
     pub fn analytic_at_xy(&mut self, px: f64, py: f64) -> (f64, f64) {
         let planets = self.planet_tuple();
-        let mut ax = 0.0;
-        let mut ay = 0.0;
-        for &(cx, cy, r_sq, m) in &planets {
-            let dx = cx - px;
-            let dy = cy - py;
-            let d_sq = (dx * dx + dy * dy).max(r_sq);
-            let f = m / (d_sq * d_sq.sqrt());
-            ax += dx * f;
-            ay += dy * f;
-        }
-        (ax, ay)
-    }
-
-    fn cell_residual(&mut self, key: (i32, i32)) -> (f64, f64, f64) {
-        let planets = self.planet_tuple();
-        if self.residual_version != self.planet_version as isize {
-            self.residual_version = self.planet_version as isize;
-        }
-        let sample = match self.cells.get(&key) {
-            Some(s) => s,
-            None => return (0.0, 0.0, 0.0),
-        };
-        if let Some(&(rx, ry, w, cnt)) = self.residual_cells.get(&key) {
-            if cnt == sample.count {
-                return (rx, ry, w);
-            }
-        }
-        let residual = Self::compute_cell_residual(sample, &planets);
-        self.residual_cells.insert(key, residual);
-        (residual.0, residual.1, residual.2)
+        analytic_acceleration(px, py, &planets)
     }
 
     fn compute_cell_residual(
@@ -607,22 +777,25 @@ impl GravityField {
     }
 
     fn compute_residual_at_key(&mut self, key: (i32, i32)) -> (f64, f64, f64) {
-        let qx = (key.0 as f64 + 0.5) * RESIDUAL_GRID;
-        let qy = (key.1 as f64 + 0.5) * RESIDUAL_GRID;
-        let cell_x = (qx / CELL_SIZE).floor() as i32;
-        let cell_y = (qy / CELL_SIZE).floor() as i32;
-        let mut samples = Vec::with_capacity(25);
-        for xi in (cell_x - 2)..=(cell_x + 2) {
-            for yi in (cell_y - 2)..=(cell_y + 2) {
-                let (center_x, center_y, count) = match self.cells.get(&(xi, yi)) {
-                    Some(s) => (s.center_x, s.center_y, s.count),
-                    None => continue,
-                };
-                let (rx, ry, rel) = self.cell_residual((xi, yi));
-                samples.push((center_x, center_y, count, rx, ry, rel));
-            }
+        let planets = self.planet_tuple();
+        if self.residual_version != self.planet_version as isize {
+            self.residual_version = self.planet_version as isize;
         }
-        Self::combine_residual_samples(qx, qy, &samples)
+        let cells = &self.cells;
+        let residual_cells = &mut self.residual_cells;
+        collect_residual_at_key(cells, key, |cell_key| {
+            let Some(sample) = cells.get(&cell_key) else {
+                return (0.0, 0.0, 0.0);
+            };
+            if let Some(&(rx, ry, w, cnt)) = residual_cells.get(&cell_key) {
+                if cnt == sample.count {
+                    return (rx, ry, w);
+                }
+            }
+            let residual = Self::compute_cell_residual(sample, &planets);
+            residual_cells.insert(cell_key, residual);
+            (residual.0, residual.1, residual.2)
+        })
     }
 
     fn combine_residual_samples(
@@ -644,13 +817,12 @@ impl GravityField {
             wt += kernel;
             cov += kernel * (count as f64 / 8.0).min(1.0);
         }
-        let result = if wt > 0.0 {
+        if wt > 0.0 {
             let shrink = wt + 0.6;
             (wx / shrink, wy / shrink, (cov * 0.6).min(1.0))
         } else {
             (0.0, 0.0, 0.0)
-        };
-        result
+        }
     }
 
     fn record_free_point(&mut self, px: f64, py: f64) {
@@ -673,22 +845,7 @@ impl GravityField {
     }
 
     pub fn max_clear_radius(&self, x: f64, y: f64) -> f64 {
-        let bx = (x / FREE_SPACE_BIN).floor() as i32;
-        let by = (y / FREE_SPACE_BIN).floor() as i32;
-        let mut min_d_sq = 1681.0f64;
-        for ix in (bx - 2)..=(bx + 2) {
-            for iy in (by - 2)..=(by + 2) {
-                if let Some(bucket) = self.free_space.get(&(ix, iy)) {
-                    for &(fx, fy) in bucket {
-                        let d_sq = (x - fx).powi(2) + (y - fy).powi(2);
-                        if d_sq < min_d_sq {
-                            min_d_sq = d_sq;
-                        }
-                    }
-                }
-            }
-        }
-        min_d_sq.sqrt()
+        max_clear_radius_in(&self.free_space, x, y)
     }
 
     fn invalidate_cache_around(&mut self, x: f64, y: f64) {
@@ -722,6 +879,7 @@ impl GravityField {
         self.samples += 1;
         self.residual_cells.remove(&cell_key);
         self.invalidate_cache_around(origin.x, origin.y);
+        self.cached_snapshot = None;
     }
 
     fn local_residual_samples(
@@ -2049,6 +2207,7 @@ impl GravityField {
             usize::MAX
         };
         self.paths_seen += 1;
+        self.cached_snapshot = None;
         let mut accepted_primary_advanced = false;
 
         if let (Some(ang), Some(spd)) = (angle, speed) {
@@ -2797,6 +2956,7 @@ impl GravityField {
         self.cached_residuals_samples = -1;
         self.cached_residuals_version = -1;
         self.trajectory_observations.clear();
+        self.cached_snapshot = None;
         self.bump_planet_version();
     }
 
@@ -2805,6 +2965,8 @@ impl GravityField {
         self.acceleration_cache.clear();
         self.residual_cache.clear();
         self.residual_cells.clear();
+        self.cached_residuals_list = None;
+        self.cached_snapshot = None;
     }
 
     pub fn seed_known_planets(&mut self, planets: &[Planet]) {
@@ -2824,10 +2986,10 @@ impl GravityField {
                 })
                 .collect(),
         );
-            self.cached_planet_tuple = None;
-            self.residual_cells.clear();
-            self.acceleration_cache.clear();
-            self.residual_cache.clear();
+        self.cached_planet_tuple = None;
+        self.residual_cells.clear();
+        self.acceleration_cache.clear();
+        self.residual_cache.clear();
         self.bump_planet_version();
     }
 
@@ -2897,34 +3059,19 @@ impl GravityField {
         player_positions: &[Point],
         spawn_points: &[Point],
     ) -> Vec<PlanetRegion> {
-        let exclusions = dedup_points(player_positions, spawn_points);
-        let regions = self
+        let base_regions = self
             .cached_planets
             .as_deref()
             .map(<[PlanetRegion]>::to_vec)
-            .unwrap_or_else(|| self.compute_planets(self.impact_clusters.clone()).0)
-            .into_iter()
-            .filter(|region| {
-                exclusions.iter().all(|point| {
-                    (region.x - point.x).hypot(region.y - point.y)
-                        >= region.radius + PLANET_PLAYER_CLEARANCE
-                })
-            })
-            .map(|mut region| {
-                region.near_spawn = exclusions.iter().any(|point| {
-                    (region.x - point.x).hypot(region.y - point.y)
-                        <= region.radius + PLANET_PLAYER_CLEARANCE + 20.0
-                });
-                region
-            })
-            .collect();
-        Self::filter_handout_spawn_regions(regions, spawn_points)
+            .unwrap_or_else(|| self.compute_planets(self.impact_clusters.clone()).0);
+        filter_planet_regions_from(base_regions, player_positions, spawn_points)
     }
 
     fn refresh_planets(&mut self) {
         let (regions, clusters) = self.compute_planets(self.impact_clusters.clone());
         self.impact_clusters = clusters;
         self.cached_planets = Some(regions);
+        self.cached_snapshot = None;
     }
 
     fn compute_planets(
@@ -3284,6 +3431,726 @@ fn planet_tuple_from_regions(regions: &[PlanetRegion]) -> Vec<(f64, f64, f64, f6
         .collect()
 }
 
+fn filter_planet_regions_from(
+    base_regions: Vec<PlanetRegion>,
+    player_positions: &[Point],
+    spawn_points: &[Point],
+) -> Vec<PlanetRegion> {
+    let exclusions = dedup_points(player_positions, spawn_points);
+    let regions = base_regions
+        .into_iter()
+        .filter(|region| {
+            exclusions.iter().all(|point| {
+                (region.x - point.x).hypot(region.y - point.y)
+                    >= region.radius + PLANET_PLAYER_CLEARANCE
+            })
+        })
+        .map(|mut region| {
+            region.near_spawn = exclusions.iter().any(|point| {
+                (region.x - point.x).hypot(region.y - point.y)
+                    <= region.radius + PLANET_PLAYER_CLEARANCE + 20.0
+            });
+            region
+        })
+        .collect();
+    GravityField::filter_handout_spawn_regions(regions, spawn_points)
+}
+
+fn max_clear_radius_in(free_space: &HashMap<(i32, i32), Vec<(f64, f64)>>, x: f64, y: f64) -> f64 {
+    let bx = (x / FREE_SPACE_BIN).floor() as i32;
+    let by = (y / FREE_SPACE_BIN).floor() as i32;
+    let mut min_d_sq = 1681.0f64;
+    for ix in (bx - 2)..=(bx + 2) {
+        for iy in (by - 2)..=(by + 2) {
+            if let Some(bucket) = free_space.get(&(ix, iy)) {
+                for &(fx, fy) in bucket {
+                    let d_sq = (x - fx).powi(2) + (y - fy).powi(2);
+                    if d_sq < min_d_sq {
+                        min_d_sq = d_sq;
+                    }
+                }
+            }
+        }
+    }
+    min_d_sq.sqrt()
+}
+
+fn compute_adaptive_residual_samples(
+    cells: &HashMap<(i32, i32), AccelerationCell>,
+    planets: &[(f64, f64, f64, f64)],
+) -> Vec<crate::adaptive_gravity::Observation> {
+    let mut keys: Vec<(i32, i32)> = cells.keys().copied().collect();
+    keys.sort_unstable();
+    let mut observations = Vec::new();
+    for key in keys {
+        let cell = &cells[&key];
+        for (raw, &path_id) in cell.raw.iter().zip(&cell.raw_path_ids) {
+            if path_id == usize::MAX {
+                continue;
+            }
+            let (x, y, observed_x, observed_y) = *raw;
+            let mut fixed_x = 0.0;
+            let mut fixed_y = 0.0;
+            for &(px, py, radius_sq, mass) in planets {
+                let dx = px - x;
+                let dy = py - y;
+                let distance_sq = (dx * dx + dy * dy).max(radius_sq).max(1e-6);
+                let factor = mass / (distance_sq * distance_sq.sqrt());
+                fixed_x += dx * factor;
+                fixed_y += dy * factor;
+            }
+            observations.push(crate::adaptive_gravity::Observation {
+                x,
+                y,
+                dx: observed_x - fixed_x,
+                dy: observed_y - fixed_y,
+                shot: path_id as u64,
+            });
+        }
+    }
+    observations
+}
+
+fn compute_cell_residuals_list(
+    cells: &HashMap<(i32, i32), AccelerationCell>,
+    planets: &[(f64, f64, f64, f64)],
+) -> Vec<CellResidualEntry> {
+    let mut keys: Vec<(i32, i32)> = cells.keys().copied().collect();
+    keys.sort_unstable();
+
+    let mut out = Vec::new();
+    for key in keys {
+        let sample = &cells[&key];
+        if sample.raw.is_empty() {
+            continue;
+        }
+        let mut quads: HashMap<(i32, i32), Vec<(f64, f64, f64, f64)>> = HashMap::new();
+        for &raw in &sample.raw {
+            let qkey = (
+                (raw.0 / 50.0).floor() as i32,
+                (raw.1 / 50.0).floor() as i32,
+            );
+            quads.entry(qkey).or_default().push(raw);
+        }
+        let mut qkeys: Vec<(i32, i32)> = quads.keys().copied().collect();
+        qkeys.sort_unstable();
+        for qk in qkeys {
+            let q_raw = &quads[&qk];
+            let cx = q_raw.iter().map(|r| r.0).sum::<f64>() / q_raw.len() as f64;
+            let cy = q_raw.iter().map(|r| r.1).sum::<f64>() / q_raw.len() as f64;
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut valid = 0usize;
+            for &(px, py, ax, ay) in q_raw {
+                let mut pax = 0.0;
+                let mut pay = 0.0;
+                let mut overlaps = false;
+                for &(pcx, pcy, r2, pm) in planets {
+                    let dx = pcx - px;
+                    let dy = pcy - py;
+                    let mut d2 = dx * dx + dy * dy;
+                    if d2 < r2 * 0.90 {
+                        overlaps = true;
+                        break;
+                    }
+                    if d2 < r2 {
+                        d2 = r2;
+                    }
+                    let f = pm / (d2 * d2.sqrt());
+                    pax += dx * f;
+                    pay += dy * f;
+                }
+                if overlaps {
+                    continue;
+                }
+                sx += ax - pax;
+                sy += ay - pay;
+                valid += 1;
+            }
+            if valid > 0 {
+                let rel = (valid as f64 / 6.0).min(1.0) * sample.cached_consistency;
+                if rel > 0.0 {
+                    out.push((
+                        cx,
+                        cy,
+                        sx / valid as f64,
+                        sy / valid as f64,
+                        rel,
+                        q_raw.len(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_residual_at_key<F>(
+    cells: &HashMap<(i32, i32), AccelerationCell>,
+    key: (i32, i32),
+    mut cell_residual_fn: F,
+) -> (f64, f64, f64)
+where
+    F: FnMut((i32, i32)) -> (f64, f64, f64),
+{
+    let qx = (key.0 as f64 + 0.5) * RESIDUAL_GRID;
+    let qy = (key.1 as f64 + 0.5) * RESIDUAL_GRID;
+    let cell_x = (qx / CELL_SIZE).floor() as i32;
+    let cell_y = (qy / CELL_SIZE).floor() as i32;
+    let mut samples = Vec::with_capacity(25);
+    for xi in (cell_x - 2)..=(cell_x + 2) {
+        for yi in (cell_y - 2)..=(cell_y + 2) {
+            let Some((center_x, center_y, count)) = cells
+                .get(&(xi, yi))
+                .map(|sample| (sample.center_x, sample.center_y, sample.count))
+            else {
+                continue;
+            };
+            let (rx, ry, reliability) = cell_residual_fn((xi, yi));
+            samples.push((center_x, center_y, count, rx, ry, reliability));
+        }
+    }
+    GravityField::combine_residual_samples(qx, qy, &samples)
+}
+
+impl GravitySnapshot {
+    pub fn key(&self) -> GravitySnapshotKey {
+        self.key
+    }
+
+    pub fn cells_len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn coverage(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn compute_checksum(&self) -> u64 {
+        compute_snapshot_checksum(
+            self.id,
+            self.planet_version,
+            self.samples,
+            self.paths_seen,
+            &self.cells,
+            &self.impact_clusters,
+            &self.free_space,
+            self.cached_planets.as_deref(),
+        )
+    }
+
+    pub fn verify_checksum(&self) -> bool {
+        self.key.checksum == self.compute_checksum()
+    }
+
+    pub fn is_current_for(&self, field: &GravityField) -> bool {
+        self.key.field_id == field.id
+            && self.key.planet_version == field.planet_version
+            && self.key.samples == field.samples
+            && self.key.cells_len == field.cells.len()
+            && self.key.checksum == field.snapshot_checksum()
+    }
+
+    pub fn max_clear_radius(&self, x: f64, y: f64) -> f64 {
+        max_clear_radius_in(&self.free_space, x, y)
+    }
+
+    pub fn planet_regions(
+        &self,
+        player_positions: &[Point],
+        spawn_points: &[Point],
+    ) -> Vec<PlanetRegion> {
+        filter_planet_regions_from(
+            self.unfiltered_regions.clone(),
+            player_positions,
+            spawn_points,
+        )
+    }
+
+    pub fn planet_tuple(&self) -> Vec<(f64, f64, f64, f64)> {
+        planet_tuple_from_regions(&self.planet_regions(&[], &[]))
+    }
+
+    pub(crate) fn adaptive_residual_samples(
+        &self,
+        planets: &[(f64, f64, f64, f64)],
+    ) -> Vec<crate::adaptive_gravity::Observation> {
+        compute_adaptive_residual_samples(&self.cells, planets)
+    }
+}
+
+impl Default for WorkerGravityCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerGravityCache {
+    pub fn new() -> Self {
+        Self::with_caching(gravity_snapshot_enabled())
+    }
+
+    pub fn with_caching(caching_enabled: bool) -> Self {
+        Self {
+            caching_enabled,
+            bound_key: None,
+            planets: None,
+            regions: None,
+            residuals_list: None,
+            local_cells: HashMap::new(),
+            local_residuals: HashMap::new(),
+            local_accel: HashMap::new(),
+            telemetry: GravityCacheTelemetry::default(),
+        }
+    }
+
+    pub fn telemetry(&self) -> GravityCacheTelemetry {
+        self.telemetry
+    }
+
+    pub fn take_telemetry(&mut self) -> GravityCacheTelemetry {
+        std::mem::take(&mut self.telemetry)
+    }
+
+    pub fn reset_telemetry(&mut self) {
+        self.telemetry = GravityCacheTelemetry::default();
+    }
+
+    pub fn bound_snapshot_key(&self) -> Option<GravitySnapshotKey> {
+        self.bound_key
+    }
+
+    pub fn cache_sizes(&self) -> (usize, usize, usize) {
+        (
+            self.local_accel.len(),
+            self.local_residuals.len(),
+            self.local_cells.len(),
+        )
+    }
+
+    fn clear_entries(&mut self) {
+        self.bound_key = None;
+        self.planets = None;
+        self.regions = None;
+        self.residuals_list = None;
+        self.local_cells.clear();
+        self.local_residuals.clear();
+        self.local_accel.clear();
+    }
+
+    /// Validate that `snapshot` matches its integrity checksum, clearing any stale state on mismatch.
+    pub fn try_validate_snapshot(
+        &mut self,
+        snapshot: &GravitySnapshot,
+    ) -> Result<(), GravitySnapshotError> {
+        let actual_checksum = snapshot.compute_checksum();
+        if actual_checksum != snapshot.key.checksum {
+            if self.bound_key.is_some() {
+                self.telemetry.invalidations = self.telemetry.invalidations.saturating_add(1);
+            }
+            self.clear_entries();
+            self.telemetry.checksum_rejections =
+                self.telemetry.checksum_rejections.saturating_add(1);
+            self.telemetry.snapshot_misses = self.telemetry.snapshot_misses.saturating_add(1);
+            return Err(GravitySnapshotError::ChecksumMismatch {
+                expected: snapshot.key.checksum,
+                actual: actual_checksum,
+            });
+        }
+        self.bind_snapshot_with_validated_checksum(snapshot);
+        Ok(())
+    }
+
+    /// Validate that `snapshot` is still current for `field` and passes checksum verification.
+    pub fn try_validate_for_field(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        field: &GravityField,
+    ) -> Result<(), GravitySnapshotError> {
+        let expected = field.snapshot_key();
+        if snapshot.key != expected {
+            if self.bound_key.is_some() {
+                self.telemetry.invalidations = self.telemetry.invalidations.saturating_add(1);
+            }
+            self.clear_entries();
+            self.telemetry.snapshot_misses = self.telemetry.snapshot_misses.saturating_add(1);
+            return Err(GravitySnapshotError::StaleSnapshot {
+                expected,
+                actual: snapshot.key,
+            });
+        }
+        self.try_validate_snapshot(snapshot)
+    }
+
+    fn bind_snapshot_with_validated_checksum(&mut self, snapshot: &GravitySnapshot) -> bool {
+        if self.caching_enabled && self.bound_key == Some(snapshot.key) {
+            self.telemetry.snapshot_hits = self.telemetry.snapshot_hits.saturating_add(1);
+            return true;
+        }
+        if self.bound_key.is_some() {
+            self.telemetry.invalidations = self.telemetry.invalidations.saturating_add(1);
+        }
+        self.clear_entries();
+        self.telemetry.snapshot_misses = self.telemetry.snapshot_misses.saturating_add(1);
+        if self.caching_enabled {
+            self.bound_key = Some(snapshot.key);
+        }
+        false
+    }
+
+    fn bind_snapshot(&mut self, snapshot: &GravitySnapshot) -> Result<bool, GravitySnapshotError> {
+        if self.caching_enabled && self.bound_key == Some(snapshot.key) {
+            self.telemetry.snapshot_hits = self.telemetry.snapshot_hits.saturating_add(1);
+            return Ok(true);
+        }
+        if self.bound_key.is_some() {
+            self.telemetry.invalidations = self.telemetry.invalidations.saturating_add(1);
+        }
+        self.clear_entries();
+        let actual_checksum = snapshot.compute_checksum();
+        if actual_checksum != snapshot.key.checksum {
+            self.telemetry.checksum_rejections =
+                self.telemetry.checksum_rejections.saturating_add(1);
+            self.telemetry.snapshot_misses = self.telemetry.snapshot_misses.saturating_add(1);
+            return Err(GravitySnapshotError::ChecksumMismatch {
+                expected: snapshot.key.checksum,
+                actual: actual_checksum,
+            });
+        }
+        self.telemetry.snapshot_misses = self.telemetry.snapshot_misses.saturating_add(1);
+        if self.caching_enabled {
+            self.bound_key = Some(snapshot.key);
+        }
+        Ok(false)
+    }
+
+    fn resolve_planets(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        use_cache: bool,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        if use_cache {
+            if let Some(ref cached) = self.planets {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                return cached.clone();
+            }
+        }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let computed = if use_cache {
+            let regions = self.resolve_default_regions(snapshot, true);
+            planet_tuple_from_regions(&regions)
+        } else {
+            snapshot.planet_tuple()
+        };
+        if use_cache {
+            self.planets = Some(computed.clone());
+        }
+        computed
+    }
+
+    fn resolve_default_regions(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        use_cache: bool,
+    ) -> Vec<PlanetRegion> {
+        if use_cache {
+            if let Some(ref cached) = self.regions {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                return cached.clone();
+            }
+        }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let computed = snapshot.planet_regions(&[], &[]);
+        if use_cache {
+            self.regions = Some(computed.clone());
+        }
+        computed
+    }
+
+    pub fn planet_regions(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        player_positions: &[Point],
+        spawn_points: &[Point],
+    ) -> Vec<PlanetRegion> {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        if player_positions.is_empty() && spawn_points.is_empty() {
+            return self.resolve_default_regions(snapshot, use_cache);
+        }
+        let base = if use_cache {
+            self.resolve_default_regions(snapshot, true)
+        } else {
+            snapshot.unfiltered_regions.clone()
+        };
+        filter_planet_regions_from(base, player_positions, spawn_points)
+    }
+
+    pub fn try_planet_tuple(
+        &mut self,
+        snapshot: &GravitySnapshot,
+    ) -> Result<Vec<(f64, f64, f64, f64)>, GravitySnapshotError> {
+        self.try_validate_snapshot(snapshot)?;
+        Ok(self.resolve_planets(snapshot, self.caching_enabled))
+    }
+
+    pub fn planet_tuple(&mut self, snapshot: &GravitySnapshot) -> Vec<(f64, f64, f64, f64)> {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        self.resolve_planets(snapshot, use_cache)
+    }
+
+    pub fn cell_residuals_list(&mut self, snapshot: &GravitySnapshot) -> Vec<CellResidualEntry> {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        if use_cache {
+            if let Some(ref cached) = self.residuals_list {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                return cached.clone();
+            }
+        }
+        let planets = self.resolve_planets(snapshot, use_cache);
+        if use_cache {
+            if let Some((ref snap_planets, ref snap_list)) = snapshot.cached_residuals_list {
+                if *snap_planets == planets {
+                    self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                    let list = snap_list.clone();
+                    self.residuals_list = Some(list.clone());
+                    return list;
+                }
+            }
+        }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let list = compute_cell_residuals_list(&snapshot.cells, &planets);
+        if use_cache {
+            self.residuals_list = Some(list.clone());
+        }
+        list
+    }
+
+    pub(crate) fn adaptive_residual_samples(
+        &mut self,
+        snapshot: &GravitySnapshot,
+    ) -> Vec<crate::adaptive_gravity::Observation> {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        let planets = self.resolve_planets(snapshot, use_cache);
+        snapshot.adaptive_residual_samples(&planets)
+    }
+
+    fn cell_residual_inner(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        planets: &[(f64, f64, f64, f64)],
+        key: (i32, i32),
+        use_cache: bool,
+    ) -> (f64, f64, f64) {
+        if use_cache {
+            if let Some(&cached) = self.local_cells.get(&key) {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                return cached;
+            }
+        }
+        let Some(sample) = snapshot.cells.get(&key) else {
+            return (0.0, 0.0, 0.0);
+        };
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let (rx, ry, weight, _) = GravityField::compute_cell_residual(sample, planets);
+        let value = (rx, ry, weight);
+        if use_cache {
+            self.local_cells.insert(key, value);
+        }
+        value
+    }
+
+    fn residual_at_xy_inner(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        planets: &[(f64, f64, f64, f64)],
+        px: f64,
+        py: f64,
+        use_cache: bool,
+    ) -> (f64, f64, f64) {
+        let key = (
+            (px / RESIDUAL_GRID).floor() as i32,
+            (py / RESIDUAL_GRID).floor() as i32,
+        );
+        if use_cache {
+            if let Some(&cached) = self.local_residuals.get(&key) {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                return cached;
+            }
+        }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let result = collect_residual_at_key(&snapshot.cells, key, |cell_key| {
+            self.cell_residual_inner(snapshot, planets, cell_key, use_cache)
+        });
+        if use_cache {
+            self.local_residuals.insert(key, result);
+        }
+        result
+    }
+
+    pub fn try_residual_at_xy(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        px: f64,
+        py: f64,
+    ) -> Result<(f64, f64, f64), GravitySnapshotError> {
+        self.try_validate_snapshot(snapshot)?;
+        let use_cache = self.caching_enabled;
+        let planets = self.resolve_planets(snapshot, use_cache);
+        Ok(self.residual_at_xy_inner(snapshot, &planets, px, py, use_cache))
+    }
+
+    pub fn residual_at_xy(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        px: f64,
+        py: f64,
+    ) -> (f64, f64, f64) {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        let planets = self.resolve_planets(snapshot, use_cache);
+        self.residual_at_xy_inner(snapshot, &planets, px, py, use_cache)
+    }
+
+    pub fn try_acceleration_at_xy(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        px: f64,
+        py: f64,
+    ) -> Result<(f64, f64, f64), GravitySnapshotError> {
+        self.try_validate_snapshot(snapshot)?;
+        Ok(self.acceleration_at_xy_inner(snapshot, px, py, self.caching_enabled))
+    }
+
+    pub fn acceleration_at_xy(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        px: f64,
+        py: f64,
+    ) -> (f64, f64, f64) {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        self.acceleration_at_xy_inner(snapshot, px, py, use_cache)
+    }
+
+    fn acceleration_at_xy_inner(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        px: f64,
+        py: f64,
+        use_cache: bool,
+    ) -> (f64, f64, f64) {
+        let key = ((px * 0.05).floor() as i32, (py * 0.05).floor() as i32);
+        if use_cache {
+            if let Some(&cached) = self.local_accel.get(&key) {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
+                return cached;
+            }
+        }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let planets = self.resolve_planets(snapshot, use_cache);
+        let (gx, gy) = ((key.0 as f64 + 0.5) * 20.0, (key.1 as f64 + 0.5) * 20.0);
+        let (pax, pay) = analytic_acceleration(gx, gy, &planets);
+        let (rax, ray, coverage) = self.residual_at_xy_inner(snapshot, &planets, gx, gy, use_cache);
+        let result = with_residual_confidence(pax, pay, rax, ray, coverage, planets.len());
+        if use_cache {
+            self.local_accel.insert(key, result);
+        }
+        result
+    }
+
+    pub fn analytic_at_xy(&mut self, snapshot: &GravitySnapshot, px: f64, py: f64) -> (f64, f64) {
+        let planets = self.planet_tuple(snapshot);
+        analytic_acceleration(px, py, &planets)
+    }
+
+    pub fn estimate_at_xy(
+        &mut self,
+        snapshot: &GravitySnapshot,
+        px: f64,
+        py: f64,
+    ) -> (f64, f64, f64) {
+        let use_cache = self.bind_snapshot(snapshot).is_ok() && self.caching_enabled;
+        let planets = self.resolve_planets(snapshot, use_cache);
+        let (pax, pay) = analytic_acceleration(px, py, &planets);
+        let (rax, ray, cov) = self.residual_at_xy_inner(snapshot, &planets, px, py, use_cache);
+        with_residual_confidence(pax, pay, rax, ray, cov, planets.len())
+    }
+}
+
+impl GravityEvalContext for GravityField {
+    fn field_id(&self) -> u64 {
+        self.id
+    }
+
+    fn planet_version(&self) -> usize {
+        self.planet_version
+    }
+
+    fn samples(&self) -> usize {
+        self.samples
+    }
+
+    fn cells_len(&self) -> usize {
+        self.cells.len()
+    }
+
+    fn paths_seen(&self) -> usize {
+        self.paths_seen
+    }
+
+    fn planet_regions(&mut self) -> Vec<PlanetRegion> {
+        GravityField::planet_regions(self, &[], &[])
+    }
+
+    fn planet_tuple(&mut self) -> Vec<(f64, f64, f64, f64)> {
+        GravityField::planet_tuple(self)
+    }
+
+    fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry> {
+        GravityField::cell_residuals_list(self)
+    }
+
+    fn adaptive_residual_samples(&mut self) -> Vec<crate::adaptive_gravity::Observation> {
+        GravityField::adaptive_residual_samples(self)
+    }
+}
+
+impl GravityEvalContext for SnapshotGravityEval<'_> {
+    fn field_id(&self) -> u64 {
+        self.snapshot.id
+    }
+
+    fn planet_version(&self) -> usize {
+        self.snapshot.planet_version
+    }
+
+    fn samples(&self) -> usize {
+        self.snapshot.samples
+    }
+
+    fn cells_len(&self) -> usize {
+        self.snapshot.cells_len()
+    }
+
+    fn paths_seen(&self) -> usize {
+        self.snapshot.paths_seen
+    }
+
+    fn planet_regions(&mut self) -> Vec<PlanetRegion> {
+        self.cache.planet_regions(self.snapshot, &[], &[])
+    }
+
+    fn planet_tuple(&mut self) -> Vec<(f64, f64, f64, f64)> {
+        self.cache.planet_tuple(self.snapshot)
+    }
+
+    fn cell_residuals_list(&mut self) -> Vec<CellResidualEntry> {
+        self.cache.cell_residuals_list(self.snapshot)
+    }
+
+    fn adaptive_residual_samples(&mut self) -> Vec<crate::adaptive_gravity::Observation> {
+        self.cache.adaptive_residual_samples(self.snapshot)
+    }
+}
+
 impl<'a> ReadonlyFieldEvaluator<'a> {
     fn new(field: &'a GravityField, planets: Vec<(f64, f64, f64, f64)>) -> Self {
         Self {
@@ -3292,7 +4159,12 @@ impl<'a> ReadonlyFieldEvaluator<'a> {
             local_cells: HashMap::new(),
             local_residuals: HashMap::new(),
             local_accel: HashMap::new(),
+            telemetry: GravityCacheTelemetry::default(),
         }
+    }
+
+    pub fn telemetry(&self) -> GravityCacheTelemetry {
+        self.telemetry
     }
 
     fn field_caches_current(&self) -> bool {
@@ -3302,6 +4174,7 @@ impl<'a> ReadonlyFieldEvaluator<'a> {
 
     fn cell_residual(&mut self, key: (i32, i32)) -> (f64, f64, f64) {
         if let Some(&cached) = self.local_cells.get(&key) {
+            self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
             return cached;
         }
         let Some(sample) = self.field.cells.get(&key) else {
@@ -3310,12 +4183,14 @@ impl<'a> ReadonlyFieldEvaluator<'a> {
         if self.field_caches_current() {
             if let Some(&(rx, ry, weight, count)) = self.field.residual_cells.get(&key) {
                 if count == sample.count {
+                    self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
                     let value = (rx, ry, weight);
                     self.local_cells.insert(key, value);
                     return value;
                 }
             }
         }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
         let (rx, ry, weight, _) = GravityField::compute_cell_residual(sample, &self.planets);
         let value = (rx, ry, weight);
         self.local_cells.insert(key, value);
@@ -3328,34 +4203,20 @@ impl<'a> ReadonlyFieldEvaluator<'a> {
             (py / RESIDUAL_GRID).floor() as i32,
         );
         if let Some(&cached) = self.local_residuals.get(&key) {
+            self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
             return cached;
         }
         if self.field_caches_current() {
             if let Some(&cached) = self.field.residual_cache.get(&key) {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
                 self.local_residuals.insert(key, cached);
                 return cached;
             }
         }
-        let qx = (key.0 as f64 + 0.5) * RESIDUAL_GRID;
-        let qy = (key.1 as f64 + 0.5) * RESIDUAL_GRID;
-        let cell_x = (qx / CELL_SIZE).floor() as i32;
-        let cell_y = (qy / CELL_SIZE).floor() as i32;
-        let mut samples = Vec::with_capacity(25);
-        for xi in (cell_x - 2)..=(cell_x + 2) {
-            for yi in (cell_y - 2)..=(cell_y + 2) {
-                let Some((center_x, center_y, count)) = self
-                    .field
-                    .cells
-                    .get(&(xi, yi))
-                    .map(|sample| (sample.center_x, sample.center_y, sample.count))
-                else {
-                    continue;
-                };
-                let (rx, ry, reliability) = self.cell_residual((xi, yi));
-                samples.push((center_x, center_y, count, rx, ry, reliability));
-            }
-        }
-        let result = GravityField::combine_residual_samples(qx, qy, &samples);
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
+        let result = collect_residual_at_key(&self.field.cells, key, |cell_key| {
+            self.cell_residual(cell_key)
+        });
         self.local_residuals.insert(key, result);
         result
     }
@@ -3363,25 +4224,21 @@ impl<'a> ReadonlyFieldEvaluator<'a> {
     pub fn acceleration_at_xy(&mut self, px: f64, py: f64) -> (f64, f64, f64) {
         let key = ((px * 0.05).floor() as i32, (py * 0.05).floor() as i32);
         if let Some(&cached) = self.local_accel.get(&key) {
+            self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
             return cached;
         }
         if self.field_caches_current() {
             if let Some(&cached) = self.field.acceleration_cache.get(&key) {
+                self.telemetry.cache_hits = self.telemetry.cache_hits.saturating_add(1);
                 self.local_accel.insert(key, cached);
                 return cached;
             }
         }
+        self.telemetry.cache_misses = self.telemetry.cache_misses.saturating_add(1);
         let (gx, gy) = ((key.0 as f64 + 0.5) * 20.0, (key.1 as f64 + 0.5) * 20.0);
         let (pax, pay) = analytic_acceleration(gx, gy, &self.planets);
         let (rax, ray, coverage) = self.residual_at_xy(gx, gy);
-        let result = with_residual_confidence(
-            pax,
-            pay,
-            rax,
-            ray,
-            coverage,
-            self.planets.len(),
-        );
+        let result = with_residual_confidence(pax, pay, rax, ray, coverage, self.planets.len());
         self.local_accel.insert(key, result);
         result
     }
@@ -3587,7 +4444,10 @@ fn eval_planet_obj(
 
 #[cfg(test)]
 mod tests {
-    use super::{primary_fit_due, retain_diverse_trajectory_observations, GravityField, ImpactCluster, PlanetRegion, TrajectoryObservation};
+    use super::{
+        primary_fit_due, retain_diverse_trajectory_observations, GravityField, ImpactCluster,
+        PlanetRegion, TrajectoryObservation, WorkerGravityCache,
+    };
     use crate::protocol::{Planet, Point};
 
     #[test]
@@ -3776,6 +4636,265 @@ mod tests {
         let far_straight_path = [Point::new(40.0, 60.0)];
         gravity.observe_path(&far_straight_path, &[], Some(0.0), Some(20.0), false);
         assert_eq!(gravity.planet_version, version_before);
+    }
+
+    fn populated_field_with_planet(planet: Planet) -> GravityField {
+        let mut gravity = GravityField::new();
+        for offset in [35.0, 50.0, 65.0, -40.0, -55.0] {
+            let launch_x = 180.0;
+            let launch_y = 380.0 + offset;
+            let rad = (launch_y - planet.y).atan2(planet.x - launch_x);
+            let speed = 8.0;
+            let mut x = launch_x;
+            let mut y = launch_y;
+            let mut vx = speed * rad.cos();
+            let mut vy = -speed * rad.sin();
+            let mut path = vec![Point::new(x, y)];
+            for _ in 0..24 {
+                for _ in 0..25 {
+                    let dx = planet.x - x;
+                    let dy = planet.y - y;
+                    let r_sq = (dx * dx + dy * dy).max(4.0);
+                    let factor = planet.mass / (r_sq * r_sq.sqrt());
+                    let ax = factor * dx;
+                    let ay = factor * dy;
+                    x += vx * 0.04 + ax * 0.0008;
+                    y += vy * 0.04 + ay * 0.0008;
+                    vx += ax * 0.04;
+                    vy += ay * 0.04;
+                    if (x - planet.x).hypot(y - planet.y) <= planet.radius
+                        || !(0.0..=1920.0).contains(&x)
+                        || !(0.0..=1080.0).contains(&y)
+                    {
+                        break;
+                    }
+                }
+                path.push(Point::new(x, y));
+                if (x - planet.x).hypot(y - planet.y) <= planet.radius
+                    || !(0.0..=1920.0).contains(&x)
+                    || !(0.0..=1080.0).contains(&y)
+                {
+                    break;
+                }
+            }
+            gravity.observe_path(
+                &path,
+                &[],
+                Some(rad.to_degrees().rem_euclid(360.0)),
+                Some(speed),
+                false,
+            );
+        }
+        gravity.seed_known_planets(&[planet]);
+        gravity
+    }
+
+    #[test]
+    fn happy_snapshot_and_worker_cache_preserve_exact_field_parity_and_record_hits() {
+        let mut field = populated_field_with_planet(Planet::new(500.0, 400.0, 28.0, 2195.2));
+        let snap1 = field.snapshot_with_reuse(true);
+        let snap2 = field.snapshot_with_reuse(true);
+        assert!(std::sync::Arc::ptr_eq(&snap1, &snap2));
+        let field_tel = field.snapshot_telemetry();
+        assert_eq!(field_tel.snapshot_misses, 1);
+        assert_eq!(field_tel.snapshot_hits, 1);
+
+        let mut worker = WorkerGravityCache::with_caching(true);
+        let expected_tuple = field.planet_tuple();
+        assert_eq!(worker.planet_tuple(&snap1), expected_tuple);
+        assert_eq!(worker.planet_tuple(&snap1), expected_tuple);
+        assert_eq!(
+            worker.cell_residuals_list(&snap1),
+            field.cell_residuals_list()
+        );
+
+        let queries = [
+            (225.0, 385.0),
+            (226.0, 386.0), // same 20x20 grid bucket -> hits local_accel
+            (310.0, 415.0),
+            (310.0, 415.0),
+            (410.0, 425.0),
+            (410.0, 425.0),
+        ];
+        for &(qx, qy) in &queries {
+            let (ax, ay, ac) = worker.acceleration_at_xy(&snap1, qx, qy);
+            let (ex, ey, ec) = field.acceleration_at_xy(qx, qy);
+            assert_eq!(ax.to_bits(), ex.to_bits());
+            assert_eq!(ay.to_bits(), ey.to_bits());
+            assert_eq!(ac.to_bits(), ec.to_bits());
+
+            let (rx, ry, rc) = worker.residual_at_xy(&snap1, qx, qy);
+            let (erx, ery, erc) = field.residual_at_xy(qx, qy);
+            assert_eq!(rx.to_bits(), erx.to_bits());
+            assert_eq!(ry.to_bits(), ery.to_bits());
+            assert_eq!(rc.to_bits(), erc.to_bits());
+        }
+
+        let tel = worker.telemetry();
+        assert!(tel.snapshot_hits > 0, "expected snapshot hits, got {tel:?}");
+        assert!(tel.cache_hits > 0, "expected cache hits, got {tel:?}");
+        assert!(tel.cache_misses > 0, "expected cache misses, got {tel:?}");
+        assert_eq!(tel.checksum_rejections, 0);
+
+        let taken = worker.take_telemetry();
+        assert_eq!(taken, tel);
+        assert_eq!(worker.telemetry(), super::GravityCacheTelemetry::default());
+
+        // ReadonlyFieldEvaluator also tracks hits/misses without mutating field.
+        let mut readonly = field.readonly_evaluator();
+        let _ = readonly.acceleration_at_xy(225.0, 385.0);
+        let _ = readonly.acceleration_at_xy(225.0, 385.0);
+        assert!(readonly.telemetry().cache_hits > 0);
+
+        // Concurrent worker threads sharing one immutable Arc<GravitySnapshot>.
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let shared = std::sync::Arc::clone(&snap1);
+                std::thread::spawn(move || {
+                    let mut local = WorkerGravityCache::with_caching(true);
+                    let first = local.acceleration_at_xy(&shared, 225.0, 385.0);
+                    let second = local.acceleration_at_xy(&shared, 225.0, 385.0);
+                    assert_eq!(first.0.to_bits(), second.0.to_bits());
+                    assert_eq!(first.1.to_bits(), second.1.to_bits());
+                    assert_eq!(first.2.to_bits(), second.2.to_bits());
+                    assert!(local.telemetry().cache_hits > 0);
+                    first
+                })
+            })
+            .collect();
+        let expected_acc = field.acceleration_at_xy(225.0, 385.0);
+        for handle in handles {
+            let got = handle.join().unwrap();
+            assert_eq!(got.0.to_bits(), expected_acc.0.to_bits());
+            assert_eq!(got.1.to_bits(), expected_acc.1.to_bits());
+            assert_eq!(got.2.to_bits(), expected_acc.2.to_bits());
+        }
+    }
+
+    #[test]
+    fn failure_stale_snapshot_version_bump_and_checksum_mismatch_reject_stale_reuse() {
+        let mut field = populated_field_with_planet(Planet::new(500.0, 400.0, 28.0, 2195.2));
+        let snap1 = field.snapshot_with_reuse(true);
+        let mut worker = WorkerGravityCache::with_caching(true);
+        let stale_acc = worker
+            .try_acceleration_at_xy(&snap1, 240.0, 390.0)
+            .expect("valid snapshot should evaluate");
+        let stale_tuple = worker.try_planet_tuple(&snap1).unwrap();
+        assert!(worker.cache_sizes().0 > 0);
+
+        // 1) Planet update + version bump makes snap1 stale; worker rejects stale reuse.
+        field.seed_known_planets(&[Planet::new(620.0, 460.0, 32.0, 3276.8)]);
+        assert!(!snap1.is_current_for(&field));
+        let stale_err = worker
+            .try_validate_for_field(&snap1, &field)
+            .expect_err("stale snapshot must be rejected after planet_version bump");
+        assert!(matches!(
+            stale_err,
+            super::GravitySnapshotError::StaleSnapshot { .. }
+        ));
+        assert_eq!(worker.cache_sizes(), (0, 0, 0));
+
+        let snap2 = field.snapshot_with_reuse(true);
+        assert!(!std::sync::Arc::ptr_eq(&snap1, &snap2));
+        let updated_acc = worker.try_acceleration_at_xy(&snap2, 240.0, 390.0).unwrap();
+        let expected_acc = field.acceleration_at_xy(240.0, 390.0);
+        assert_eq!(updated_acc.0.to_bits(), expected_acc.0.to_bits());
+        assert_eq!(updated_acc.1.to_bits(), expected_acc.1.to_bits());
+        assert_eq!(updated_acc.2.to_bits(), expected_acc.2.to_bits());
+        assert_ne!(updated_acc.0.to_bits(), stale_acc.0.to_bits());
+        assert_ne!(worker.try_planet_tuple(&snap2).unwrap(), stale_tuple);
+
+        // 2) Direct planet_version bump or sample addition without seed also invalidates.
+        field.planet_version += 1;
+        assert!(!snap2.is_current_for(&field));
+        field.observe_drop_acceleration(Point::new(350.0, 350.0), Point::new(0.4, 0.2));
+        let snap3 = field.snapshot_with_reuse(true);
+        assert!(!std::sync::Arc::ptr_eq(&snap2, &snap3));
+        assert!(snap3.is_current_for(&field));
+        let after_drop = worker.try_acceleration_at_xy(&snap3, 355.0, 355.0).unwrap();
+        let field_after_drop = field.acceleration_at_xy(355.0, 355.0);
+        assert_eq!(after_drop.0.to_bits(), field_after_drop.0.to_bits());
+        assert_eq!(after_drop.1.to_bits(), field_after_drop.1.to_bits());
+
+        // 3) Checksum mismatch on snapshot key or corrupted cell payload is rejected.
+        let mut bad_key = (*snap3).clone();
+        bad_key.key.checksum ^= 0x55aa_55aa_55aa_55aa;
+        assert!(!bad_key.verify_checksum());
+        let err = worker
+            .try_acceleration_at_xy(&bad_key, 355.0, 355.0)
+            .expect_err("corrupted snapshot checksum must be rejected");
+        assert!(matches!(
+            err,
+            super::GravitySnapshotError::ChecksumMismatch { .. }
+        ));
+        assert_eq!(worker.bound_snapshot_key(), None);
+        assert_eq!(worker.cache_sizes(), (0, 0, 0));
+        assert!(worker.telemetry().checksum_rejections >= 1);
+
+        let mut bad_payload = (*snap3).clone();
+        bad_payload.samples += 1;
+        assert!(!bad_payload.verify_checksum());
+        assert!(matches!(
+            worker.try_validate_snapshot(&bad_payload),
+            Err(super::GravitySnapshotError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn toggle_disabled_bypasses_snapshot_and_worker_cache_reuse() {
+        let mut field = populated_field_with_planet(Planet::new(500.0, 400.0, 28.0, 2195.2));
+        let snap_a = field.snapshot_with_reuse(false);
+        let snap_b = field.snapshot_with_reuse(false);
+        assert!(!std::sync::Arc::ptr_eq(&snap_a, &snap_b));
+        let snap_tel = field.snapshot_telemetry();
+        assert_eq!(snap_tel.snapshot_hits, 0);
+        assert_eq!(snap_tel.snapshot_misses, 2);
+
+        let mut worker = WorkerGravityCache::with_caching(false);
+        let a = worker.acceleration_at_xy(&snap_a, 240.0, 390.0);
+        let b = worker.acceleration_at_xy(&snap_a, 240.0, 390.0);
+        let expected = field.acceleration_at_xy(240.0, 390.0);
+        assert_eq!(a.0.to_bits(), expected.0.to_bits());
+        assert_eq!(b.0.to_bits(), expected.0.to_bits());
+        assert_eq!(worker.telemetry().cache_hits, 0);
+        assert!(worker.telemetry().cache_misses >= 2);
+        assert_eq!(worker.cache_sizes(), (0, 0, 0));
+
+        // Isolated subprocess probe verifies NW_PERF_GRAVITY_SNAPSHOT default and "0" override.
+        if std::env::var_os("NW_PERF_GRAVITY_SNAPSHOT_PROBE").is_none() {
+            let default_out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gravity::tests::gravity_snapshot_toggle_probe",
+                    "--nocapture",
+                ])
+                .env_remove("NW_PERF_GRAVITY_SNAPSHOT")
+                .env("NW_PERF_GRAVITY_SNAPSHOT_PROBE", "default")
+                .output()
+                .unwrap();
+            assert!(default_out.status.success());
+
+            let disabled_out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gravity::tests::gravity_snapshot_toggle_probe",
+                    "--nocapture",
+                ])
+                .env("NW_PERF_GRAVITY_SNAPSHOT", "0")
+                .env("NW_PERF_GRAVITY_SNAPSHOT_PROBE", "disabled")
+                .output()
+                .unwrap();
+            assert!(disabled_out.status.success());
+        }
+    }
+
+    #[test]
+    fn gravity_snapshot_toggle_probe() {
+        match std::env::var("NW_PERF_GRAVITY_SNAPSHOT_PROBE").as_deref() {
+            Ok("default") => assert!(super::gravity_snapshot_enabled()),
+            Ok("disabled") => assert!(!super::gravity_snapshot_enabled()),
+            _ => {}
+        }
     }
 }
 

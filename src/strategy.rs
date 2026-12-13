@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::adaptive_gravity::AdaptiveTiles;
-use crate::gravity::{GravityField, PlanetRegion};
+use crate::gravity::{
+    GravityEvalContext, GravityField, GravitySnapshot, PlanetRegion, SnapshotGravityEval,
+    WorkerGravityCache,
+};
 use crate::protocol::{
     angle_delta_deg, canon_f64_bits, wire_angle_4dp, Planet, Point, ARENA_MARGIN, BATTLEFIELD_H,
     BATTLEFIELD_W, EARLY_HIT_RADIUS_SQ, ENERGY_RESERVE, PLAYER_RADIUS, PLAYER_RADIUS_SQ,
@@ -481,16 +484,25 @@ fn hidden_mature_speed_order(
 fn sync_mature_hidden_grid(
     gravity: &mut GravityField,
 ) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    sync_mature_hidden_grid_eval(gravity)
+}
+
+fn sync_mature_hidden_grid_eval<G: GravityEvalContext>(
+    gravity: &mut G,
+) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    let field_id = gravity.field_id();
+    let samples = gravity.samples();
+    let cells_len = gravity.cells_len();
     let current_planets = gravity.planet_tuple();
     let adaptive_enabled = std::env::var("NW_HIDDEN_ADAPTIVE_GRID").ok().as_deref() == Some("1");
     {
         let guard = hidden_mature_grid_cache().lock().unwrap();
         if let Some(cached) = guard.as_ref() {
-            if cached.field_id == gravity.id
-                && cached.cells_len == gravity.cells.len()
-                && gravity.samples == cached.samples
+            if cached.field_id == field_id
+                && cached.cells_len == cells_len
+                && samples == cached.samples
                 && cached.grid.adaptive_enabled == adaptive_enabled
-                && cached.grid.total_samples == gravity.samples
+                && cached.grid.total_samples == samples
                 && mature_planet_key_matches(&cached.planets, &current_planets)
             {
                 return (current_planets, Arc::clone(&cached.grid));
@@ -498,12 +510,12 @@ fn sync_mature_hidden_grid(
         }
     }
 
-    let (planets, grid) = sync_hidden_grid(gravity);
+    let (planets, grid) = sync_hidden_grid_eval(gravity);
     let mut guard = hidden_mature_grid_cache().lock().unwrap();
     *guard = Some(MatureHiddenGridCache {
-        field_id: gravity.id,
-        samples: gravity.samples,
-        cells_len: gravity.cells.len(),
+        field_id,
+        samples,
+        cells_len,
         planets: planets.clone(),
         grid: Arc::clone(&grid),
     });
@@ -613,12 +625,27 @@ fn get_or_build_informed_grid(planets: &[Planet]) -> Arc<InformedGrid> {
 pub fn sync_hidden_grid(
     gravity: &mut GravityField,
 ) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    sync_hidden_grid_eval(gravity)
+}
+
+/// Builds or reuses the hidden sampler from an immutable snapshot and worker-local cache.
+pub fn sync_hidden_grid_snapshot(
+    snapshot: &GravitySnapshot,
+    cache: &mut WorkerGravityCache,
+) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    let mut eval = SnapshotGravityEval::new(snapshot, cache);
+    sync_hidden_grid_eval(&mut eval)
+}
+
+fn sync_hidden_grid_eval<G: GravityEvalContext>(
+    gravity: &mut G,
+) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
     let mode = if std::env::var("NW_HIDDEN_ADAPTIVE_GRID").ok().as_deref() == Some("1") {
         HiddenGridMode::Adaptive
     } else {
         HiddenGridMode::Fixed
     };
-    sync_hidden_grid_with_mode(gravity, mode)
+    sync_hidden_grid_with_mode_eval(gravity, mode)
 }
 
 /// Builds or reuses the hidden sampler for a caller-selected prediction mode.
@@ -626,10 +653,27 @@ pub fn sync_hidden_grid_with_mode(
     gravity: &mut GravityField,
     mode: HiddenGridMode,
 ) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
-    let field_id = gravity.id;
-    let pver = gravity.planet_version;
-    let samples = gravity.samples;
-    let cells_len = gravity.cells.len();
+    sync_hidden_grid_with_mode_eval(gravity, mode)
+}
+
+/// Builds or reuses the hidden sampler for an explicit mode using an immutable snapshot.
+pub fn sync_hidden_grid_with_mode_snapshot(
+    snapshot: &GravitySnapshot,
+    cache: &mut WorkerGravityCache,
+    mode: HiddenGridMode,
+) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    let mut eval = SnapshotGravityEval::new(snapshot, cache);
+    sync_hidden_grid_with_mode_eval(&mut eval, mode)
+}
+
+fn sync_hidden_grid_with_mode_eval<G: GravityEvalContext>(
+    gravity: &mut G,
+    mode: HiddenGridMode,
+) -> (Vec<(f64, f64, f64, f64)>, Arc<HiddenGrid>) {
+    let field_id = gravity.field_id();
+    let pver = gravity.planet_version();
+    let samples = gravity.samples();
+    let cells_len = gravity.cells_len();
     let adaptive_enabled = mode.adaptive_enabled();
     let planets = gravity.planet_tuple();
     {
@@ -2070,7 +2114,38 @@ pub fn single_target_eval_clearance(
     min_slingshots: usize,
     all_enemies: &[(f64, f64)],
 ) -> (f64, f64, f64, f64, i32, f64) {
-    let (planets, grid) = sync_hidden_grid(gravity);
+    single_target_eval_clearance_eval(
+        origin_x,
+        origin_y,
+        ex,
+        ey,
+        speed,
+        angle,
+        dt,
+        max_steps,
+        gravity,
+        obstacle_data,
+        min_slingshots,
+        all_enemies,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_target_eval_clearance_eval<G: GravityEvalContext>(
+    origin_x: f64,
+    origin_y: f64,
+    ex: f64,
+    ey: f64,
+    speed: f64,
+    angle: f64,
+    dt: f64,
+    max_steps: usize,
+    gravity: &mut G,
+    obstacle_data: &[(f64, f64, f64, f64)],
+    min_slingshots: usize,
+    all_enemies: &[(f64, f64)],
+) -> (f64, f64, f64, f64, i32, f64) {
+    let (planets, grid) = sync_hidden_grid_eval(gravity);
     let enemy_coords: Vec<(f64, f64)> = if all_enemies.is_empty() {
         vec![(ex, ey)]
     } else {
@@ -2128,7 +2203,38 @@ pub fn single_target_eval(
     min_slingshots: usize,
     all_enemies: &[(f64, f64)],
 ) -> (f64, f64, f64, f64, i32) {
-    let res = single_target_eval_clearance(
+    single_target_eval_eval(
+        origin_x,
+        origin_y,
+        ex,
+        ey,
+        speed,
+        angle,
+        dt,
+        max_steps,
+        gravity,
+        obstacle_data,
+        min_slingshots,
+        all_enemies,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_target_eval_eval<G: GravityEvalContext>(
+    origin_x: f64,
+    origin_y: f64,
+    ex: f64,
+    ey: f64,
+    speed: f64,
+    angle: f64,
+    dt: f64,
+    max_steps: usize,
+    gravity: &mut G,
+    obstacle_data: &[(f64, f64, f64, f64)],
+    min_slingshots: usize,
+    all_enemies: &[(f64, f64)],
+) -> (f64, f64, f64, f64, i32) {
+    let res = single_target_eval_clearance_eval(
         origin_x,
         origin_y,
         ex,
@@ -2670,6 +2776,29 @@ pub fn exploration_shot(
     recent_trajectories: &[(f64, f64, f64, f64)],
     rank_warm_probes: bool,
 ) -> ShotPlan {
+    exploration_shot_eval(
+        context,
+        speeds,
+        obstacles,
+        exhausted_targets,
+        gravity,
+        crashed_angles,
+        recent_trajectories,
+        rank_warm_probes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exploration_shot_eval<G: GravityEvalContext>(
+    context: &AimContext,
+    speeds: &[f64],
+    obstacles: &[(f64, f64, f64)],
+    exhausted_targets: &HashSet<(Point, u64)>,
+    gravity: Option<&mut G>,
+    crashed_angles: &[(f64, f64)],
+    recent_trajectories: &[(f64, f64, f64, f64)],
+    rank_warm_probes: bool,
+) -> ShotPlan {
     let mut gravity_opt = gravity;
     let min_slingshots = context.min_slingshots;
     let mut ordered = context.enemies.clone();
@@ -2684,7 +2813,7 @@ pub fn exploration_shot(
         ordered
     };
     let early_hidden_probe =
-        min_slingshots == 0 && gravity_opt.as_ref().is_some_and(|g| g.paths_seen < 4);
+        min_slingshots == 0 && gravity_opt.as_ref().is_some_and(|g| g.paths_seen() < 4);
     if early_hidden_probe {
         let cx = BATTLEFIELD_W * 0.5 - context.origin.x;
         let cy = BATTLEFIELD_H * 0.5 - context.origin.y;
@@ -2809,8 +2938,9 @@ pub fn exploration_shot(
                 }
                 if clear {
                     if let Some(ref mut grav) = gravity_opt {
-                        if grav.paths_seen > 0 || !sim_obstacles.is_empty() || min_slingshots > 0 {
-                            let (_, miss0, _, _, _) = single_target_eval(
+                        if grav.paths_seen() > 0 || !sim_obstacles.is_empty() || min_slingshots > 0
+                        {
+                            let (_, miss0, _, _, _) = single_target_eval_eval(
                                 origin_x,
                                 origin_y,
                                 enemy.x,
@@ -2819,7 +2949,7 @@ pub fn exploration_shot(
                                 cand_angle,
                                 1.0,
                                 200,
-                                grav,
+                                *grav,
                                 &sim_obstacles,
                                 0,
                                 &enemy_coords,
@@ -3063,9 +3193,9 @@ pub fn choose_hidden_quick_opener(
     .run_quick(exhausted_targets)
 }
 
-fn choose_hidden_mature_shot(
+fn choose_hidden_mature_shot<G: GravityEvalContext>(
     context: &AimContext,
-    gravity: &mut GravityField,
+    gravity: &mut G,
     regions: &[PlanetRegion],
     detected_planets: &[Planet],
     high_support_planets: usize,
@@ -3086,7 +3216,7 @@ fn choose_hidden_mature_shot(
         return None;
     }
 
-    let (planets, grid) = sync_mature_hidden_grid(gravity);
+    let (planets, grid) = sync_mature_hidden_grid_eval(gravity);
     let clearance_extra = if min_slingshots > 0 {
         0.0
     } else if high_support_planets < 12 {
@@ -3212,7 +3342,7 @@ fn choose_hidden_mature_shot(
                 let is_engaged = engaged_target
                     .is_some_and(|engaged| target_point.dist(engaged) <= PLAYER_RADIUS);
                 if min_slingshots == 0
-                    && gravity.paths_seen >= 4
+                    && gravity.paths_seen() >= 4
                     && energy < 80.0
                     && !is_engaged
                     && result.flight_frames > 115.0
@@ -3597,9 +3727,36 @@ pub fn choose_hidden_shot(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_hidden_fast_followup(
+pub fn choose_hidden_fast_followup_snapshot(
     context: &AimContext,
-    gravity: &mut GravityField,
+    snapshot: &GravitySnapshot,
+    cache: &mut WorkerGravityCache,
+    energy: f64,
+    max_speed: f64,
+    obstacles: &[(f64, f64, f64)],
+    engaged_target: Option<Point>,
+    exhausted_targets: &HashSet<(Point, u64)>,
+    crashed_angles: &[(f64, f64)],
+    recent_trajectories: &[(f64, f64, f64, f64)],
+) -> Option<ShotPlan> {
+    let mut eval = SnapshotGravityEval::new(snapshot, cache);
+    choose_hidden_fast_followup_eval(
+        context,
+        &mut eval,
+        energy,
+        max_speed,
+        obstacles,
+        engaged_target,
+        exhausted_targets,
+        crashed_angles,
+        recent_trajectories,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_hidden_fast_followup_eval<G: GravityEvalContext>(
+    context: &AimContext,
+    gravity: &mut G,
     energy: f64,
     max_speed: f64,
     obstacles: &[(f64, f64, f64)],
@@ -3632,9 +3789,9 @@ pub(crate) fn choose_hidden_fast_followup(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choose_hidden_shot_impl(
+fn choose_hidden_shot_impl<G: GravityEvalContext>(
     context: &AimContext,
-    gravity: &mut GravityField,
+    gravity: &mut G,
     energy: f64,
     obstacles: &[(f64, f64, f64)],
     engaged_target: Option<Point>,
@@ -3651,9 +3808,10 @@ fn choose_hidden_shot_impl(
     }
     let hit_robustness_enabled = std::env::var("NW_HIDDEN_HIT_ROBUST").ok().as_deref() != Some("0");
     let min_slingshots = context.min_slingshots;
+    let paths_seen = gravity.paths_seen();
     let speeds = if min_slingshots > 0 {
         affordable_speed_tiers(energy, min_slingshots)
-    } else if gravity.paths_seen >= 4 {
+    } else if paths_seen >= 4 {
         hidden_speed_order(context, energy, fast_multishot)
     } else {
         available_speeds(energy)
@@ -3661,11 +3819,11 @@ fn choose_hidden_shot_impl(
     if speeds.is_empty() {
         return None;
     }
-    if min_slingshots == 0 && gravity.paths_seen >= 4 && energy < HIDDEN_CHEAP_VERIFIED_MIN_SPEED {
+    if min_slingshots == 0 && paths_seen >= 4 && energy < HIDDEN_CHEAP_VERIFIED_MIN_SPEED {
         return None;
     }
 
-    let regions = gravity.planet_regions(&[], &[]);
+    let regions = gravity.planet_regions();
     let detected_planets: Vec<Planet> = regions
         .iter()
         .map(|r| Planet::new(r.x, r.y, r.radius, r.mass))
@@ -3839,10 +3997,10 @@ fn choose_hidden_shot_impl(
                     }
                     selected_plan = best_cand.clone();
                 }
-                if min_slingshots == 0 && gravity.paths_seen >= 4 && selected_plan.speed < 10.0 {
+                if min_slingshots == 0 && paths_seen >= 4 && selected_plan.speed < 10.0 {
                     // Leave the residual HiddenGrid stages available for a faster lane.
                 } else if min_slingshots == 0
-                    && gravity.paths_seen >= 4
+                    && paths_seen >= 4
                     && energy < 80.0
                     && !engaged_target
                         .is_some_and(|engaged| selected_plan.target.dist(engaged) <= PLAYER_RADIUS)
@@ -3890,14 +4048,14 @@ fn choose_hidden_shot_impl(
 
     let mature_field = regions.len() >= HIDDEN_EXPECTED_PLANETS.saturating_sub(1)
         && high_support_planets >= HIDDEN_EXPECTED_PLANETS * 5 / 6;
-    if direct_root::midgame_enabled(gravity.paths_seen, min_slingshots, mature_field) {
+    if direct_root::midgame_enabled(paths_seen, min_slingshots, mature_field) {
         let midgame_speeds: Vec<f64> = speeds
             .iter()
             .copied()
             .filter(|&speed| speed >= HIDDEN_CHEAP_VERIFIED_MIN_SPEED && speed <= energy)
             .collect();
         if !midgame_speeds.is_empty() {
-            let (planets, grid) = sync_hidden_grid(gravity);
+            let (planets, grid) = sync_hidden_grid_eval(gravity);
             let clearance = if high_support_planets < 12 {
                 9.5
             } else if high_support_planets < 20 {
@@ -3937,14 +4095,14 @@ fn choose_hidden_shot_impl(
         }
     }
 
-    let (planets_tuple, hid_grid) = sync_hidden_grid(gravity);
+    let (planets_tuple, hid_grid) = sync_hidden_grid_eval(gravity);
     if direct_root::early_enabled(
         direct_root::enabled(
             std::env::var("NW_EXPERIMENT_EARLY_DIRECT_ROOT")
                 .ok()
                 .as_deref(),
         ),
-        gravity.paths_seen,
+        paths_seen,
         min_slingshots,
     ) {
         let clearance = if high_support_planets < 12 {
@@ -3977,8 +4135,8 @@ fn choose_hidden_shot_impl(
             return Some(plan);
         }
     }
-    if gravity.paths_seen == 0 && obstacles.is_empty() {
-        return Some(exploration_shot(
+    if paths_seen == 0 && obstacles.is_empty() {
+        return Some(exploration_shot_eval(
             context,
             &speeds,
             obstacles,
@@ -4100,7 +4258,7 @@ fn choose_hidden_shot_impl(
         } else {
             ordered
         }
-    } else if gravity.paths_seen >= 4 {
+    } else if paths_seen >= 4 {
         hidden_speed_order(context, energy, fast_multishot)
     } else {
         let mut sorted_d = distances.clone();
@@ -4227,7 +4385,7 @@ fn choose_hidden_shot_impl(
                 let is_engaged =
                     engaged_target.is_some_and(|et| target_pt.dist(et) <= PLAYER_RADIUS);
                 if min_slingshots == 0
-                    && gravity.paths_seen >= 4
+                    && paths_seen >= 4
                     && energy < 80.0
                     && !is_engaged
                     && r.flight_frames > 115.0
@@ -4363,12 +4521,10 @@ fn choose_hidden_shot_impl(
     }
 
     if choices.is_empty() {
-        if min_slingshots == 0
-            || (energy < 8.0 && (gravity.paths_seen == 0 || gravity.paths_seen >= 2))
-        {
+        if min_slingshots == 0 || (energy < 8.0 && (paths_seen == 0 || paths_seen >= 2)) {
             return None;
         }
-        return Some(exploration_shot(
+        return Some(exploration_shot_eval(
             context,
             &speeds,
             obstacles,
@@ -4738,7 +4894,7 @@ fn choose_hidden_shot_impl(
                     continue;
                 }
                 let (s_m, a_m, cert, flight, actual_index, clearance) =
-                    single_target_eval_clearance(
+                    single_target_eval_clearance_eval(
                         origin_x,
                         origin_y,
                         target_pt.x,
@@ -5019,7 +5175,7 @@ fn choose_hidden_shot_impl(
                 .min(1.0)
         })
         .sum();
-    let min_viable_speed = if min_slingshots > 0 || gravity.paths_seen >= 4 {
+    let min_viable_speed = if min_slingshots > 0 || paths_seen >= 4 {
         HIDDEN_CHEAP_VERIFIED_MIN_SPEED
     } else {
         10.0
@@ -5030,7 +5186,7 @@ fn choose_hidden_shot_impl(
     if !hidden_wire_finalists.is_empty()
         && (min_slingshots > 0
             || high_support_planets >= 16
-            || (!best_overall.not_hit && gravity.paths_seen >= 20))
+            || (!best_overall.not_hit && paths_seen >= 20))
         && (min_slingshots > 0 || !stage3_has_robust_hit)
     {
         hidden_wire_finalists
@@ -5041,7 +5197,7 @@ fn choose_hidden_shot_impl(
             .map(|(_, c)| c)
             .collect();
 
-        let (pl_tup, hg) = sync_hidden_grid(gravity);
+        let (pl_tup, hg) = sync_hidden_grid_eval(gravity);
         let mut batch_eval = |batch: &[EvaluationInput]| -> Vec<EvaluationResult> {
             let mut valid_indices = Vec::new();
             let mut b_ang = Vec::new();
@@ -5159,7 +5315,7 @@ fn choose_hidden_shot_impl(
         }
     }
 
-    if gravity.paths_seen > 0 && energy < min_viable_speed && chosen_plan.speed < min_viable_speed {
+    if paths_seen > 0 && energy < min_viable_speed && chosen_plan.speed < min_viable_speed {
         let (hazard, survival, total_risk) = hidden_physics_risk(
             &regions,
             chosen_plan.speed,
@@ -5191,7 +5347,7 @@ fn choose_hidden_shot_impl(
         }
     }
 
-    if min_slingshots == 0 && gravity.paths_seen >= 4 && chosen_plan.speed < 10.0 {
+    if min_slingshots == 0 && paths_seen >= 4 && chosen_plan.speed < 10.0 {
         let simulation_verified = !best_overall.not_hit
             && best_overall.neighbor_robust
             && chosen_miss <= PLAYER_RADIUS
@@ -5208,7 +5364,7 @@ fn choose_hidden_shot_impl(
     }
 
     if min_slingshots == 0
-        && gravity.paths_seen >= 4
+        && paths_seen >= 4
         && regions.len() < 18
         && energy < 15.0
         && chosen_plan.speed >= 10.0
@@ -7070,10 +7226,66 @@ pub fn choose_hidden_multishot(
     exhausted_targets: &HashSet<(Point, u64)>,
     crashed_angles: &[(f64, f64)],
     recent_trajectories: &[(f64, f64, f64, f64)],
+    alternate_plans: Option<&mut Vec<ShotPlan>>,
+) -> Vec<ShotPlan> {
+    choose_hidden_multishot_eval(
+        context,
+        gravity,
+        energy,
+        max_shots,
+        obstacles,
+        engaged_target,
+        exhausted_targets,
+        crashed_angles,
+        recent_trajectories,
+        alternate_plans,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn choose_hidden_multishot_snapshot(
+    context: &AimContext,
+    snapshot: &GravitySnapshot,
+    cache: &mut WorkerGravityCache,
+    energy: f64,
+    max_shots: usize,
+    obstacles: &[(f64, f64, f64)],
+    engaged_target: Option<Point>,
+    exhausted_targets: &HashSet<(Point, u64)>,
+    crashed_angles: &[(f64, f64)],
+    recent_trajectories: &[(f64, f64, f64, f64)],
+    alternate_plans: Option<&mut Vec<ShotPlan>>,
+) -> Vec<ShotPlan> {
+    let mut eval = SnapshotGravityEval::new(snapshot, cache);
+    choose_hidden_multishot_eval(
+        context,
+        &mut eval,
+        energy,
+        max_shots,
+        obstacles,
+        engaged_target,
+        exhausted_targets,
+        crashed_angles,
+        recent_trajectories,
+        alternate_plans,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_hidden_multishot_eval<G: GravityEvalContext>(
+    context: &AimContext,
+    gravity: &mut G,
+    energy: f64,
+    max_shots: usize,
+    obstacles: &[(f64, f64, f64)],
+    engaged_target: Option<Point>,
+    exhausted_targets: &HashSet<(Point, u64)>,
+    crashed_angles: &[(f64, f64)],
+    recent_trajectories: &[(f64, f64, f64, f64)],
     mut alternate_plans: Option<&mut Vec<ShotPlan>>,
 ) -> Vec<ShotPlan> {
     if max_shots <= 1 || context.min_slingshots > 0 || context.enemies.len() <= 1 {
-        return choose_hidden_shot(
+        return choose_hidden_shot_impl(
             context,
             gravity,
             energy,
@@ -7083,13 +7295,15 @@ pub fn choose_hidden_multishot(
             crashed_angles,
             recent_trajectories,
             alternate_plans,
+            false,
+            None,
         )
         .into_iter()
         .collect();
     }
 
-    if gravity.paths_seen < 4 && energy >= 20.0 && max_shots >= 2 && context.enemies.len() >= 2 {
-        let Some(plan1) = choose_hidden_shot(
+    if gravity.paths_seen() < 4 && energy >= 20.0 && max_shots >= 2 && context.enemies.len() >= 2 {
+        let Some(plan1) = choose_hidden_shot_impl(
             context,
             gravity,
             energy,
@@ -7099,6 +7313,8 @@ pub fn choose_hidden_multishot(
             crashed_angles,
             recent_trajectories,
             alternate_plans.as_deref_mut(),
+            false,
+            None,
         ) else {
             return Vec::new();
         };
@@ -7133,7 +7349,7 @@ pub fn choose_hidden_multishot(
                 &blocked,
                 context.shot_number + 1,
             );
-            let plan2 = exploration_shot(
+            let plan2 = exploration_shot_eval(
                 &probe_context,
                 &[10.0],
                 obstacles,

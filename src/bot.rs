@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use crate::aim_feedback::{evaluate_miss, AimFeedback, ShotKey};
 use crate::flight_tracking::{Flight, FlightTracker, ShotSignal, TargetLock};
-use crate::gravity::GravityField;
+use crate::gravity::{
+    gravity_snapshot_enabled, GravityCacheTelemetry, GravityEvalContext, GravityField,
+    GravitySnapshot, SnapshotGravityEval, WorkerGravityCache,
+};
 use crate::handout::{
     drop_acceleration, empirical_plan, handout_active, handout_mode, reverse_trace_candidates,
     ExternalArc, HandoutMode, ReverseInput,
@@ -31,11 +34,11 @@ use crate::protocol::{
     PLAYER_RADIUS, PROTOCOL_VERSION,
 };
 use crate::strategy::{
-    available_speeds, choose_hidden_fast_followup, choose_hidden_multishot,
-    choose_hidden_quick_opener, choose_informed_multishot, exploration_shot, gravity_acc_at,
-    hidden_flight_penalty, hidden_speed_allowed, should_keep_fast_opener, simulate_live_shot,
-    simulate_live_shot_with_acc, speed_cost_weight, AimContext, ShotPlan,
-    HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT, HIDDEN_CHEAP_VERIFIED_MIN_SPEED,
+    available_speeds, choose_hidden_fast_followup_eval, choose_hidden_multishot,
+    choose_hidden_multishot_eval, choose_hidden_quick_opener, choose_informed_multishot,
+    exploration_shot, gravity_acc_at, hidden_flight_penalty, hidden_speed_allowed,
+    should_keep_fast_opener, simulate_live_shot, simulate_live_shot_with_acc, speed_cost_weight,
+    AimContext, ShotPlan, HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT, HIDDEN_CHEAP_VERIFIED_MIN_SPEED,
 };
 use crate::thread_pool::set_global_thread_count;
 use crate::visible_refinement::affordable_speed_tiers;
@@ -259,6 +262,112 @@ struct HiddenSearchResult {
 
 type HiddenSearchJob = (Point, JoinHandle<HiddenSearchResult>);
 
+enum HiddenSearchGravity {
+    Snapshot(Arc<GravitySnapshot>),
+    Cloned(Box<GravityField>),
+}
+
+struct HiddenSearchJobRequest {
+    stamp: HiddenSearchStamp,
+    target: Point,
+    target_id: u32,
+    target_generation: usize,
+    speed_tier: f64,
+    context: AimContext,
+    gravity: HiddenSearchGravity,
+    energy: f64,
+    max_shots: usize,
+    obstacles: Vec<(f64, f64, f64)>,
+    engaged_target: Option<Point>,
+    exhausted: HashSet<(Point, u64)>,
+    crashed_angles: Vec<(f64, f64)>,
+    recent_trajectories: Vec<(f64, f64, f64, f64)>,
+    collect_alternates: bool,
+}
+
+fn collect_hidden_search_plans<G: GravityEvalContext>(
+    request: &HiddenSearchJobRequest,
+    gravity: &mut G,
+    alternate_plans: &mut Vec<ShotPlan>,
+) -> Vec<ShotPlan> {
+    let mut plans = choose_hidden_multishot_eval(
+        &request.context,
+        gravity,
+        request.energy,
+        request.max_shots,
+        &request.obstacles,
+        request.engaged_target,
+        &request.exhausted,
+        &request.crashed_angles,
+        &request.recent_trajectories,
+        request.collect_alternates.then_some(alternate_plans),
+    );
+    if request.energy < 60.0 {
+        if let Some(primary) = plans.first().cloned() {
+            if primary.speed >= 15.0 {
+                let max_followup_speed = (primary.speed - 2.0).min(12.0);
+                if let Some(followup) = choose_hidden_fast_followup_eval(
+                    &request.context,
+                    gravity,
+                    request.energy,
+                    max_followup_speed,
+                    &request.obstacles,
+                    request.engaged_target,
+                    &request.exhausted,
+                    &request.crashed_angles,
+                    &request.recent_trajectories,
+                ) {
+                    if followup.speed < primary.speed
+                        && followup.speed <= max_followup_speed
+                        && followup.flight_frames <= HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT
+                    {
+                        plans.push(followup);
+                    }
+                }
+            }
+        }
+    }
+    plans
+}
+
+fn execute_hidden_search_job(
+    mut request: HiddenSearchJobRequest,
+) -> (HiddenSearchResult, Option<GravityCacheTelemetry>) {
+    let mut alternate_plans = Vec::new();
+    let gravity = std::mem::replace(
+        &mut request.gravity,
+        HiddenSearchGravity::Cloned(Box::new(GravityField::new())),
+    );
+    let (plans, telemetry) = match gravity {
+        HiddenSearchGravity::Snapshot(snapshot) => {
+            let mut worker_cache = WorkerGravityCache::new();
+            let mut eval = SnapshotGravityEval::new(&snapshot, &mut worker_cache);
+            let plans = collect_hidden_search_plans(&request, &mut eval, &mut alternate_plans);
+            (plans, Some(worker_cache.telemetry()))
+        }
+        HiddenSearchGravity::Cloned(mut search_gravity) => {
+            let plans = collect_hidden_search_plans(
+                &request,
+                search_gravity.as_mut(),
+                &mut alternate_plans,
+            );
+            (plans, None)
+        }
+    };
+    (
+        HiddenSearchResult {
+            stamp: request.stamp,
+            target: request.target,
+            target_id: request.target_id,
+            target_generation: request.target_generation,
+            speed_tier: request.speed_tier,
+            plans,
+            alternate_plans,
+        },
+        telemetry,
+    )
+}
+
 fn hidden_search_result_is_current(
     result: &HiddenSearchResult,
     stamp: HiddenSearchStamp,
@@ -471,15 +580,17 @@ fn validate_hidden_candidate(
 
 #[cfg(test)]
 mod hidden_search_tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::{
         filter_aim_context_enemies, hidden_search_result_can_revalidate,
         hidden_search_result_is_current, max_affordable_speed_tier,
-        should_probe_after_wire_unverified_stall, AimContext, HiddenSearchResult,
+        should_probe_after_wire_unverified_stall, AimContext, GravityField, HiddenSearchResult,
         HiddenSearchStamp, ShotPlan, WireUnverifiedCache, WIRE_UNVERIFIED_PROBE_COOLDOWN,
     };
-    use crate::protocol::Point;
+    use crate::protocol::{Planet, Point};
 
     #[test]
     fn hidden_search_results_reject_stale_snapshot_or_path() {
@@ -664,6 +775,94 @@ mod hidden_search_tests {
             recent,
             now + WIRE_UNVERIFIED_PROBE_COOLDOWN
         ));
+    }
+
+    #[test]
+    fn background_hidden_search_snapshot_matches_cloned_gravity_and_records_cache_hits() {
+        let mut gravity = GravityField::new();
+        let planets = [
+            Planet::new(480.0, 380.0, 26.0, 1757.6),
+            Planet::new(820.0, 620.0, 30.0, 2700.0),
+        ];
+        gravity.seed_known_planets(&planets);
+        gravity.paths_seen = 6;
+        let path = [
+            Point::new(150.0, 420.0),
+            Point::new(170.0, 419.5),
+            Point::new(190.0, 418.2),
+            Point::new(210.0, 416.0),
+        ];
+        gravity.observe_path(&path, &[], Some(0.0), Some(20.0), false);
+
+        let origin = Point::new(150.0, 420.0);
+        let target = Point::new(720.0, 420.0);
+        let mut ctx = AimContext::new(origin, vec![target], 7, 0);
+        ctx.enemy_weights = vec![10.0];
+        let obstacles = gravity.obstacles(&[origin, target], &[]);
+        let stamp = HiddenSearchStamp {
+            epoch: 2,
+            gravity_version: gravity.planet_version,
+            origin,
+        };
+
+        let snapshot = gravity.snapshot();
+        let snapshot_again = gravity.snapshot();
+        assert!(Arc::ptr_eq(&snapshot, &snapshot_again));
+        assert!(gravity.snapshot_telemetry().snapshot_hits >= 1);
+
+        let cloned_req = super::HiddenSearchJobRequest {
+            stamp,
+            target,
+            target_id: 2,
+            target_generation: 1,
+            speed_tier: 20.0,
+            context: ctx.clone(),
+            gravity: super::HiddenSearchGravity::Cloned(Box::new(gravity.clone())),
+            energy: 25.0,
+            max_shots: 1,
+            obstacles: obstacles.clone(),
+            engaged_target: None,
+            exhausted: HashSet::new(),
+            crashed_angles: Vec::new(),
+            recent_trajectories: Vec::new(),
+            collect_alternates: true,
+        };
+        let snap_req = super::HiddenSearchJobRequest {
+            stamp,
+            target,
+            target_id: 2,
+            target_generation: 1,
+            speed_tier: 20.0,
+            context: ctx,
+            gravity: super::HiddenSearchGravity::Snapshot(Arc::clone(&snapshot)),
+            energy: 25.0,
+            max_shots: 1,
+            obstacles,
+            engaged_target: None,
+            exhausted: HashSet::new(),
+            crashed_angles: Vec::new(),
+            recent_trajectories: Vec::new(),
+            collect_alternates: true,
+        };
+
+        let (cloned_res, cloned_tel) = super::execute_hidden_search_job(cloned_req);
+        let (snap_res, snap_tel) = super::execute_hidden_search_job(snap_req);
+
+        assert!(cloned_tel.is_none());
+        let tel = snap_tel.expect("snapshot job should report worker cache telemetry");
+        assert!(tel.cache_hits > 0, "expected worker cache hits: {tel:?}");
+        assert_eq!(tel.checksum_rejections, 0);
+        assert_eq!(snap_res.stamp, cloned_res.stamp);
+        assert_eq!(snap_res.plans.len(), cloned_res.plans.len());
+        assert_eq!(
+            snap_res.alternate_plans.len(),
+            cloned_res.alternate_plans.len()
+        );
+        for (snap_plan, cloned_plan) in snap_res.plans.iter().zip(&cloned_res.plans) {
+            assert_eq!(snap_plan.angle.to_bits(), cloned_plan.angle.to_bits());
+            assert_eq!(snap_plan.speed.to_bits(), cloned_plan.speed.to_bits());
+            assert_eq!(snap_plan.target, cloned_plan.target);
+        }
     }
 }
 
@@ -5008,6 +5207,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                         let search_job_limit =
                                             (crate::thread_pool::global_pool().num_threads() / 3)
                                                 .clamp(1, 3);
+                                        let use_gravity_snapshot = gravity_snapshot_enabled();
+                                        let mut search_snapshot: Option<Arc<GravitySnapshot>> =
+                                            None;
                                         for (index, target) in ranked_targets {
                                             if hidden_search_jobs.len() >= search_job_limit {
                                                 break;
@@ -5044,66 +5246,38 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                 .flatten()];
                                             search_context.blocked_enemies =
                                                 ctx.blocked_enemies.clone();
-                                            let mut search_gravity = gravity.clone();
-                                            let search_obstacles = obstacles.clone();
-                                            let search_exhausted = exhausted.clone();
-                                            let search_crashed = crashed_angles.clone();
-                                            let search_trajectories = recent_trajs.clone();
-                                            let search_collect_alternates = collect_alternates;
-                                            hidden_search_jobs.push((target, thread::spawn(move || {
-                                              let mut alternate_plans = Vec::new();
-                                              let mut plans = choose_hidden_multishot(
-                                                  &search_context,
-                                                  &mut search_gravity,
-                                                  energy,
-                                                  volley_budget.min(1),
-                                                  &search_obstacles,
-                                                  last_target_pt,
-                                                  &search_exhausted,
-                                                  &search_crashed,
-                                                  &search_trajectories,
-                                                  if search_collect_alternates {
-                                                      Some(&mut alternate_plans)
-                                                  } else {
-                                                      None
-                                                  },
-                                              );
-                                              if energy < 60.0 {
-                                                  if let Some(primary) = plans.first().cloned() {
-                                                      if primary.speed >= 15.0 {
-                                                          let max_followup_speed =
-                                                              (primary.speed - 2.0).min(12.0);
-                                                          if let Some(followup) = choose_hidden_fast_followup(
-                                                              &search_context,
-                                                              &mut search_gravity,
-                                                              energy,
-                                                              max_followup_speed,
-                                                              &search_obstacles,
-                                                              last_target_pt,
-                                                              &search_exhausted,
-                                                              &search_crashed,
-                                                              &search_trajectories,
-                                                          ) {
-                                                              if followup.speed < primary.speed
-                                                                  && followup.speed <= max_followup_speed
-                                                                  && followup.flight_frames <= HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT
-                                                              {
-                                                                  plans.push(followup);
-                                                              }
-                                                          }
-                                                      }
-                                                  }
-                                              }
-                                              HiddenSearchResult {
-                                                  stamp,
-                                                  target,
-                                                  target_id,
-                                                  target_generation,
-                                                  speed_tier: current_speed_tier,
-                                                  plans,
-                                                  alternate_plans,
-                                              }
-                                          })));
+                                            let search_gravity = if use_gravity_snapshot {
+                                                let snapshot = search_snapshot
+                                                    .get_or_insert_with(|| gravity.snapshot());
+                                                HiddenSearchGravity::Snapshot(Arc::clone(snapshot))
+                                            } else {
+                                                HiddenSearchGravity::Cloned(Box::new(
+                                                    gravity.clone(),
+                                                ))
+                                            };
+                                            let request = HiddenSearchJobRequest {
+                                                stamp,
+                                                target,
+                                                target_id,
+                                                target_generation,
+                                                speed_tier: current_speed_tier,
+                                                context: search_context,
+                                                gravity: search_gravity,
+                                                energy,
+                                                max_shots: volley_budget.min(1),
+                                                obstacles: obstacles.clone(),
+                                                engaged_target: last_target_pt,
+                                                exhausted: exhausted.clone(),
+                                                crashed_angles: crashed_angles.clone(),
+                                                recent_trajectories: recent_trajs.clone(),
+                                                collect_alternates,
+                                            };
+                                            hidden_search_jobs.push((
+                                                target,
+                                                thread::spawn(move || {
+                                                    execute_hidden_search_job(request).0
+                                                }),
+                                            ));
                                             logger.log(&format!(
                                               "hidden search queued: target=({:.1},{:.1}) running={} ready={}",
                                               target.x,
