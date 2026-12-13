@@ -818,6 +818,16 @@ pub fn fit_planets_with_contacts(
     planets: &[PlanetFit],
     contacts: &[Vec<Point>],
 ) -> FitResult {
+    let coupled_enabled = std::env::var("NW_EXPERIMENT_COUPLED_FIT").ok().as_deref() != Some("0");
+    fit_planets_with_contacts_and_coupled(observations, planets, contacts, coupled_enabled)
+}
+
+pub fn fit_planets_with_contacts_and_coupled(
+    observations: &[TrajectoryObservation],
+    planets: &[PlanetFit],
+    contacts: &[Vec<Point>],
+    coupled_enabled: bool,
+) -> FitResult {
     let usable: Vec<&TrajectoryObservation> = observations
         .iter()
         .filter(|obs| {
@@ -893,7 +903,6 @@ pub fn fit_planets_with_contacts(
     let initial_loss = window_losses.iter().sum::<f64>() / window_losses.len().max(1) as f64;
     let mut evaluations = 1usize;
 
-    let coupled_enabled = std::env::var("NW_EXPERIMENT_COUPLED_FIT").ok().as_deref() != Some("0");
     for pass in 0..2 {
         let mut proposed = fitted.clone();
         let mut normal = if pass == 0 {

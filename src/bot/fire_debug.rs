@@ -1,4 +1,4 @@
-use std::env;
+use crate::runtime_config::StartupDebugLevel;
 use std::io::Write;
 use std::time::Duration;
 use std::time::Instant;
@@ -22,22 +22,26 @@ impl DebugLevel {
         }
     }
 
+    pub const fn from_startup_level(level: StartupDebugLevel) -> Self {
+        match level {
+            StartupDebugLevel::Off => Self::Off,
+            StartupDebugLevel::Info => Self::Info,
+            StartupDebugLevel::Debug => Self::Debug,
+            StartupDebugLevel::Trace => Self::Trace,
+        }
+    }
+
+    pub const fn to_startup_level(self) -> StartupDebugLevel {
+        match self {
+            Self::Off => StartupDebugLevel::Off,
+            Self::Info => StartupDebugLevel::Info,
+            Self::Debug => StartupDebugLevel::Debug,
+            Self::Trace => StartupDebugLevel::Trace,
+        }
+    }
+
     pub fn from_env() -> Self {
-        let from_level = env::var("NW_DEBUG_LEVEL")
-            .ok()
-            .and_then(|value| Self::parse(&value))
-            .unwrap_or(Self::Off);
-        let legacy_fire = if env::var("NW_DEBUG_FIRE").ok().as_deref() == Some("1") {
-            Self::Info
-        } else {
-            Self::Off
-        };
-        let legacy_debug = if env::var("NW_DEBUG").ok().as_deref() == Some("1") {
-            Self::Debug
-        } else {
-            Self::Off
-        };
-        from_level.max(legacy_fire).max(legacy_debug)
+        Self::from_startup_level(crate::runtime_config::RuntimeConfig::from_env().debug_level)
     }
 
     pub fn fire_report(self) -> bool {
