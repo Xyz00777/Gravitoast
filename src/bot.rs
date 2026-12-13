@@ -257,7 +257,19 @@ struct HiddenSearchResult {
     alternate_plans: Vec<ShotPlan>,
 }
 
-type HiddenSearchJob = (Point, JoinHandle<HiddenSearchResult>);
+type HiddenTargetKey = (u32, Point, usize);
+type HiddenSearchJob = (HiddenTargetKey, JoinHandle<HiddenSearchResult>);
+
+fn hidden_search_cooldown_applies(
+    recent: &HashMap<HiddenTargetKey, (Instant, f64)>,
+    target: HiddenTargetKey,
+    now: Instant,
+    speed_tier: f64,
+) -> bool {
+    recent
+        .get(&target)
+        .is_some_and(|&(until, tier)| until > now && tier >= speed_tier)
+}
 
 fn report_hidden_search_join<T>(logger: &DebugLogger, joined: thread::Result<T>) -> Option<T> {
     match joined {
@@ -2096,7 +2108,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut pending_volley: VecDeque<DeferredSend> = VecDeque::new();
     let mut hidden_search_jobs: Vec<HiddenSearchJob> = Vec::with_capacity(2);
     let mut hidden_search_ready: Vec<HiddenSearchResult> = Vec::with_capacity(4);
-    let mut hidden_search_recent: HashMap<Point, (Instant, f64)> = HashMap::new();
+    let mut hidden_search_recent: HashMap<HiddenTargetKey, (Instant, f64)> = HashMap::new();
     let mut hidden_search_epoch = round_epoch;
     let mut wire_unverified_cache = WireUnverifiedCache::default();
     let mut last_unverified_probe_at: Option<Instant> = None;
@@ -4813,7 +4825,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             .iter()
                                             .position(|(_, job)| job.is_finished())
                                         {
-                                            let (target, job) =
+                                            let (_queued_key, job) =
                                                 hidden_search_jobs.swap_remove(index);
                                             if let Some(result) =
                                                 report_hidden_search_join(&logger, job.join())
@@ -4829,7 +4841,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                     logger.log("hidden search completed: outcome=stale_candidate");
                                                 } else if result.plans.is_empty() {
                                                     hidden_search_recent.insert(
-                                                        target,
+                                                        target_key,
                                                         (
                                                             now + Duration::from_millis(750),
                                                             result.speed_tier,
@@ -5001,7 +5013,11 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                 ready_value,
                                                 |result, lead_plan| {
                                                     hidden_search_recent.insert(
-                                                        result.target,
+                                                        (
+                                                            result.target_id,
+                                                            result.target,
+                                                            result.target_generation,
+                                                        ),
                                                         (
                                                             now + Duration::from_millis(750),
                                                             result.speed_tier,
@@ -5066,9 +5082,13 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             if hidden_search_jobs.len() >= search_job_limit {
                                                 break;
                                             }
+                                            let target_key = targets[index];
                                             if quick_target == Some(target)
-                                                || hidden_search_recent.get(&target).is_some_and(
-                                                    |&(_, tier)| tier >= current_speed_tier,
+                                                || hidden_search_cooldown_applies(
+                                                    &hidden_search_recent,
+                                                    target_key,
+                                                    now,
+                                                    current_speed_tier,
                                                 )
                                                 || wire_unverified_cache.is_suppressed(
                                                     targets[index],
@@ -5079,7 +5099,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                 })
                                                 || hidden_search_jobs
                                                     .iter()
-                                                    .any(|(pending, _)| *pending == target)
+                                                    .any(|(pending, _)| *pending == target_key)
                                             {
                                                 continue;
                                             }
@@ -5104,7 +5124,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             let search_crashed = crashed_angles.clone();
                                             let search_trajectories = recent_trajs.clone();
                                             let search_collect_alternates = collect_alternates;
-                                            hidden_search_jobs.push((target, thread::spawn(move || {
+                                            hidden_search_jobs.push((target_key, thread::spawn(move || {
                                               let mut alternate_plans = Vec::new();
                                               let mut plans = choose_hidden_multishot(
                                                   &search_context,
@@ -7186,9 +7206,10 @@ pub fn cli_main(audit_default: bool) -> i32 {
 mod lifecycle_tests {
     use super::{
         adaptive_byte_rate_cap, clear_own_ring_slot, compute_contender_deconfliction,
-        energy_poll_cooldown_elapsed, energy_poll_delay, fire_debug, invalidate_player_target,
-        is_loopback_host, is_server_loopback_ip, name_animation_frames, next_energy_poll_at,
-        parse_cli_args, poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
+        energy_poll_cooldown_elapsed, energy_poll_delay, fire_debug,
+        hidden_search_cooldown_applies, invalidate_player_target, is_loopback_host,
+        is_server_loopback_ip, name_animation_frames, next_energy_poll_at, parse_cli_args,
+        poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
         record_shot_fin_hz_samples, remote_reconnect_cooldown, sanitize_wire_name,
         shot_history_blocks_firing, take_finished_shot_record, update_energy_stall_below_10,
         BudgetState, OwnRingSlot, RateLimiter, ShotRecord, CRITICAL_RESERVE,
@@ -7216,6 +7237,36 @@ mod lifecycle_tests {
         // Then a same-coordinate return belongs to a new generation without the old lock.
         assert_eq!(generations.get(&player_id), Some(&4));
         assert!(!reservations.contains_key(&player_id));
+    }
+
+    #[test]
+    fn hidden_search_cooldown_is_scoped_to_target_identity() {
+        // Given equal-position targets with distinct IDs or movement generations,
+        // and a live, relevant cooldown for one full identity.
+        let now = Instant::now();
+        let position = Point::new(400.0, 100.0);
+        let first = (2, position, 4);
+        let mut recent = HashMap::from([(first, (now + Duration::from_millis(750), 20.0))]);
+
+        // When cooldown eligibility is checked across partial/full identities and tiers.
+        let first_suppressed = hidden_search_cooldown_applies(&recent, first, now, 15.0);
+        let second_id_eligible =
+            hidden_search_cooldown_applies(&recent, (3, position, 4), now, 15.0);
+        let new_generation_eligible =
+            hidden_search_cooldown_applies(&recent, (2, position, 5), now, 15.0);
+        let moved_position_eligible =
+            hidden_search_cooldown_applies(&recent, (2, Point::new(420.0, 100.0), 4), now, 15.0);
+        let higher_speed_eligible = hidden_search_cooldown_applies(&recent, first, now, 25.0);
+        recent.insert(first, (now, 20.0));
+        let expired_eligible = hidden_search_cooldown_applies(&recent, first, now, 15.0);
+
+        // Then only the same unexpired identity at a relevant speed tier is suppressed.
+        assert!(first_suppressed);
+        assert!(!second_id_eligible);
+        assert!(!new_generation_eligible);
+        assert!(!moved_position_eligible);
+        assert!(!higher_speed_eligible);
+        assert!(!expired_eligible);
     }
 
     #[test]
