@@ -12,6 +12,56 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: std::os::raw::c_int,
+    events: std::os::raw::c_short,
+    revents: std::os::raw::c_short,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(unix)]
+const POLLIN: std::os::raw::c_short = 0x001;
+#[cfg(unix)]
+const POLLERR: std::os::raw::c_short = 0x008;
+#[cfg(unix)]
+const POLLHUP: std::os::raw::c_short = 0x010;
+#[cfg(unix)]
+const POLLNVAL: std::os::raw::c_short = 0x020;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn ppoll(
+        fds: *mut PollFd,
+        nfds: usize,
+        timeout: *const Timespec,
+        sigmask: *const std::ffi::c_void,
+    ) -> std::os::raw::c_int;
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[cfg(target_os = "linux")]
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: std::os::raw::c_int) -> std::os::raw::c_int;
+
+    #[cfg(not(target_os = "linux"))]
+    fn poll(
+        fds: *mut PollFd,
+        nfds: std::os::raw::c_uint,
+        timeout: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+}
+
 use crate::aim_feedback::{evaluate_miss, AimFeedback, ShotKey};
 use crate::flight_tracking::{Flight, FlightTracker, ShotSignal, TargetLock};
 use crate::gravity::{
@@ -1360,11 +1410,49 @@ fn wait_for_own_id_header(stream: &mut TcpStream) -> io::Result<()> {
 }
 
 fn has_pending_data(stream: &TcpStream) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let mut fd = PollFd {
+            fd: stream.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `fd` points to one initialized pollfd for the lifetime of the call.
+            let result = unsafe { poll(&mut fd, 1, 0) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if result == 0 {
+                return Ok(false);
+            }
+            if fd.revents & POLLNVAL != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket fd in poll",
+                ));
+            }
+            return Ok(fd.revents & (POLLIN | POLLERR | POLLHUP) != 0);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        peek_with_read_timeout(stream, Duration::from_nanos(1))
+    }
+}
+
+#[cfg(not(unix))]
+fn peek_with_read_timeout(stream: &TcpStream, timeout: Duration) -> io::Result<bool> {
+    let previous_timeout = stream.read_timeout()?;
+    stream.set_read_timeout(Some(timeout.max(Duration::from_nanos(1))))?;
     let mut buf = [0u8; 1];
-    stream.set_nonblocking(true)?;
-    let res = stream.peek(&mut buf);
-    let _ = stream.set_nonblocking(false);
-    match res {
+    let result = stream.peek(&mut buf);
+    stream.set_read_timeout(previous_timeout)?;
+    match result {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
             Ok(false)
@@ -1377,20 +1465,93 @@ fn wait_readable_or_timeout(stream: &TcpStream, timeout: Duration) -> io::Result
     if timeout.is_zero() {
         return has_pending_data(stream);
     }
-    if has_pending_data(stream)? {
-        return Ok(true);
-    }
-    let dur = timeout.max(Duration::from_micros(200));
-    stream.set_read_timeout(Some(dur))?;
-    let mut buf = [0u8; 1];
-    let res = stream.peek(&mut buf);
-    let _ = stream.set_read_timeout(None);
-    match res {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
-            Ok(false)
+    let effective = timeout.max(Duration::from_micros(200));
+    let deadline = Instant::now() + effective;
+    #[cfg(target_os = "linux")]
+    {
+        let mut fd = PollFd {
+            fd: stream.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining == Duration::ZERO {
+                return Ok(false);
+            }
+            let seconds = i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX);
+            let timespec = Timespec {
+                tv_sec: seconds,
+                tv_nsec: i64::from(remaining.subsec_nanos()),
+            };
+            // SAFETY: `fd` and `timespec` point to initialized values for this call;
+            // a null signal mask requests that ppoll leave the process mask unchanged.
+            let result = unsafe { ppoll(&mut fd, 1, &timespec, std::ptr::null()) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if result == 0 {
+                return Ok(false);
+            }
+            if fd.revents & POLLNVAL != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket fd in poll",
+                ));
+            }
+            return Ok(fd.revents & (POLLIN | POLLERR | POLLHUP) != 0);
         }
-        Err(e) => Err(e),
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut fd = PollFd {
+            fd: stream.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining == Duration::ZERO {
+                return Ok(false);
+            }
+            let millis = remaining
+                .as_millis()
+                .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0));
+            let millis = millis.max(1).min(std::os::raw::c_int::MAX as u128) as std::os::raw::c_int;
+            // SAFETY: `fd` points to one initialized pollfd for the lifetime of the call.
+            let result = unsafe { poll(&mut fd, 1, millis) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if result == 0 {
+                return Ok(false);
+            }
+            if fd.revents & POLLNVAL != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid socket fd in poll",
+                ));
+            }
+            return Ok(fd.revents & (POLLIN | POLLERR | POLLHUP) != 0);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if timeout.is_zero() {
+            return has_pending_data(stream);
+        }
+        if has_pending_data(stream)? {
+            return Ok(true);
+        }
+        peek_with_read_timeout(stream, timeout.max(Duration::from_micros(200)))
     }
 }
 
@@ -7473,22 +7634,72 @@ mod lifecycle_tests {
     use super::{
         ack_history_single_pass_enabled_from, adaptive_byte_rate_cap, clear_own_ring_slot,
         compute_contender_deconfliction, energy_poll_cooldown_elapsed, energy_poll_delay,
-        fire_debug, hidden_search_cooldown_applies, invalidate_player_target, is_loopback_host,
-        is_server_loopback_ip, matching_shot_index_legacy, matching_shot_index_single_pass,
-        name_animation_frames, next_energy_poll_at, parse_cli_args, poll_budget_allows,
-        reconnect_delay, reconnect_delay_with_cooldown, record_shot_fin_hz_samples,
-        remote_reconnect_cooldown, sanitize_wire_name, shot_history_blocks_firing,
-        take_finished_shot_record, update_energy_stall_below_10, BudgetState, CachedMedian,
-        OwnRingSlot, RateLimiter, ShotRecord, CRITICAL_RESERVE, DEFAULT_REMOTE_BYTE_RATE,
-        INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET, NAME_MAX_LENGTH, POLL_RESERVE,
+        fire_debug, has_pending_data, hidden_search_cooldown_applies, invalidate_player_target,
+        is_loopback_host, is_server_loopback_ip, matching_shot_index_legacy,
+        matching_shot_index_single_pass, name_animation_frames, next_energy_poll_at,
+        parse_cli_args, poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
+        record_shot_fin_hz_samples, remote_reconnect_cooldown, sanitize_wire_name,
+        shot_history_blocks_firing, take_finished_shot_record, update_energy_stall_below_10,
+        wait_readable_or_timeout, BudgetState, CachedMedian, OwnRingSlot, RateLimiter, ShotRecord,
+        CRITICAL_RESERVE, DEFAULT_REMOTE_BYTE_RATE, INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET,
+        NAME_MAX_LENGTH, POLL_RESERVE,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
     use crate::protocol::Point;
     use crate::strategy::{AimContext, ShotPlan};
     use std::collections::{HashMap, VecDeque};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn readiness_probe_preserves_timeout_and_pending_bytes() {
+        // Given a blocking local TCP connection with a pre-existing read timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        let prior_timeout = Duration::from_secs(2);
+        reader.set_read_timeout(Some(prior_timeout)).unwrap();
+
+        // When one thousand empty readiness probes run before the peer sends a byte.
+        let started_at = Instant::now();
+        for _ in 0..1_000 {
+            assert!(!has_pending_data(&reader).unwrap());
+        }
+        assert!(started_at.elapsed() < Duration::from_millis(50));
+        writer.write_all(b"x").unwrap();
+        assert!(has_pending_data(&reader).unwrap());
+
+        // Then the probe leaves the timeout intact and does not consume the byte.
+        assert_eq!(reader.read_timeout().unwrap(), Some(prior_timeout));
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+    }
+
+    #[test]
+    fn readiness_wait_observes_timeout_and_pending_data_without_mutation() {
+        // Given a blocking local TCP connection with a pre-existing read timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        let prior_timeout = Duration::from_secs(2);
+        reader.set_read_timeout(Some(prior_timeout)).unwrap();
+
+        // When an empty 500us wait runs before the peer sends a byte.
+        assert!(!wait_readable_or_timeout(&reader, Duration::from_micros(500)).unwrap());
+        assert_eq!(reader.read_timeout().unwrap(), Some(prior_timeout));
+
+        // When the peer sends one byte and a 50ms readiness wait runs.
+        writer.write_all(b"z").unwrap();
+        assert!(wait_readable_or_timeout(&reader, Duration::from_millis(50)).unwrap());
+
+        // Then the timeout remains unchanged and the observed byte can be consumed.
+        assert_eq!(reader.read_timeout().unwrap(), Some(prior_timeout));
+        let mut byte = [0u8; 1];
+        (&reader).read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"z");
+    }
 
     #[test]
     fn player_leave_invalidates_reservation_for_same_coordinate_respawn() {
