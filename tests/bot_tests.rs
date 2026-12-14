@@ -1397,9 +1397,13 @@ fn live_tcp_v10_acknowledged_overlap_reserves_target_life() {
 
 #[test]
 fn live_tcp_planet_comparison_keeps_planner_blind() {
-    fn first_launch_with_truth_planets(planets: Vec<Planet>) -> (f64, String) {
+    fn first_launch_with_truth_planets(
+        planets: Vec<Planet>,
+        disable_periodic_telemetry: bool,
+    ) -> (f64, String) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
@@ -1437,12 +1441,22 @@ fn live_tcp_planet_comparison_keeps_planner_blind() {
                 .unwrap();
             peer.flush().unwrap();
             let _ = read_wire_launch(&mut reader);
+            if release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .is_err()
+            {
+                peer.write_all(&pack_msg(8, 1, &50.0f64.to_le_bytes()))
+                    .unwrap();
+                peer.flush().unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
             drop(reader);
             drop(peer);
             angle
         });
 
-        let output = Command::new(env!("CARGO_BIN_EXE_newtonwars_bot"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_newtonwars_bot"));
+        command
             .args([
                 "127.0.0.1",
                 "--port",
@@ -1458,23 +1472,59 @@ fn live_tcp_planet_comparison_keeps_planner_blind() {
                 "2",
             ])
             .env("NW_REPLAY_CAPTURE", "1")
+            .env("NW_DEBUG_LEVEL", "info")
+            .env_remove("NW_PERIODIC_TELEMETRY");
+        if disable_periodic_telemetry {
+            command.env("NW_PERIODIC_TELEMETRY", "0");
+        }
+        let mut child = command
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(Stdio::null())
+            .spawn()
             .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let output_reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut output = String::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line.starts_with("fire debug:") {
+                            let _ = report_tx.send(());
+                        }
+                        output.push_str(&line);
+                    }
+                }
+            }
+            output
+        });
+        let report_tick = report_rx.recv_timeout(Duration::from_secs(8));
+        release_tx.send(()).unwrap();
+        let _ = child.wait().unwrap();
         let angle = server.join().unwrap();
-        (angle, String::from_utf8_lossy(&output.stdout).into_owned())
+        let output = output_reader.join().unwrap();
+        assert!(
+            report_tick.is_ok(),
+            "bot reaches a periodic fire-report tick; captured output: {output}"
+        );
+        (angle, output)
     }
 
-    let (secret_angle, secret_output) = first_launch_with_truth_planets(vec![Planet::new(
-        220.0, 200.0, 35.0, 4287.5,
-    )]);
-    let (empty_angle, empty_output) = first_launch_with_truth_planets(Vec::new());
+    let (secret_angle, secret_output) =
+        first_launch_with_truth_planets(vec![Planet::new(220.0, 200.0, 35.0, 4287.5)], false);
+    let (empty_angle, empty_output) = first_launch_with_truth_planets(Vec::new(), true);
 
     assert!(secret_output.contains("blind planet comparison active"));
+    assert!(secret_output.contains("bot telemetry:"));
+    assert!(!empty_output.contains("bot telemetry:"));
     assert!(!secret_output.contains("aiming with informed"));
     assert!(!empty_output.contains("aiming with informed"));
     assert!(secret_output.matches("NW_LAUNCH ").count() >= 2);
+    assert!(empty_output.matches("NW_LAUNCH ").count() >= 2);
     let launch = secret_output
         .lines()
         .find_map(|line| line.strip_prefix("NW_LAUNCH "))

@@ -64,7 +64,10 @@ unsafe extern "C" {
 
 use crate::aim_feedback::{evaluate_miss, AimFeedback, ShotKey};
 use crate::flight_tracking::{Flight, FlightTracker, ShotSignal, TargetLock};
-use crate::gravity::GravityField;
+use crate::gravity::{
+    gravity_snapshot_enabled, GravityCacheTelemetry, GravityEvalContext, GravityField,
+    GravitySnapshot, SnapshotGravityEval, WorkerGravityCache,
+};
 use crate::handout::{
     drop_acceleration, empirical_plan, handout_active, reverse_trace_candidates, ExternalArc,
     HandoutMode, ReverseInput,
@@ -82,11 +85,11 @@ use crate::protocol::{
 };
 use crate::runtime_config::{RuntimeConfig, StartupHandoutMode};
 use crate::strategy::{
-    available_speeds, choose_hidden_fast_followup, choose_hidden_multishot,
-    choose_hidden_quick_opener, choose_informed_multishot, exploration_shot, gravity_acc_at,
-    hidden_flight_penalty, hidden_speed_allowed, should_keep_fast_opener, simulate_live_shot,
-    simulate_live_shot_with_acc, speed_cost_weight, AimContext, ShotPlan,
-    HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT, HIDDEN_CHEAP_VERIFIED_MIN_SPEED,
+    available_speeds, choose_hidden_fast_followup_eval, choose_hidden_multishot,
+    choose_hidden_multishot_eval, choose_hidden_quick_opener, choose_informed_multishot,
+    exploration_shot, gravity_acc_at, hidden_flight_penalty, hidden_speed_allowed,
+    should_keep_fast_opener, simulate_live_shot, simulate_live_shot_with_acc, speed_cost_weight,
+    AimContext, ShotPlan, HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT, HIDDEN_CHEAP_VERIFIED_MIN_SPEED,
 };
 use crate::thread_pool::set_global_thread_count;
 use crate::visible_refinement::affordable_speed_tiers;
@@ -211,6 +214,27 @@ pub fn matching_shot_index(
     speed: f64,
     origin: Point,
 ) -> Option<usize> {
+    if ack_history_single_pass_enabled() {
+        return matching_shot_index_single_pass(history, angle, speed, origin);
+    }
+
+    matching_shot_index_legacy(history, angle, speed, origin)
+}
+
+fn ack_history_single_pass_enabled() -> bool {
+    ack_history_single_pass_enabled_from(std::env::var("NW_PERF_ACK_HISTORY").ok().as_deref())
+}
+
+fn ack_history_single_pass_enabled_from(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+fn matching_shot_index_legacy(
+    history: &[ShotRecord],
+    angle: f64,
+    speed: f64,
+    origin: Point,
+) -> Option<usize> {
     let matches: Vec<usize> = history
         .iter()
         .enumerate()
@@ -236,6 +260,34 @@ pub fn matching_shot_index(
         }
     }
     None
+}
+
+fn matching_shot_index_single_pass(
+    history: &[ShotRecord],
+    angle: f64,
+    speed: f64,
+    origin: Point,
+) -> Option<usize> {
+    let mut first_match: Option<usize> = None;
+    let mut duplicates_agree = true;
+
+    for (idx, record) in history.iter().enumerate() {
+        if angle != record.angle || speed != record.speed || origin != record.origin {
+            continue;
+        }
+
+        match first_match {
+            None => first_match = Some(idx),
+            Some(first_idx) => {
+                let first = &history[first_idx];
+                duplicates_agree &= record.origin == first.origin
+                    && record.target_pid == first.target_pid
+                    && record.target_point == first.target_point;
+            }
+        }
+    }
+
+    first_match.filter(|_| duplicates_agree)
 }
 
 fn shot_history_blocks_firing(history_len: usize, live_shots: usize, cap: usize) -> bool {
@@ -335,6 +387,112 @@ fn report_hidden_search_join<T>(logger: &DebugLogger, joined: thread::Result<T>)
             None
         }
     }
+}
+
+enum HiddenSearchGravity {
+    Snapshot(Arc<GravitySnapshot>),
+    Cloned(Box<GravityField>),
+}
+
+struct HiddenSearchJobRequest {
+    stamp: HiddenSearchStamp,
+    target: Point,
+    target_id: u32,
+    target_generation: usize,
+    speed_tier: f64,
+    context: AimContext,
+    gravity: HiddenSearchGravity,
+    energy: f64,
+    max_shots: usize,
+    obstacles: Vec<(f64, f64, f64)>,
+    engaged_target: Option<Point>,
+    exhausted: HashSet<(Point, u64)>,
+    crashed_angles: Vec<(f64, f64)>,
+    recent_trajectories: Vec<(f64, f64, f64, f64)>,
+    collect_alternates: bool,
+}
+
+fn collect_hidden_search_plans<G: GravityEvalContext>(
+    request: &HiddenSearchJobRequest,
+    gravity: &mut G,
+    alternate_plans: &mut Vec<ShotPlan>,
+) -> Vec<ShotPlan> {
+    let mut plans = choose_hidden_multishot_eval(
+        &request.context,
+        gravity,
+        request.energy,
+        request.max_shots,
+        &request.obstacles,
+        request.engaged_target,
+        &request.exhausted,
+        &request.crashed_angles,
+        &request.recent_trajectories,
+        request.collect_alternates.then_some(alternate_plans),
+    );
+    if request.energy < 60.0 {
+        if let Some(primary) = plans.first().cloned() {
+            if primary.speed >= 15.0 {
+                let max_followup_speed = (primary.speed - 2.0).min(12.0);
+                if let Some(followup) = choose_hidden_fast_followup_eval(
+                    &request.context,
+                    gravity,
+                    request.energy,
+                    max_followup_speed,
+                    &request.obstacles,
+                    request.engaged_target,
+                    &request.exhausted,
+                    &request.crashed_angles,
+                    &request.recent_trajectories,
+                ) {
+                    if followup.speed < primary.speed
+                        && followup.speed <= max_followup_speed
+                        && followup.flight_frames <= HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT
+                    {
+                        plans.push(followup);
+                    }
+                }
+            }
+        }
+    }
+    plans
+}
+
+fn execute_hidden_search_job(
+    mut request: HiddenSearchJobRequest,
+) -> (HiddenSearchResult, Option<GravityCacheTelemetry>) {
+    let mut alternate_plans = Vec::new();
+    let gravity = std::mem::replace(
+        &mut request.gravity,
+        HiddenSearchGravity::Cloned(Box::new(GravityField::new())),
+    );
+    let (plans, telemetry) = match gravity {
+        HiddenSearchGravity::Snapshot(snapshot) => {
+            let mut worker_cache = WorkerGravityCache::new();
+            let mut eval = SnapshotGravityEval::new(&snapshot, &mut worker_cache);
+            let plans = collect_hidden_search_plans(&request, &mut eval, &mut alternate_plans);
+            (plans, Some(worker_cache.telemetry()))
+        }
+        HiddenSearchGravity::Cloned(mut search_gravity) => {
+            let plans = collect_hidden_search_plans(
+                &request,
+                search_gravity.as_mut(),
+                &mut alternate_plans,
+            );
+            (plans, None)
+        }
+    };
+    (
+        HiddenSearchResult {
+            stamp: request.stamp,
+            target: request.target,
+            target_id: request.target_id,
+            target_generation: request.target_generation,
+            speed_tier: request.speed_tier,
+            plans,
+            alternate_plans,
+        },
+        telemetry,
+    )
 }
 
 fn hidden_search_result_is_current(
@@ -549,16 +707,19 @@ fn validate_hidden_candidate(
 
 #[cfg(test)]
 mod hidden_search_tests {
+    use std::collections::HashSet;
     use std::fs;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::{
         filter_aim_context_enemies, hidden_search_result_can_revalidate,
         hidden_search_result_is_current, max_affordable_speed_tier, report_hidden_search_join,
-        should_probe_after_wire_unverified_stall, AimContext, DebugLogger, HiddenSearchResult,
-        HiddenSearchStamp, ShotPlan, WireUnverifiedCache, WIRE_UNVERIFIED_PROBE_COOLDOWN,
+        should_probe_after_wire_unverified_stall, AimContext, DebugLogger, GravityField,
+        HiddenSearchResult, HiddenSearchStamp, ShotPlan, WireUnverifiedCache,
+        WIRE_UNVERIFIED_PROBE_COOLDOWN,
     };
-    use crate::protocol::Point;
+    use crate::protocol::{Planet, Point};
 
     fn test_logger(name: &str) -> (DebugLogger, std::path::PathBuf) {
         let path =
@@ -784,6 +945,94 @@ mod hidden_search_tests {
             recent,
             now + WIRE_UNVERIFIED_PROBE_COOLDOWN
         ));
+    }
+
+    #[test]
+    fn background_hidden_search_snapshot_matches_cloned_gravity_and_records_cache_hits() {
+        let mut gravity = GravityField::new();
+        let planets = [
+            Planet::new(480.0, 380.0, 26.0, 1757.6),
+            Planet::new(820.0, 620.0, 30.0, 2700.0),
+        ];
+        gravity.seed_known_planets(&planets);
+        gravity.paths_seen = 6;
+        let path = [
+            Point::new(150.0, 420.0),
+            Point::new(170.0, 419.5),
+            Point::new(190.0, 418.2),
+            Point::new(210.0, 416.0),
+        ];
+        gravity.observe_path(&path, &[], Some(0.0), Some(20.0), false);
+
+        let origin = Point::new(150.0, 420.0);
+        let target = Point::new(720.0, 420.0);
+        let mut ctx = AimContext::new(origin, vec![target], 7, 0);
+        ctx.enemy_weights = vec![10.0];
+        let obstacles = gravity.obstacles(&[origin, target], &[]);
+        let stamp = HiddenSearchStamp {
+            epoch: 2,
+            gravity_version: gravity.planet_version,
+            origin,
+        };
+
+        let snapshot = gravity.snapshot();
+        let snapshot_again = gravity.snapshot();
+        assert!(Arc::ptr_eq(&snapshot, &snapshot_again));
+        assert!(gravity.snapshot_telemetry().snapshot_hits >= 1);
+
+        let cloned_req = super::HiddenSearchJobRequest {
+            stamp,
+            target,
+            target_id: 2,
+            target_generation: 1,
+            speed_tier: 20.0,
+            context: ctx.clone(),
+            gravity: super::HiddenSearchGravity::Cloned(Box::new(gravity.clone())),
+            energy: 25.0,
+            max_shots: 1,
+            obstacles: obstacles.clone(),
+            engaged_target: None,
+            exhausted: HashSet::new(),
+            crashed_angles: Vec::new(),
+            recent_trajectories: Vec::new(),
+            collect_alternates: true,
+        };
+        let snap_req = super::HiddenSearchJobRequest {
+            stamp,
+            target,
+            target_id: 2,
+            target_generation: 1,
+            speed_tier: 20.0,
+            context: ctx,
+            gravity: super::HiddenSearchGravity::Snapshot(Arc::clone(&snapshot)),
+            energy: 25.0,
+            max_shots: 1,
+            obstacles,
+            engaged_target: None,
+            exhausted: HashSet::new(),
+            crashed_angles: Vec::new(),
+            recent_trajectories: Vec::new(),
+            collect_alternates: true,
+        };
+
+        let (cloned_res, cloned_tel) = super::execute_hidden_search_job(cloned_req);
+        let (snap_res, snap_tel) = super::execute_hidden_search_job(snap_req);
+
+        assert!(cloned_tel.is_none());
+        let tel = snap_tel.expect("snapshot job should report worker cache telemetry");
+        assert!(tel.cache_hits > 0, "expected worker cache hits: {tel:?}");
+        assert_eq!(tel.checksum_rejections, 0);
+        assert_eq!(snap_res.stamp, cloned_res.stamp);
+        assert_eq!(snap_res.plans.len(), cloned_res.plans.len());
+        assert_eq!(
+            snap_res.alternate_plans.len(),
+            cloned_res.alternate_plans.len()
+        );
+        for (snap_plan, cloned_plan) in snap_res.plans.iter().zip(&cloned_res.plans) {
+            assert_eq!(snap_plan.angle.to_bits(), cloned_plan.angle.to_bits());
+            assert_eq!(snap_plan.speed.to_bits(), cloned_plan.speed.to_bits());
+            assert_eq!(snap_plan.target, cloned_plan.target);
+        }
     }
 }
 
@@ -1321,6 +1570,39 @@ const CRITICAL_RESERVE: f64 = 64.0;
 const ANIMATION_RESERVE: f64 = 340.0;
 const POLL_RESERVE: f64 = 96.0;
 const ENERGY_POLL_INTERVAL: f64 = 2.0;
+
+#[derive(Default)]
+struct CachedMedian {
+    value: Option<(usize, f64)>,
+    #[cfg(test)]
+    recomputations: usize,
+}
+
+impl CachedMedian {
+    fn update(&mut self, samples: &VecDeque<f64>) {
+        let mut valid: Vec<f64> = samples
+            .iter()
+            .copied()
+            .filter(|hz| hz.is_finite() && *hz > 0.0)
+            .collect();
+        valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        self.value = (valid.len() >= SIM_HZ_RATE_FAST_MIN_SAMPLES)
+            .then(|| (valid.len(), valid[valid.len() / 2]));
+        #[cfg(test)]
+        {
+            self.recomputations += 1;
+        }
+    }
+
+    fn get(&self) -> Option<(usize, f64)> {
+        self.value
+    }
+
+    #[cfg(test)]
+    fn recomputations(&self) -> usize {
+        self.recomputations
+    }
+}
 const ENERGY_POLL_INTERVAL_LOW: f64 = 0.75;
 const ENERGY_LOW_THRESHOLD: f64 = 25.0;
 
@@ -1362,6 +1644,7 @@ fn record_shot_fin_hz_samples(
     elapsed_sim: f64,
     sim_hz_samples: &mut VecDeque<f64>,
     rate_hz_samples: &mut VecDeque<f64>,
+    rate_hz_median: &mut CachedMedian,
 ) -> bool {
     if !(0.05..=40.0).contains(&elapsed_sim) || path_len < 4 {
         return false;
@@ -1378,6 +1661,7 @@ fn record_shot_fin_hz_samples(
             rate_hz_samples.pop_front();
         }
         rate_hz_samples.push_back(hz);
+        rate_hz_median.update(rate_hz_samples);
         return true;
     }
     false
@@ -1385,23 +1669,16 @@ fn record_shot_fin_hz_samples(
 
 fn adaptive_byte_rate_cap_internal(
     base_byte_rate: f64,
-    hz_samples: &VecDeque<f64>,
+    median: Option<(usize, f64)>,
     allow_fast_degraded_clamp: bool,
 ) -> f64 {
-    if base_byte_rate <= 0.0 || hz_samples.len() < SIM_HZ_RATE_FAST_MIN_SAMPLES {
+    if base_byte_rate <= 0.0 {
         return base_byte_rate;
     }
-    let mut valid: Vec<f64> = hz_samples
-        .iter()
-        .copied()
-        .filter(|hz| hz.is_finite() && *hz > 0.0)
-        .collect();
-    if valid.len() < SIM_HZ_RATE_FAST_MIN_SAMPLES {
+    let Some((valid_len, median_hz)) = median else {
         return base_byte_rate;
-    }
-    valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median_hz = valid[valid.len() / 2];
-    let enough_samples = valid.len() >= SIM_HZ_RATE_MIN_SAMPLES
+    };
+    let enough_samples = valid_len >= SIM_HZ_RATE_MIN_SAMPLES
         || (allow_fast_degraded_clamp && median_hz < SIM_HZ_RATE_FAST_THRESHOLD_HZ);
     if !enough_samples {
         return base_byte_rate;
@@ -1413,7 +1690,9 @@ fn adaptive_byte_rate_cap_internal(
 
 #[cfg(test)]
 fn adaptive_byte_rate_cap(base_byte_rate: f64, sim_hz_samples: &VecDeque<f64>) -> f64 {
-    adaptive_byte_rate_cap_internal(base_byte_rate, sim_hz_samples, false)
+    let mut median = CachedMedian::default();
+    median.update(sim_hz_samples);
+    adaptive_byte_rate_cap_internal(base_byte_rate, median.value, false)
 }
 
 fn remote_reconnect_cooldown(attempt: usize, observed_sim_hz: Option<f64>) -> Duration {
@@ -1483,11 +1762,12 @@ impl BudgetState {
         self.budget_updated_at = now;
     }
 
-    fn update_adaptive_rate(&mut self, rate_hz_samples: &VecDeque<f64>, now: Instant) {
+    fn update_adaptive_rate(&mut self, rate_hz_median: &CachedMedian, now: Instant) {
         if self.base_byte_rate <= 0.0 {
             return;
         }
-        let target = adaptive_byte_rate_cap_internal(self.base_byte_rate, rate_hz_samples, true);
+        let target =
+            adaptive_byte_rate_cap_internal(self.base_byte_rate, rate_hz_median.value, true);
         if target < self.effective_byte_rate - SIM_HZ_RATE_HYSTERESIS
             || (target > self.effective_byte_rate + SIM_HZ_RATE_HYSTERESIS
                 && target <= self.base_byte_rate)
@@ -1522,10 +1802,10 @@ impl RateLimiter {
         self.state.lock().unwrap().effective_byte_rate
     }
 
-    fn update_adaptive_rate(&self, sim_hz_samples: &VecDeque<f64>) {
+    fn update_adaptive_rate(&self, sim_hz_median: &CachedMedian) {
         let mut guard = self.state.lock().unwrap();
         let now = Instant::now();
-        guard.update_adaptive_rate(sim_hz_samples, now);
+        guard.update_adaptive_rate(sim_hz_median, now);
     }
 
     fn send(&self, payload: &[u8], reserve: f64, drop_if_low: bool) -> io::Result<bool> {
@@ -2104,6 +2384,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let hidden_pipeline = runtime_config.hidden_pipeline;
     let effective_max_shots = MAX_ACTIVE_SHOTS;
     let hidden_acc = runtime_config.hidden_accuracy;
+    let periodic_telemetry =
+        telemetry::periodic_telemetry_enabled(env::var("NW_PERIODIC_TELEMETRY").ok().as_deref());
 
     let loopback = is_loopback_host(&options.host, options.port);
     let base_byte_rate = options.remote_byte_rate.unwrap_or(if loopback {
@@ -2261,6 +2543,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut live_own_shots: usize = 0;
     let mut sim_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
     let mut rate_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
+    let mut rate_hz_median = CachedMedian::default();
     let mut sim_launches: HashMap<(u32, i64, i64), VecDeque<Instant>> = HashMap::new();
     let mut sim_launch_order: VecDeque<(u32, i64, i64)> = VecDeque::new();
     let mut last_shotfin_at = Instant::now();
@@ -2273,6 +2556,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut hidden_search_recent: HashMap<HiddenTargetKey, (Instant, f64)> = HashMap::new();
     let mut hidden_search_epoch = round_epoch;
     let mut wire_unverified_cache = WireUnverifiedCache::default();
+    let use_gravity_snapshot = gravity_snapshot_enabled();
     let mut last_unverified_probe_at: Option<Instant> = None;
     let mut peer_last_primary_shot: HashMap<u32, f64> = HashMap::new();
     let mut awaiting_launch_ack = false;
@@ -2377,15 +2661,16 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                 } else {
                     String::new()
                 };
-                println!(
-                "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} remaining_budget={remaining_budget} refill_rate={refill_rate}{max_refill_suffix}",
-                telemetry_energy.map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
-            );
-                let _ = io::stdout().flush();
-                if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
-                    println!(
-                        "{}",
-                        fire_debug.report(&fire_debug::FireReport {
+                let telemetry_line = periodic_telemetry.then(|| {
+                    format!(
+                        "bot telemetry: t={now_s:.1}s window={elapsed:.2}s energy={} sent_bytes={sent_bytes} sent_writes={sent_writes} command_lines={command_lines} remaining_budget={remaining_budget} refill_rate={refill_rate}{max_refill_suffix}",
+                        telemetry_energy
+                            .map_or_else(|| "unknown".to_string(), |energy| format!("{energy:.2}")),
+                    )
+                });
+                let fire_report =
+                    if options.debug_level.fire_report() && fire_debug_line_at <= now_inst {
+                        let report = fire_debug.report(&fire_debug::FireReport {
                             now_s,
                             energy: _last_known_energy,
                             live_shots: live_own_shots,
@@ -2401,10 +2686,21 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                 .and_then(|at| at.checked_duration_since(now_inst)),
                             search_jobs: hidden_search_jobs.len(),
                             search_ready: hidden_search_ready.len(),
-                        })
-                    );
-                    let _ = io::stdout().flush();
-                    fire_debug_line_at = now_inst + Duration::from_secs(1);
+                        });
+                        fire_debug_line_at = now_inst + Duration::from_secs(1);
+                        Some(report)
+                    } else {
+                        None
+                    };
+                match telemetry::write_periodic(
+                    &mut io::stdout().lock(),
+                    telemetry_line.as_deref(),
+                    fire_report.as_deref(),
+                )? {
+                    telemetry::FlushOutcome::NotNeeded | telemetry::FlushOutcome::Flushed => {}
+                    telemetry::FlushOutcome::Failed(error_kind) => {
+                        eprintln!("periodic telemetry flush failed: {error_kind:?}");
+                    }
                 }
                 telemetry_window_at = now_inst;
                 next_telemetry_at = now_inst + Duration::from_secs(1);
@@ -3838,23 +4134,12 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                     elapsed_sim,
                                     &mut sim_hz_samples,
                                     &mut rate_hz_samples,
+                                    &mut rate_hz_median,
                                 ) {
-                                    limiter.update_adaptive_rate(&rate_hz_samples);
+                                    limiter.update_adaptive_rate(&rate_hz_median);
                                     if let Some(hz_out) = observed_sim_hz {
-                                        let mut valid: Vec<f64> = rate_hz_samples
-                                            .iter()
-                                            .copied()
-                                            .filter(|hz| hz.is_finite() && *hz > 0.0)
-                                            .collect();
-                                        if valid.len() >= SIM_HZ_RATE_FAST_MIN_SAMPLES {
-                                            valid.sort_by(|a, b| {
-                                                a.partial_cmp(b)
-                                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                            });
-                                            hz_out.store(
-                                                valid[valid.len() / 2].to_bits(),
-                                                Ordering::Relaxed,
-                                            );
+                                        if let Some((_, median_hz)) = rate_hz_median.get() {
+                                            hz_out.store(median_hz.to_bits(), Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -5240,6 +5525,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                         let search_job_limit =
                                             (crate::thread_pool::global_pool().num_threads() / 3)
                                                 .clamp(1, 3);
+                                        let mut search_snapshot: Option<Arc<GravitySnapshot>> =
+                                            None;
                                         for (index, target) in ranked_targets {
                                             if hidden_search_jobs.len() >= search_job_limit {
                                                 break;
@@ -5280,66 +5567,38 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                 .flatten()];
                                             search_context.blocked_enemies =
                                                 ctx.blocked_enemies.clone();
-                                            let mut search_gravity = gravity.clone();
-                                            let search_obstacles = obstacles.clone();
-                                            let search_exhausted = exhausted.clone();
-                                            let search_crashed = crashed_angles.clone();
-                                            let search_trajectories = recent_trajs.clone();
-                                            let search_collect_alternates = collect_alternates;
-                                            hidden_search_jobs.push((target_key, thread::spawn(move || {
-                                              let mut alternate_plans = Vec::new();
-                                              let mut plans = choose_hidden_multishot(
-                                                  &search_context,
-                                                  &mut search_gravity,
-                                                  energy,
-                                                  volley_budget.min(1),
-                                                  &search_obstacles,
-                                                  last_target_pt,
-                                                  &search_exhausted,
-                                                  &search_crashed,
-                                                  &search_trajectories,
-                                                  if search_collect_alternates {
-                                                      Some(&mut alternate_plans)
-                                                  } else {
-                                                      None
-                                                  },
-                                              );
-                                              if energy < 60.0 {
-                                                  if let Some(primary) = plans.first().cloned() {
-                                                      if primary.speed >= 15.0 {
-                                                          let max_followup_speed =
-                                                              (primary.speed - 2.0).min(12.0);
-                                                          if let Some(followup) = choose_hidden_fast_followup(
-                                                              &search_context,
-                                                              &mut search_gravity,
-                                                              energy,
-                                                              max_followup_speed,
-                                                              &search_obstacles,
-                                                              last_target_pt,
-                                                              &search_exhausted,
-                                                              &search_crashed,
-                                                              &search_trajectories,
-                                                          ) {
-                                                              if followup.speed < primary.speed
-                                                                  && followup.speed <= max_followup_speed
-                                                                  && followup.flight_frames <= HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT
-                                                              {
-                                                                  plans.push(followup);
-                                                              }
-                                                          }
-                                                      }
-                                                  }
-                                              }
-                                              HiddenSearchResult {
-                                                  stamp,
-                                                  target,
-                                                  target_id,
-                                                  target_generation,
-                                                  speed_tier: current_speed_tier,
-                                                  plans,
-                                                  alternate_plans,
-                                              }
-                                          })));
+                                            let search_gravity = if use_gravity_snapshot {
+                                                let snapshot = search_snapshot
+                                                    .get_or_insert_with(|| gravity.snapshot());
+                                                HiddenSearchGravity::Snapshot(Arc::clone(snapshot))
+                                            } else {
+                                                HiddenSearchGravity::Cloned(Box::new(
+                                                    gravity.clone(),
+                                                ))
+                                            };
+                                            let request = HiddenSearchJobRequest {
+                                                stamp,
+                                                target,
+                                                target_id,
+                                                target_generation,
+                                                speed_tier: current_speed_tier,
+                                                context: search_context,
+                                                gravity: search_gravity,
+                                                energy,
+                                                max_shots: volley_budget.min(1),
+                                                obstacles: obstacles.clone(),
+                                                engaged_target: last_target_pt,
+                                                exhausted: exhausted.clone(),
+                                                crashed_angles: crashed_angles.clone(),
+                                                recent_trajectories: recent_trajs.clone(),
+                                                collect_alternates,
+                                            };
+                                            hidden_search_jobs.push((
+                                                target_key,
+                                                thread::spawn(move || {
+                                                    execute_hidden_search_job(request).0
+                                                }),
+                                            ));
                                             logger.log(&format!(
                                               "hidden search queued: target=({:.1},{:.1}) running={} ready={}",
                                               target.x,
@@ -7373,14 +7632,15 @@ pub fn cli_main(audit_default: bool) -> i32 {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{
-        adaptive_byte_rate_cap, clear_own_ring_slot, compute_contender_deconfliction,
-        energy_poll_cooldown_elapsed, energy_poll_delay, fire_debug, has_pending_data,
-        hidden_search_cooldown_applies, invalidate_player_target, is_loopback_host,
-        is_server_loopback_ip, name_animation_frames, next_energy_poll_at, parse_cli_args,
-        poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
+        ack_history_single_pass_enabled_from, adaptive_byte_rate_cap, clear_own_ring_slot,
+        compute_contender_deconfliction, energy_poll_cooldown_elapsed, energy_poll_delay,
+        fire_debug, has_pending_data, hidden_search_cooldown_applies, invalidate_player_target,
+        is_loopback_host, is_server_loopback_ip, matching_shot_index_legacy,
+        matching_shot_index_single_pass, name_animation_frames, next_energy_poll_at,
+        parse_cli_args, poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
         record_shot_fin_hz_samples, remote_reconnect_cooldown, sanitize_wire_name,
         shot_history_blocks_firing, take_finished_shot_record, update_energy_stall_below_10,
-        wait_readable_or_timeout, BudgetState, OwnRingSlot, RateLimiter, ShotRecord,
+        wait_readable_or_timeout, BudgetState, CachedMedian, OwnRingSlot, RateLimiter, ShotRecord,
         CRITICAL_RESERVE, DEFAULT_REMOTE_BYTE_RATE, INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET,
         NAME_MAX_LENGTH, POLL_RESERVE,
     };
@@ -7531,6 +7791,67 @@ mod lifecycle_tests {
         assert_eq!(removed.map(|record| record.seq), Some(1));
         assert_eq!(history.len(), 3);
         assert!(!shot_history_blocks_firing(history.len(), 0, 4));
+    }
+
+    #[test]
+    fn single_pass_shot_history_matching_matches_legacy_results() {
+        // Given histories with no, one, equivalent duplicate, or conflicting duplicate matches,
+        // When each matcher searches for the same launch, Then both choose identical results.
+        let origin = Point::new(100.0, 200.0);
+        let target = Point::new(300.0, 400.0);
+        let mut history = Vec::new();
+        for (seq, target_pid, target_point, angle) in [
+            (0, Some(7), target, 19.0),
+            (1, Some(8), target, 20.0),
+            (2, Some(8), target, 20.0),
+            (3, Some(9), target, 20.0),
+        ] {
+            history.push(ShotRecord {
+                seq,
+                angle,
+                speed: 20.0,
+                origin,
+                context: AimContext::new(origin, Vec::new(), 0, 0),
+                plan: ShotPlan::new(angle, 20.0, false, target_point),
+                target_pid,
+                target_generation: 0,
+                target_point,
+                safety_expires_at: 100.0,
+                target_moved: false,
+                server_shot_id: None,
+                server_round_id: None,
+            });
+        }
+
+        for (angle, expected) in [(21.0, None), (19.0, Some(0)), (20.0, None)] {
+            assert_eq!(
+                matching_shot_index_legacy(&history, angle, 20.0, origin),
+                matching_shot_index_single_pass(&history, angle, 20.0, origin)
+            );
+            assert_eq!(
+                matching_shot_index_legacy(&history, angle, 20.0, origin),
+                expected
+            );
+        }
+
+        let equivalent_duplicates = &history[1..3];
+        assert_eq!(
+            matching_shot_index_legacy(equivalent_duplicates, 20.0, 20.0, origin),
+            matching_shot_index_single_pass(equivalent_duplicates, 20.0, 20.0, origin)
+        );
+        assert_eq!(
+            matching_shot_index_single_pass(equivalent_duplicates, 20.0, 20.0, origin),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn ack_history_toggle_defaults_on_and_disables_on_zero() {
+        // Given unset, enabled, and opt-out values, When the toggle is parsed,
+        // Then only the explicit zero value disables the single-pass path.
+        assert!(ack_history_single_pass_enabled_from(None));
+        assert!(ack_history_single_pass_enabled_from(Some("1")));
+        assert!(!ack_history_single_pass_enabled_from(Some("0")));
     }
 
     #[test]
@@ -7830,7 +8151,9 @@ mod lifecycle_tests {
 
         // Simulate degraded 30 Hz server (10.0 B/s = +1 B per 3 ticks at 30 Hz)
         let samples = VecDeque::from([30.0, 29.9, 30.1, 30.0]);
-        limiter.update_adaptive_rate(&samples);
+        let mut median = CachedMedian::default();
+        median.update(&samples);
+        limiter.update_adaptive_rate(&median);
         assert!((limiter.effective_rate() - 9.0).abs() < 1e-6);
 
         // Simulate 60 seconds of saturated 30 Hz ticks (1800 ticks, +600 B refill)
@@ -7842,7 +8165,7 @@ mod lifecycle_tests {
             budget_updated_at: Instant::now(),
         };
         let t0 = state.budget_updated_at;
-        state.update_adaptive_rate(&samples, t0);
+        state.update_adaptive_rate(&median, t0);
         let mut server_bucket: i32 = 512;
         for tick in 1..=1800 {
             if tick % 3 == 0 {
@@ -7877,6 +8200,66 @@ mod lifecycle_tests {
         let fastmode_600hz = VecDeque::from([600.0, 610.0, 595.0, 605.0]);
         assert_eq!(adaptive_byte_rate_cap(18.0, &fastmode_600hz), 18.0);
         assert_eq!(adaptive_byte_rate_cap(0.0, &degraded_30hz), 0.0);
+    }
+
+    #[test]
+    fn cached_rate_median_preserves_parity_and_recomputes_only_for_new_observations() {
+        // Given a rolling sample window, When it is queried repeatedly, Then its cached
+        // upper-middle median is reused until a new observation is recorded.
+        let mut median = CachedMedian::default();
+        let mut samples = VecDeque::new();
+
+        assert_eq!(median.get(), None);
+        samples.push_back(20.0);
+        median.update(&samples);
+        assert_eq!(median.get(), None);
+        assert_eq!(median.recomputations(), 1);
+
+        samples.clear();
+        samples.extend([20.0, 40.0]);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((2, 40.0)));
+        assert_eq!(median.get(), Some((2, 40.0)));
+        assert_eq!(median.recomputations(), 2);
+
+        samples.push_back(30.0);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((3, 30.0)));
+        assert_eq!(median.recomputations(), 3);
+
+        samples.extend([f64::NAN, 0.0]);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((3, 30.0)));
+        assert_eq!(median.recomputations(), 4);
+
+        samples.clear();
+        median.update(&samples);
+        assert_eq!(median.get(), None);
+        assert_eq!(median.recomputations(), 5);
+    }
+
+    #[test]
+    fn cached_rate_median_detects_stale_cache_when_source_mutated_without_invalidation() {
+        // Test double: source window is mutated directly without invoking update().
+        let mut median = CachedMedian::default();
+        let mut samples = VecDeque::from([20.0, 40.0, 30.0]);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((3, 30.0)));
+
+        // Mutate underlying observations without invalidating the cache.
+        samples.extend([10.0, 12.0, 14.0]);
+        let mut fresh_oracle = CachedMedian::default();
+        fresh_oracle.update(&samples);
+
+        assert_ne!(
+            median.get(),
+            fresh_oracle.get(),
+            "stale cache must diverge when source mutates without invalidation"
+        );
+
+        // Explicit invalidation via update() restores exact parity.
+        median.update(&samples);
+        assert_eq!(median.get(), fresh_oracle.get());
     }
 
     #[test]
@@ -7961,6 +8344,7 @@ mod lifecycle_tests {
     fn short_shot_fin_updates_rate_hz_samples_without_polluting_sim_hz_samples() {
         let mut sim_hz_samples = VecDeque::with_capacity(9);
         let mut rate_hz_samples = VecDeque::with_capacity(9);
+        let mut rate_hz_median = CachedMedian::default();
 
         // 5-point ShotFin at 60 Hz takes 4/60 = 0.0667s (< 0.08s) and is skipped for both.
         assert!(!record_shot_fin_hz_samples(
@@ -7968,6 +8352,7 @@ mod lifecycle_tests {
             4.0 / 60.0,
             &mut sim_hz_samples,
             &mut rate_hz_samples,
+            &mut rate_hz_median,
         ));
         assert!(sim_hz_samples.is_empty());
         assert!(rate_hz_samples.is_empty());
@@ -7979,6 +8364,7 @@ mod lifecycle_tests {
                 4.0 / 24.0,
                 &mut sim_hz_samples,
                 &mut rate_hz_samples,
+                &mut rate_hz_median,
             ));
         }
         assert!(
@@ -7999,7 +8385,7 @@ mod lifecycle_tests {
             budget_updated_at: Instant::now(),
         };
         let t0 = state.budget_updated_at;
-        state.update_adaptive_rate(&rate_hz_samples, t0);
+        state.update_adaptive_rate(&rate_hz_median, t0);
         // 24 Hz * (1/3) * 0.90 = 7.2 B/s, clamped promptly after 2 degraded samples.
         assert!((state.effective_byte_rate - 7.2).abs() < 1e-6);
 
@@ -8009,6 +8395,7 @@ mod lifecycle_tests {
             15.0 / 60.0,
             &mut sim_hz_samples,
             &mut rate_hz_samples,
+            &mut rate_hz_median,
         ));
         assert_eq!(sim_hz_samples.len(), 1);
         assert_eq!(rate_hz_samples.len(), 3);
@@ -8030,21 +8417,21 @@ mod lifecycle_tests {
         let t0 = state.budget_updated_at;
 
         // Drop to 30 Hz -> 9.0 B/s
-        state.update_adaptive_rate(&VecDeque::from([30.0, 30.0, 30.0, 30.0]), t0);
+        let mut degraded_median = CachedMedian::default();
+        degraded_median.update(&VecDeque::from([30.0, 30.0, 30.0, 30.0]));
+        state.update_adaptive_rate(&degraded_median, t0);
         assert!((state.effective_byte_rate - 9.0).abs() < 1e-6);
 
         // Partial recovery to 59 Hz -> 17.7 B/s (within 0.5 B/s hysteresis of 18.0)
-        state.update_adaptive_rate(
-            &VecDeque::from([59.0, 59.0, 59.0, 59.0]),
-            t0 + Duration::from_secs(1),
-        );
+        let mut partial_recovery_median = CachedMedian::default();
+        partial_recovery_median.update(&VecDeque::from([59.0, 59.0, 59.0, 59.0]));
+        state.update_adaptive_rate(&partial_recovery_median, t0 + Duration::from_secs(1));
         assert!((state.effective_byte_rate - 17.7).abs() < 1e-6);
 
         // Full recovery to 60 Hz -> exact 18.0 B/s even though delta (0.3) < hysteresis (0.5)
-        state.update_adaptive_rate(
-            &VecDeque::from([60.0, 60.0, 60.0, 60.0]),
-            t0 + Duration::from_secs(2),
-        );
+        let mut full_recovery_median = CachedMedian::default();
+        full_recovery_median.update(&VecDeque::from([60.0, 60.0, 60.0, 60.0]));
+        state.update_adaptive_rate(&full_recovery_median, t0 + Duration::from_secs(2));
         assert_eq!(state.effective_byte_rate, DEFAULT_REMOTE_BYTE_RATE);
     }
 
