@@ -1,6 +1,7 @@
 //! Parallelized trajectory simulation, precomputed gravity grids, and
 //! informed/hidden/slingshot planning algorithms.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -2165,11 +2166,8 @@ fn single_target_eval_clearance_eval<G: GravityEvalContext>(
     all_enemies: &[(f64, f64)],
 ) -> (f64, f64, f64, f64, i32, f64) {
     let (planets, grid) = sync_hidden_grid_eval(gravity);
-    let enemy_coords: Vec<(f64, f64)> = if all_enemies.is_empty() {
-        vec![(ex, ey)]
-    } else {
-        all_enemies.to_vec()
-    };
+    let single_enemy = [(ex, ey)];
+    let enemy_coords = single_target_enemy_coords(all_enemies, &single_enemy);
     let max_ef = vec![max_steps as f64 * dt + 10.0; enemy_coords.len()];
     let r0 = eval_hidden_single(
         origin_x,
@@ -2204,6 +2202,37 @@ fn single_target_eval_clearance_eval<G: GravityEvalContext>(
             r0.target_index,
             r0.min_planet_clearance,
         )
+    }
+}
+
+fn single_target_enemy_coords<'a>(
+    all_enemies: &'a [(f64, f64)],
+    fallback: &'a [(f64, f64)],
+) -> Cow<'a, [(f64, f64)]> {
+    Cow::Borrowed(if all_enemies.is_empty() {
+        fallback
+    } else {
+        all_enemies
+    })
+}
+
+#[cfg(test)]
+mod scratch_context_tests {
+    use super::single_target_enemy_coords;
+    use std::borrow::Cow;
+
+    #[test]
+    fn single_target_context_borrows_fallback_and_supplied_enemies() {
+        let fallback = [(12.0, 34.0)];
+        let enemies = [(1.0, 2.0), (3.0, 4.0)];
+
+        let fallback_coords = single_target_enemy_coords(&[], &fallback);
+        assert_eq!(fallback_coords.as_ref(), fallback.as_slice());
+        assert!(matches!(fallback_coords, Cow::Borrowed(_)));
+
+        let enemy_coords = single_target_enemy_coords(&enemies, &fallback);
+        assert_eq!(enemy_coords.as_ref(), enemies.as_slice());
+        assert!(matches!(enemy_coords, Cow::Borrowed(_)));
     }
 }
 
