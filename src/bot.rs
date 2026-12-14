@@ -1406,6 +1406,39 @@ const CRITICAL_RESERVE: f64 = 64.0;
 const ANIMATION_RESERVE: f64 = 340.0;
 const POLL_RESERVE: f64 = 96.0;
 const ENERGY_POLL_INTERVAL: f64 = 2.0;
+
+#[derive(Default)]
+struct CachedMedian {
+    value: Option<(usize, f64)>,
+    #[cfg(test)]
+    recomputations: usize,
+}
+
+impl CachedMedian {
+    fn update(&mut self, samples: &VecDeque<f64>) {
+        let mut valid: Vec<f64> = samples
+            .iter()
+            .copied()
+            .filter(|hz| hz.is_finite() && *hz > 0.0)
+            .collect();
+        valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        self.value = (valid.len() >= SIM_HZ_RATE_FAST_MIN_SAMPLES)
+            .then(|| (valid.len(), valid[valid.len() / 2]));
+        #[cfg(test)]
+        {
+            self.recomputations += 1;
+        }
+    }
+
+    fn get(&self) -> Option<(usize, f64)> {
+        self.value
+    }
+
+    #[cfg(test)]
+    fn recomputations(&self) -> usize {
+        self.recomputations
+    }
+}
 const ENERGY_POLL_INTERVAL_LOW: f64 = 0.75;
 const ENERGY_LOW_THRESHOLD: f64 = 25.0;
 
@@ -1447,6 +1480,7 @@ fn record_shot_fin_hz_samples(
     elapsed_sim: f64,
     sim_hz_samples: &mut VecDeque<f64>,
     rate_hz_samples: &mut VecDeque<f64>,
+    rate_hz_median: &mut CachedMedian,
 ) -> bool {
     if !(0.05..=40.0).contains(&elapsed_sim) || path_len < 4 {
         return false;
@@ -1463,6 +1497,7 @@ fn record_shot_fin_hz_samples(
             rate_hz_samples.pop_front();
         }
         rate_hz_samples.push_back(hz);
+        rate_hz_median.update(rate_hz_samples);
         return true;
     }
     false
@@ -1470,23 +1505,16 @@ fn record_shot_fin_hz_samples(
 
 fn adaptive_byte_rate_cap_internal(
     base_byte_rate: f64,
-    hz_samples: &VecDeque<f64>,
+    median: Option<(usize, f64)>,
     allow_fast_degraded_clamp: bool,
 ) -> f64 {
-    if base_byte_rate <= 0.0 || hz_samples.len() < SIM_HZ_RATE_FAST_MIN_SAMPLES {
+    if base_byte_rate <= 0.0 {
         return base_byte_rate;
     }
-    let mut valid: Vec<f64> = hz_samples
-        .iter()
-        .copied()
-        .filter(|hz| hz.is_finite() && *hz > 0.0)
-        .collect();
-    if valid.len() < SIM_HZ_RATE_FAST_MIN_SAMPLES {
+    let Some((valid_len, median_hz)) = median else {
         return base_byte_rate;
-    }
-    valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median_hz = valid[valid.len() / 2];
-    let enough_samples = valid.len() >= SIM_HZ_RATE_MIN_SAMPLES
+    };
+    let enough_samples = valid_len >= SIM_HZ_RATE_MIN_SAMPLES
         || (allow_fast_degraded_clamp && median_hz < SIM_HZ_RATE_FAST_THRESHOLD_HZ);
     if !enough_samples {
         return base_byte_rate;
@@ -1498,7 +1526,9 @@ fn adaptive_byte_rate_cap_internal(
 
 #[cfg(test)]
 fn adaptive_byte_rate_cap(base_byte_rate: f64, sim_hz_samples: &VecDeque<f64>) -> f64 {
-    adaptive_byte_rate_cap_internal(base_byte_rate, sim_hz_samples, false)
+    let mut median = CachedMedian::default();
+    median.update(sim_hz_samples);
+    adaptive_byte_rate_cap_internal(base_byte_rate, median.value, false)
 }
 
 fn remote_reconnect_cooldown(attempt: usize, observed_sim_hz: Option<f64>) -> Duration {
@@ -1568,11 +1598,12 @@ impl BudgetState {
         self.budget_updated_at = now;
     }
 
-    fn update_adaptive_rate(&mut self, rate_hz_samples: &VecDeque<f64>, now: Instant) {
+    fn update_adaptive_rate(&mut self, rate_hz_median: &CachedMedian, now: Instant) {
         if self.base_byte_rate <= 0.0 {
             return;
         }
-        let target = adaptive_byte_rate_cap_internal(self.base_byte_rate, rate_hz_samples, true);
+        let target =
+            adaptive_byte_rate_cap_internal(self.base_byte_rate, rate_hz_median.value, true);
         if target < self.effective_byte_rate - SIM_HZ_RATE_HYSTERESIS
             || (target > self.effective_byte_rate + SIM_HZ_RATE_HYSTERESIS
                 && target <= self.base_byte_rate)
@@ -1607,10 +1638,10 @@ impl RateLimiter {
         self.state.lock().unwrap().effective_byte_rate
     }
 
-    fn update_adaptive_rate(&self, sim_hz_samples: &VecDeque<f64>) {
+    fn update_adaptive_rate(&self, sim_hz_median: &CachedMedian) {
         let mut guard = self.state.lock().unwrap();
         let now = Instant::now();
-        guard.update_adaptive_rate(sim_hz_samples, now);
+        guard.update_adaptive_rate(sim_hz_median, now);
     }
 
     fn send(&self, payload: &[u8], reserve: f64, drop_if_low: bool) -> io::Result<bool> {
@@ -2349,6 +2380,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut live_own_shots: usize = 0;
     let mut sim_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
     let mut rate_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
+    let mut rate_hz_median = CachedMedian::default();
     let mut sim_launches: HashMap<(u32, i64, i64), VecDeque<Instant>> = HashMap::new();
     let mut sim_launch_order: VecDeque<(u32, i64, i64)> = VecDeque::new();
     let mut last_shotfin_at = Instant::now();
@@ -3939,23 +3971,12 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                     elapsed_sim,
                                     &mut sim_hz_samples,
                                     &mut rate_hz_samples,
+                                    &mut rate_hz_median,
                                 ) {
-                                    limiter.update_adaptive_rate(&rate_hz_samples);
+                                    limiter.update_adaptive_rate(&rate_hz_median);
                                     if let Some(hz_out) = observed_sim_hz {
-                                        let mut valid: Vec<f64> = rate_hz_samples
-                                            .iter()
-                                            .copied()
-                                            .filter(|hz| hz.is_finite() && *hz > 0.0)
-                                            .collect();
-                                        if valid.len() >= SIM_HZ_RATE_FAST_MIN_SAMPLES {
-                                            valid.sort_by(|a, b| {
-                                                a.partial_cmp(b)
-                                                    .unwrap_or(std::cmp::Ordering::Equal)
-                                            });
-                                            hz_out.store(
-                                                valid[valid.len() / 2].to_bits(),
-                                                Ordering::Relaxed,
-                                            );
+                                        if let Some((_, median_hz)) = rate_hz_median.get() {
+                                            hz_out.store(median_hz.to_bits(), Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -7455,9 +7476,9 @@ mod lifecycle_tests {
         name_animation_frames, next_energy_poll_at, parse_cli_args, poll_budget_allows,
         reconnect_delay, reconnect_delay_with_cooldown, record_shot_fin_hz_samples,
         remote_reconnect_cooldown, sanitize_wire_name, shot_history_blocks_firing,
-        take_finished_shot_record, update_energy_stall_below_10, BudgetState, OwnRingSlot,
-        RateLimiter, ShotRecord, CRITICAL_RESERVE, DEFAULT_REMOTE_BYTE_RATE, INITIAL_BYTE_BUDGET,
-        MAX_BYTE_BUDGET, NAME_MAX_LENGTH, POLL_RESERVE,
+        take_finished_shot_record, update_energy_stall_below_10, BudgetState, CachedMedian,
+        OwnRingSlot, RateLimiter, ShotRecord, CRITICAL_RESERVE, DEFAULT_REMOTE_BYTE_RATE,
+        INITIAL_BYTE_BUDGET, MAX_BYTE_BUDGET, NAME_MAX_LENGTH, POLL_RESERVE,
     };
     use crate::flight_tracking::{Flight, ShotSignal};
     use crate::protocol::Point;
@@ -7917,7 +7938,9 @@ mod lifecycle_tests {
 
         // Simulate degraded 30 Hz server (10.0 B/s = +1 B per 3 ticks at 30 Hz)
         let samples = VecDeque::from([30.0, 29.9, 30.1, 30.0]);
-        limiter.update_adaptive_rate(&samples);
+        let mut median = CachedMedian::default();
+        median.update(&samples);
+        limiter.update_adaptive_rate(&median);
         assert!((limiter.effective_rate() - 9.0).abs() < 1e-6);
 
         // Simulate 60 seconds of saturated 30 Hz ticks (1800 ticks, +600 B refill)
@@ -7929,7 +7952,7 @@ mod lifecycle_tests {
             budget_updated_at: Instant::now(),
         };
         let t0 = state.budget_updated_at;
-        state.update_adaptive_rate(&samples, t0);
+        state.update_adaptive_rate(&median, t0);
         let mut server_bucket: i32 = 512;
         for tick in 1..=1800 {
             if tick % 3 == 0 {
@@ -7964,6 +7987,66 @@ mod lifecycle_tests {
         let fastmode_600hz = VecDeque::from([600.0, 610.0, 595.0, 605.0]);
         assert_eq!(adaptive_byte_rate_cap(18.0, &fastmode_600hz), 18.0);
         assert_eq!(adaptive_byte_rate_cap(0.0, &degraded_30hz), 0.0);
+    }
+
+    #[test]
+    fn cached_rate_median_preserves_parity_and_recomputes_only_for_new_observations() {
+        // Given a rolling sample window, When it is queried repeatedly, Then its cached
+        // upper-middle median is reused until a new observation is recorded.
+        let mut median = CachedMedian::default();
+        let mut samples = VecDeque::new();
+
+        assert_eq!(median.get(), None);
+        samples.push_back(20.0);
+        median.update(&samples);
+        assert_eq!(median.get(), None);
+        assert_eq!(median.recomputations(), 1);
+
+        samples.clear();
+        samples.extend([20.0, 40.0]);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((2, 40.0)));
+        assert_eq!(median.get(), Some((2, 40.0)));
+        assert_eq!(median.recomputations(), 2);
+
+        samples.push_back(30.0);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((3, 30.0)));
+        assert_eq!(median.recomputations(), 3);
+
+        samples.extend([f64::NAN, 0.0]);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((3, 30.0)));
+        assert_eq!(median.recomputations(), 4);
+
+        samples.clear();
+        median.update(&samples);
+        assert_eq!(median.get(), None);
+        assert_eq!(median.recomputations(), 5);
+    }
+
+    #[test]
+    fn cached_rate_median_detects_stale_cache_when_source_mutated_without_invalidation() {
+        // Test double: source window is mutated directly without invoking update().
+        let mut median = CachedMedian::default();
+        let mut samples = VecDeque::from([20.0, 40.0, 30.0]);
+        median.update(&samples);
+        assert_eq!(median.get(), Some((3, 30.0)));
+
+        // Mutate underlying observations without invalidating the cache.
+        samples.extend([10.0, 12.0, 14.0]);
+        let mut fresh_oracle = CachedMedian::default();
+        fresh_oracle.update(&samples);
+
+        assert_ne!(
+            median.get(),
+            fresh_oracle.get(),
+            "stale cache must diverge when source mutates without invalidation"
+        );
+
+        // Explicit invalidation via update() restores exact parity.
+        median.update(&samples);
+        assert_eq!(median.get(), fresh_oracle.get());
     }
 
     #[test]
@@ -8048,6 +8131,7 @@ mod lifecycle_tests {
     fn short_shot_fin_updates_rate_hz_samples_without_polluting_sim_hz_samples() {
         let mut sim_hz_samples = VecDeque::with_capacity(9);
         let mut rate_hz_samples = VecDeque::with_capacity(9);
+        let mut rate_hz_median = CachedMedian::default();
 
         // 5-point ShotFin at 60 Hz takes 4/60 = 0.0667s (< 0.08s) and is skipped for both.
         assert!(!record_shot_fin_hz_samples(
@@ -8055,6 +8139,7 @@ mod lifecycle_tests {
             4.0 / 60.0,
             &mut sim_hz_samples,
             &mut rate_hz_samples,
+            &mut rate_hz_median,
         ));
         assert!(sim_hz_samples.is_empty());
         assert!(rate_hz_samples.is_empty());
@@ -8066,6 +8151,7 @@ mod lifecycle_tests {
                 4.0 / 24.0,
                 &mut sim_hz_samples,
                 &mut rate_hz_samples,
+                &mut rate_hz_median,
             ));
         }
         assert!(
@@ -8086,7 +8172,7 @@ mod lifecycle_tests {
             budget_updated_at: Instant::now(),
         };
         let t0 = state.budget_updated_at;
-        state.update_adaptive_rate(&rate_hz_samples, t0);
+        state.update_adaptive_rate(&rate_hz_median, t0);
         // 24 Hz * (1/3) * 0.90 = 7.2 B/s, clamped promptly after 2 degraded samples.
         assert!((state.effective_byte_rate - 7.2).abs() < 1e-6);
 
@@ -8096,6 +8182,7 @@ mod lifecycle_tests {
             15.0 / 60.0,
             &mut sim_hz_samples,
             &mut rate_hz_samples,
+            &mut rate_hz_median,
         ));
         assert_eq!(sim_hz_samples.len(), 1);
         assert_eq!(rate_hz_samples.len(), 3);
@@ -8117,21 +8204,21 @@ mod lifecycle_tests {
         let t0 = state.budget_updated_at;
 
         // Drop to 30 Hz -> 9.0 B/s
-        state.update_adaptive_rate(&VecDeque::from([30.0, 30.0, 30.0, 30.0]), t0);
+        let mut degraded_median = CachedMedian::default();
+        degraded_median.update(&VecDeque::from([30.0, 30.0, 30.0, 30.0]));
+        state.update_adaptive_rate(&degraded_median, t0);
         assert!((state.effective_byte_rate - 9.0).abs() < 1e-6);
 
         // Partial recovery to 59 Hz -> 17.7 B/s (within 0.5 B/s hysteresis of 18.0)
-        state.update_adaptive_rate(
-            &VecDeque::from([59.0, 59.0, 59.0, 59.0]),
-            t0 + Duration::from_secs(1),
-        );
+        let mut partial_recovery_median = CachedMedian::default();
+        partial_recovery_median.update(&VecDeque::from([59.0, 59.0, 59.0, 59.0]));
+        state.update_adaptive_rate(&partial_recovery_median, t0 + Duration::from_secs(1));
         assert!((state.effective_byte_rate - 17.7).abs() < 1e-6);
 
         // Full recovery to 60 Hz -> exact 18.0 B/s even though delta (0.3) < hysteresis (0.5)
-        state.update_adaptive_rate(
-            &VecDeque::from([60.0, 60.0, 60.0, 60.0]),
-            t0 + Duration::from_secs(2),
-        );
+        let mut full_recovery_median = CachedMedian::default();
+        full_recovery_median.update(&VecDeque::from([60.0, 60.0, 60.0, 60.0]));
+        state.update_adaptive_rate(&full_recovery_median, t0 + Duration::from_secs(2));
         assert_eq!(state.effective_byte_rate, DEFAULT_REMOTE_BYTE_RATE);
     }
 
