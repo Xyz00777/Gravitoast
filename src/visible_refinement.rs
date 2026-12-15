@@ -79,7 +79,11 @@ pub fn affordable_speed_tiers(energy: f64, min_slingshots: usize) -> Vec<f64> {
     if !energy.is_finite() {
         return Vec::new();
     }
-    let tiers: Vec<f64> = SPEED_TIERS.iter().copied().filter(|&s| s <= energy).collect();
+    let tiers: Vec<f64> = SPEED_TIERS
+        .iter()
+        .copied()
+        .filter(|&s| s <= energy)
+        .collect();
     let preferred: &[f64] = if min_slingshots >= 4 {
         &[15.0, 10.0, 20.0]
     } else {
@@ -115,17 +119,16 @@ pub fn constrained_horizon_frames(
 
 /// Normalize, sort, and deduplicate seed angles in `[0, 360)`.
 pub fn preserve_seed_angles(angles: &[f64]) -> Vec<f64> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for &a in angles {
-        if a.is_finite() {
-            let norm = a.rem_euclid(360.0);
-            if seen.insert(canon_f64_bits(norm)) {
-                out.push(norm);
-            }
-        }
-    }
+    let mut out = Vec::with_capacity(angles.len());
+    out.extend(
+        angles
+            .iter()
+            .copied()
+            .filter(|angle| angle.is_finite())
+            .map(|angle| angle.rem_euclid(360.0)),
+    );
     out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out.dedup_by(|left, right| canon_f64_bits(*left) == canon_f64_bits(*right));
     out
 }
 
@@ -158,14 +161,12 @@ fn cost(result: &EvaluationResult, speed: f64) -> f64 {
 
 fn is_blocked(candidate: &EvaluationInput, crashed_angles: &[(f64, f64)]) -> bool {
     crashed_angles.iter().any(|&(cs, ca)| {
-        (cs - candidate.speed).abs() < 0.1 && angle_delta_deg(candidate.angle, ca).abs() <= 1.4 + 1e-9
+        (cs - candidate.speed).abs() < 0.1
+            && angle_delta_deg(candidate.angle, ca).abs() <= 1.4 + 1e-9
     })
 }
 
-fn route_horizon(
-    candidate: EvaluationInput,
-    max_enemy_distance: Option<f64>,
-) -> EvaluationInput {
+fn route_horizon(candidate: EvaluationInput, max_enemy_distance: Option<f64>) -> EvaluationInput {
     if candidate.min_slingshots == 0 {
         return candidate;
     }

@@ -101,9 +101,11 @@ pub mod fire_debug;
 mod incoming;
 mod name_animation_stop;
 mod perf_metrics;
+mod sim_launches;
 mod telemetry;
 
 use name_animation_stop::NameAnimationStop;
+use sim_launches::{SimLaunchKey, SimLaunches};
 
 pub const NAME_MAX_LENGTH: usize = 15;
 pub const NAME_ANIMATION_SPINNER: &[&str] = &["|", "/", "-", "\\"];
@@ -2547,8 +2549,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut sim_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
     let mut rate_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
     let mut rate_hz_median = CachedMedian::default();
-    let mut sim_launches: HashMap<(u32, i64, i64), VecDeque<Instant>> = HashMap::new();
-    let mut sim_launch_order: VecDeque<(u32, i64, i64)> = VecDeque::new();
+    let mut sim_launches = SimLaunches::default();
     let mut last_shotfin_at = Instant::now();
     let mut intermission_suspected = false;
     let mut round_epoch: usize = 0;
@@ -2624,13 +2625,6 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
             }
         };
 
-    let round_key = |pid: u32, angle: f64, speed: f64| -> (u32, i64, i64) {
-        (
-            pid,
-            (angle * 100.0).round() as i64,
-            (speed * 10000.0).round() as i64,
-        )
-    };
     let result: io::Result<()> = (|| -> io::Result<()> {
         loop {
             let now_inst = Instant::now();
@@ -3505,7 +3499,6 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         pending_volley.clear();
                         peer_last_primary_shot.clear();
                         sim_launches.clear();
-                        sim_launch_order.clear();
                         last_shotfin_at = Instant::now();
                         let now_rst = mono_secs(last_shotfin_at);
                         player_alive_since = players.keys().map(|&pid| (pid, now_rst)).collect();
@@ -3764,27 +3757,13 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         }
                     }
                     if !is_debris && speed > 0.0 {
-                        let s_key = round_key(player_id, angle, speed);
-                        let is_new = !sim_launches.contains_key(&s_key);
-                        let q_sim = sim_launches
-                            .entry(s_key)
-                            .or_insert_with(|| VecDeque::with_capacity(4));
-                        if q_sim.len() == 4 {
-                            q_sim.pop_front();
-                        }
-                        q_sim.push_back(now_b_inst);
-                        if is_new {
-                            sim_launch_order.push_back(s_key);
-                            while sim_launches.len() > 128 {
-                                if let Some(oldest) = sim_launch_order.pop_front() {
-                                    if sim_launches.remove(&oldest).is_some() {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
+                        let s_key = SimLaunchKey::new(
+                            round_epoch,
+                            player_id,
+                            (angle * 100.0).round() as i64,
+                            (speed * 10000.0).round() as i64,
+                        );
+                        sim_launches.record_launch(s_key, now_b_inst);
                     }
                     if Some(player_id) == own_id {
                         if let Some(sid) = shot_id.filter(|&s| s > 0) {
@@ -4137,27 +4116,25 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         }
                     }
                     if !is_debris && !stale_round && speed > 0.0 {
-                        let s_key = round_key(player_id, angle, speed);
-                        if let Some(q_sim) = sim_launches.get_mut(&s_key) {
-                            if let Some(t0) = q_sim.pop_front() {
-                                let empty = q_sim.is_empty();
-                                if empty {
-                                    sim_launches.remove(&s_key);
-                                }
-                                let elapsed_sim =
-                                    now_f_inst.saturating_duration_since(t0).as_secs_f64();
-                                if record_shot_fin_hz_samples(
-                                    path.len(),
-                                    elapsed_sim,
-                                    &mut sim_hz_samples,
-                                    &mut rate_hz_samples,
-                                    &mut rate_hz_median,
-                                ) {
-                                    limiter.update_adaptive_rate(&rate_hz_median);
-                                    if let Some(hz_out) = observed_sim_hz {
-                                        if let Some((_, median_hz)) = rate_hz_median.get() {
-                                            hz_out.store(median_hz.to_bits(), Ordering::Relaxed);
-                                        }
+                        let s_key = SimLaunchKey::new(
+                            round_epoch,
+                            player_id,
+                            (angle * 100.0).round() as i64,
+                            (speed * 10000.0).round() as i64,
+                        );
+                        if let Some(elapsed) = sim_launches.record_finish(s_key, now_f_inst) {
+                            let elapsed_sim = elapsed.as_secs_f64();
+                            if record_shot_fin_hz_samples(
+                                path.len(),
+                                elapsed_sim,
+                                &mut sim_hz_samples,
+                                &mut rate_hz_samples,
+                                &mut rate_hz_median,
+                            ) {
+                                limiter.update_adaptive_rate(&rate_hz_median);
+                                if let Some(hz_out) = observed_sim_hz {
+                                    if let Some((_, median_hz)) = rate_hz_median.get() {
+                                        hz_out.store(median_hz.to_bits(), Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -6803,7 +6780,6 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         pending_volley.clear();
                         peer_last_primary_shot.clear();
                         sim_launches.clear();
-                        sim_launch_order.clear();
                         last_shotfin_at = Instant::now();
                         let now_rst = mono_secs(last_shotfin_at);
                         player_alive_since = players.keys().map(|&pid| (pid, now_rst)).collect();
@@ -6926,7 +6902,6 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     shot_number = 0;
                     launch_number = 0;
                     sim_launches.clear();
-                    sim_launch_order.clear();
                     last_shotfin_at = Instant::now();
                     let now_rst = mono_secs(last_shotfin_at);
                     player_alive_since = players.keys().map(|&pid| (pid, now_rst)).collect();
