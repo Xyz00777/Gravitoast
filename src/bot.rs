@@ -102,7 +102,10 @@ mod incoming;
 mod name_animation_stop;
 mod perf_metrics;
 mod sim_launches;
+mod spawn_zone_experiment;
 mod telemetry;
+
+pub use spawn_zone_experiment::SelfKillMode;
 
 use name_animation_stop::NameAnimationStop;
 use sim_launches::{SimLaunchKey, SimLaunches};
@@ -144,6 +147,9 @@ pub struct Options {
     pub dummy: bool,
     pub hidden_planner: bool,
     pub compare_real_planets: bool,
+    pub spawn_zones: bool,
+    pub spawn_zone_self_kill: bool,
+    pub spawn_zone_self_kill_mode: SelfKillMode,
     pub protocol_version: u32,
     pub threads: Option<usize>,
     pub audit_resets: bool,
@@ -176,6 +182,9 @@ impl Options {
             dummy: false,
             hidden_planner: false,
             compare_real_planets: false,
+            spawn_zones: false,
+            spawn_zone_self_kill: false,
+            spawn_zone_self_kill_mode: SelfKillMode::Off,
             protocol_version: PROTOCOL_VERSION,
             threads: None,
             audit_resets: false,
@@ -2497,6 +2506,17 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
 
     let mut players: HashMap<u32, Point> = HashMap::new();
     let mut planets: Vec<Planet> = Vec::new();
+    let effective_self_kill_mode = if options.spawn_zone_self_kill_mode.is_enabled() {
+        options.spawn_zone_self_kill_mode
+    } else if options.spawn_zone_self_kill {
+        SelfKillMode::AfterShot
+    } else {
+        SelfKillMode::Off
+    };
+    let mut spawn_zone_experiment = spawn_zone_experiment::SpawnZoneExperiment::new(
+        options.spawn_zones,
+        effective_self_kill_mode,
+    );
     let mut comparison_truth_planets: Vec<Planet> = Vec::new();
     let mut comparison_truth_fresh = false;
     let mut gravity = GravityField::new();
@@ -3114,6 +3134,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     launch_times.insert(ds.local_seq, now_d_inst);
                     feedback.record_shot(ds.context.origin, ds.wire_angle, ds.wire_speed);
                     limiter.send(ds_payload.as_bytes(), CRITICAL_RESERVE, false)?;
+                    spawn_zone_experiment.note_shot_sent();
                     energy_estimator.record_spend(ds.wire_speed, Instant::now());
                     print_launch_telemetry(
                         replay_capture,
@@ -3260,7 +3281,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                     .iter()
                                     .any(|lock| lock.player_id == pid))
                     });
-                    let local_guards_pass = locally_unengaged
+                    let local_guards_pass = (locally_unengaged
+                        || spawn_zone_experiment.wants_self_kill_now())
                         && !energy_request_pending
                         && deferred_send.is_none()
                         && !intermission_suspected
@@ -3350,6 +3372,19 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         hidden_incoming_threats.retain(|threat| threat.target_pid != player_id);
                     }
                     let now_p = mono_secs(Instant::now());
+                    let own_spawned_here = Some(player_id) == own_id
+                        && match previous {
+                            None => true,
+                            Some(prev) => (prev.x - position.x).hypot(prev.y - position.y) > 1.0,
+                        };
+                    if own_spawned_here {
+                        spawn_zone_experiment.on_spawn(
+                            round_epoch,
+                            server_round_id,
+                            position,
+                            now_p,
+                        );
+                    }
                     if previous.is_none() {
                         player_alive_since.insert(player_id, now_p);
                         player_energy_est.insert(player_id, 20.0);
@@ -3686,8 +3721,10 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     round_id,
                 } => {
                     // Reverted v9 servers send no shot_id and emit debris at speed ~3.0 with uninitialized accel.
-                    let is_debris =
-                        shot_id == Some(0) || (shot_id.is_none() && speed > 0.0 && speed < 4.5);
+                    let is_own_self_kill = Some(player_id) == own_id
+                        && spawn_zone_experiment.is_active_self_kill(angle, speed);
+                    let is_debris = shot_id == Some(0)
+                        || (shot_id.is_none() && speed > 0.0 && speed < 4.5 && !is_own_self_kill);
                     if round_id.is_some_and(|rid| server_round_id > 0 && rid != server_round_id) {
                         continue;
                     }
@@ -3836,7 +3873,13 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                             20.0
                         };
                         let ring_shot_id = shot_id.filter(|&id| id > 0);
-                        own_ring_slots[own_ring_cursor] = if is_debris {
+                        own_ring_slots[own_ring_cursor] = if is_own_self_kill
+                            || (is_debris && effective_self_kill_mode.is_enabled())
+                        {
+                            // Debris and self-kill shots advance the server ring cursor (handled above),
+                            // but overwriting them later does not censor a primary combat shot.
+                            None
+                        } else if is_debris {
                             Some(OwnRingSlot {
                                 angle,
                                 speed,
@@ -3865,17 +3908,19 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                             *est = (*est - speed).max(0.0);
                         }
                     }
-                    if Some(player_id) == own_id && speed >= 5.0 {
+                    if Some(player_id) == own_id && (speed >= 5.0 || is_own_self_kill) {
                         local_plan_retry_at = None;
                         if loopback {
                             last_energy_poll_at = None;
                         }
-                        live_own_shots += 1;
+                        if !is_own_self_kill {
+                            live_own_shots += 1;
+                        }
                         fire_debug.note("shot_fired");
                         println!("shot accepted: speed={speed:.1}, angle={angle:.2}°");
                         let _ = io::stdout().flush();
                         if let Some(pos) = pending_launch_acks.iter().position(|ack| {
-                            (ack.0 - angle).abs() <= 1e-6 && (ack.1 - speed).abs() <= 1e-6
+                            (ack.0 - angle).abs() <= 1e-4 && (ack.1 - speed).abs() <= 1e-4
                         }) {
                             pending_launch_acks.remove(pos);
                             started = false;
@@ -3968,8 +4013,10 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     path,
                 } => {
                     let count = path.len();
-                    let is_debris =
-                        shot_id == Some(0) || (shot_id.is_none() && speed > 0.0 && speed < 4.5);
+                    let is_own_self_kill = Some(player_id) == own_id
+                        && spawn_zone_experiment.is_active_self_kill(angle, speed);
+                    let is_debris = shot_id == Some(0)
+                        || (shot_id.is_none() && speed > 0.0 && speed < 4.5 && !is_own_self_kill);
                     let stale_round =
                         round_id.is_some_and(|sr| server_round_id > 0 && sr != server_round_id);
                     if stale_round {
@@ -4064,53 +4111,56 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     }
                     last_shotfin_at = now_f_inst;
                     intermission_suspected = false;
-                    if !stale_round && Some(player_id) == own_id && speed >= 5.0 {
-                        if live_own_shots > 0 {
-                            let history_matches = if shot_id.is_some() {
-                                shot_history.iter().any(|r| {
-                                    r.server_shot_id == shot_id && r.server_round_id == round_id
-                                })
-                            } else {
-                                !path.is_empty()
-                                    && matching_shot_index(
-                                        shot_history.make_contiguous(),
-                                        angle,
-                                        speed,
-                                        path[0],
-                                    )
-                                    .is_some()
-                            };
-                            let expired_matches = if shot_id.is_some() {
-                                expired_shot_history.iter().any(|r| {
-                                    r.server_shot_id == shot_id && r.server_round_id == round_id
-                                })
-                            } else {
-                                !path.is_empty()
-                                    && matching_shot_index(
-                                        expired_shot_history.make_contiguous(),
-                                        angle,
-                                        speed,
-                                        path[0],
-                                    )
-                                    .is_some()
-                            };
-                            let matches_current = if live_informed_cfg && !options.hidden_planner {
-                                history_matches
-                            } else {
-                                history_matches || !expired_matches
-                            };
-                            if matches_current {
-                                live_own_shots -= 1;
-                                if path.is_empty() {
-                                    if let Some(finished) = take_finished_shot_record(
-                                        &mut shot_history,
-                                        shot_id.filter(|&id| id > 0),
-                                        round_id,
-                                        angle,
-                                        speed,
-                                    ) {
-                                        launch_times.remove(&finished.seq);
-                                    }
+                    if !stale_round
+                        && Some(player_id) == own_id
+                        && speed >= 5.0
+                        && !is_own_self_kill
+                        && live_own_shots > 0
+                    {
+                        let history_matches = if shot_id.is_some() {
+                            shot_history.iter().any(|r| {
+                                r.server_shot_id == shot_id && r.server_round_id == round_id
+                            })
+                        } else {
+                            !path.is_empty()
+                                && matching_shot_index(
+                                    shot_history.make_contiguous(),
+                                    angle,
+                                    speed,
+                                    path[0],
+                                )
+                                .is_some()
+                        };
+                        let expired_matches = if shot_id.is_some() {
+                            expired_shot_history.iter().any(|r| {
+                                r.server_shot_id == shot_id && r.server_round_id == round_id
+                            })
+                        } else {
+                            !path.is_empty()
+                                && matching_shot_index(
+                                    expired_shot_history.make_contiguous(),
+                                    angle,
+                                    speed,
+                                    path[0],
+                                )
+                                .is_some()
+                        };
+                        let matches_current = if live_informed_cfg && !options.hidden_planner {
+                            history_matches
+                        } else {
+                            history_matches || !expired_matches
+                        };
+                        if matches_current {
+                            live_own_shots -= 1;
+                            if path.is_empty() {
+                                if let Some(finished) = take_finished_shot_record(
+                                    &mut shot_history,
+                                    shot_id.filter(|&id| id > 0),
+                                    round_id,
+                                    angle,
+                                    speed,
+                                ) {
+                                    launch_times.remove(&finished.seq);
                                 }
                             }
                         }
@@ -4913,6 +4963,145 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         }
                         if dispatched_queued_shot {
                             continue;
+                        }
+
+                        if let Some(origin) = own_id.and_then(|oid| players.get(&oid).copied()) {
+                            let nearest_enemy_dist = players
+                                .iter()
+                                .filter(|(&pid, _)| Some(pid) != own_id)
+                                .map(|(_, &pt)| origin.dist(pt))
+                                .fold(f64::INFINITY, f64::min);
+                            // Self-kill consumes slot (cursor + 1) and dying spawns 10 debris into
+                            // slots (cursor + 2)..=(cursor + 11). Refuse if any live primary shot
+                            // occupies those 11 slots so self-kill never censors our own lethal shot.
+                            let debris_would_evict_primary = (1..=11).any(|offset| {
+                                own_ring_slots[(own_ring_cursor + offset) % 16].is_some()
+                            });
+                            // On rate-limited remote connections, only spend extra bytes on a
+                            // self-kill when the outgoing token bucket has ample combat headroom.
+                            let byte_budget_allows_self_kill = limiter.effective_rate() <= 0.0
+                                || limiter.remaining_byte_budget() >= CRITICAL_RESERVE + 140.0;
+                            if byte_budget_allows_self_kill
+                                && spawn_zone_experiment.self_kill_eligible(
+                                    nearest_enemy_dist,
+                                    debris_would_evict_primary,
+                                )
+                            {
+                                if planets.is_empty() {
+                                    spawn_zone_experiment
+                                        .mark_self_kill_no_plan(now_m, "no_planets");
+                                } else {
+                                    let others: Vec<Point> = players
+                                        .iter()
+                                        .filter(|(&pid, _)| Some(pid) != own_id)
+                                        .map(|(_, &pt)| pt)
+                                        .collect();
+                                    match spawn_zone_experiment.get_or_compute_self_kill_plan(
+                                        || {
+                                            crate::self_kill::find_self_kill_plan(
+                                                origin, &planets, &others, 20.0,
+                                            )
+                                        },
+                                    ) {
+                                        Some(plan) if plan.speed <= energy + 1e-9 => {
+                                            let wire_ang = wire_angle_4dp(plan.angle);
+                                            let (speed_text, wire_spd) =
+                                                format_speed_value(plan.speed);
+                                            let angle_text = format!("{:.4}", wire_ang);
+                                            let payload = if last_sent_speed
+                                                .is_none_or(|prev| (wire_spd - prev).abs() > 1e-6)
+                                            {
+                                                format!("v {speed_text}\n{angle_text}\n")
+                                            } else {
+                                                format!("{angle_text}\n")
+                                            };
+                                            let remaining_interval = last_shot_sent_at
+                                                .map(|sent_at| {
+                                                    min_shot_interval
+                                                        - sent_at.elapsed().as_secs_f64()
+                                                })
+                                                .unwrap_or(0.0);
+                                            let needed_wait = remaining_interval.max(
+                                                limiter.wait_time_for_bytes(
+                                                    payload.len(),
+                                                    CRITICAL_RESERVE,
+                                                ),
+                                            );
+                                            let should_defer = needed_wait > 0.0
+                                                || (has_pending_data(&connection)?
+                                                    && spawn_zone_experiment.try_defer_self_kill());
+                                            if should_defer {
+                                                if needed_wait > 0.0 {
+                                                    let _ = wait_readable_or_timeout(
+                                                        &connection,
+                                                        Duration::from_secs_f64(needed_wait),
+                                                    )?;
+                                                }
+                                                waiting_for_energy = true;
+                                                energy_retry_at = Some(
+                                                    Instant::now() + Duration::from_millis(20),
+                                                );
+                                                continue;
+                                            }
+                                            let now_send_inst = Instant::now();
+                                            let now_send = mono_secs(now_send_inst);
+                                            let ff = if plan.flight_frames > 0.0 {
+                                                plan.flight_frames
+                                            } else {
+                                                20.0
+                                            };
+                                            limiter.send(
+                                                payload.as_bytes(),
+                                                CRITICAL_RESERVE,
+                                                false,
+                                            )?;
+                                            energy_estimator.record_spend(wire_spd, Instant::now());
+                                            last_sent_speed = Some(wire_spd);
+                                            last_shot_sent_at = Some(Instant::now());
+                                            launch_number += 1;
+                                            started = true;
+                                            awaiting_launch_ack = true;
+                                            pending_launch_acks.push_back((
+                                                wire_ang,
+                                                wire_spd,
+                                                now_send_inst,
+                                                from_estimate,
+                                            ));
+                                            shot_started_at = Some(Instant::now());
+                                            active_shot = Some((wire_ang, wire_spd));
+                                            pending_context = None;
+                                            waiting_for_energy = false;
+                                            energy_retry_at = None;
+                                            local_plan_retry_at = None;
+                                            pending_plan_energy = None;
+                                            spawn_zone_experiment.mark_self_kill_launched(
+                                                now_send, wire_ang, wire_spd, ff,
+                                            );
+                                            println!(
+                                                "spawn-zone self-kill: launching angle {wire_ang:.4} speed {wire_spd:.2} (flight {ff:.1} frames)"
+                                            );
+                                            let _ = io::stdout().flush();
+                                            continue;
+                                        }
+                                        Some(_) => {
+                                            // Cached plan exists but current energy is temporarily below its
+                                            // low speed (e.g., right after firing a high-speed combat shot).
+                                            // Retry shortly when no enemies are free, otherwise fall through.
+                                            if current_enemies.is_empty() {
+                                                waiting_for_energy = true;
+                                                energy_retry_at = Some(
+                                                    Instant::now() + Duration::from_millis(80),
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                        None => {
+                                            spawn_zone_experiment
+                                                .mark_self_kill_no_plan(now_m, "no_trajectory");
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if use_planets
@@ -6664,6 +6853,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                             launch_times.insert(local_seq, now_send_inst);
                             feedback.record_shot(ctx.origin, wire_ang, wire_spd);
                             limiter.send(payload, CRITICAL_RESERVE, false)?;
+                            spawn_zone_experiment.note_shot_sent();
                             energy_estimator.record_spend(wire_spd, Instant::now());
                             print_launch_telemetry(
                                 replay_capture,
@@ -6775,6 +6965,14 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         launch_number = 0;
                         live_own_shots = 0;
                         round_epoch += 1;
+                        spawn_zone_experiment.on_round_reset(
+                            mono_secs(Instant::now()),
+                            "layout_change",
+                            false,
+                            round_epoch,
+                            server_round_id,
+                            own_id.and_then(|oid| players.get(&oid).copied()),
+                        );
                         intermission_suspected = false;
                         deferred_send = None;
                         pending_volley.clear();
@@ -6861,11 +7059,34 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         if options.hidden_planner {
                             gravity.seed_known_planets(&planets);
                         }
+                        spawn_zone_experiment.on_planets(
+                            &planets,
+                            round_epoch,
+                            server_round_id,
+                            mono_secs(Instant::now()),
+                        );
                     }
                 }
                 ServerMessage::RoundId(rid) => {
                     server_round_id = rid;
                     round_epoch += 1;
+                    let now_round = mono_secs(Instant::now());
+                    spawn_zone_experiment.on_round_reset(
+                        now_round,
+                        "round_id",
+                        !planets.is_empty(),
+                        round_epoch,
+                        server_round_id,
+                        own_id.and_then(|oid| players.get(&oid).copied()),
+                    );
+                    if !planets.is_empty() {
+                        spawn_zone_experiment.on_planets(
+                            &planets,
+                            round_epoch,
+                            server_round_id,
+                            now_round,
+                        );
+                    }
                     round_boundary_pending = false;
                     compare_announced = false;
                     gravity.clear();
@@ -7312,6 +7533,9 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     let mut dummy = false;
     let mut hidden_planner = false;
     let mut compare_real_planets = false;
+    let mut spawn_zones = false;
+    let mut spawn_zone_self_kill = false;
+    let mut spawn_zone_self_kill_mode = SelfKillMode::Off;
     let mut animate_name = false;
     let mut name_animation: Option<String> = None;
     let mut name_animation_frames: Option<Vec<String>> = None;
@@ -7337,7 +7561,7 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
                      [--name-animation-frames F1|F2] [--name-animation-interval S]\n\
                      [--debug-level off|info|debug|trace] (legacy: --debug, --debug-fire)\n\
                      [--visualize] [--visualize-port PORT] [--export-viz PATH]\n\
-                     [--threads N] [--audit-resets] [--protocol-version N]"
+                     [--threads N] [--audit-resets] [--spawn-zones] [--spawn-zone-self-kill] [--spawn-zone-self-kill-mode off|immediate|after-shot] [--protocol-version N]"
                 );
                 return Err(0);
             }
@@ -7413,6 +7637,31 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
             "--dummy" => dummy = true,
             "--hidden-planner" => hidden_planner = true,
             "--compare-real-planets" => compare_real_planets = true,
+            "--spawn-zones" => spawn_zones = true,
+            "--spawn-zone-self-kill" => {
+                spawn_zones = true;
+                spawn_zone_self_kill = true;
+                if !spawn_zone_self_kill_mode.is_enabled() {
+                    spawn_zone_self_kill_mode = SelfKillMode::AfterShot;
+                }
+            }
+            "--spawn-zone-self-kill-mode" => {
+                i += 1;
+                let val = args.get(i).map(String::as_str).unwrap_or("");
+                let Some(parsed) = SelfKillMode::parse(val) else {
+                    eprintln!(
+                        "error: --spawn-zone-self-kill-mode must be one of: off, immediate, after-shot"
+                    );
+                    return Err(2);
+                };
+                spawn_zone_self_kill_mode = parsed;
+                if parsed.is_enabled() {
+                    spawn_zones = true;
+                    spawn_zone_self_kill = true;
+                } else {
+                    spawn_zone_self_kill = false;
+                }
+            }
             "--animate-name" => animate_name = true,
             "--name-animation" => {
                 i += 1;
@@ -7561,6 +7810,9 @@ pub fn parse_cli_args(args: &[String], audit_default: bool) -> Result<Options, i
     opts.dummy = dummy;
     opts.hidden_planner = hidden_planner;
     opts.compare_real_planets = compare_real_planets;
+    opts.spawn_zones = spawn_zones;
+    opts.spawn_zone_self_kill = spawn_zone_self_kill;
+    opts.spawn_zone_self_kill_mode = spawn_zone_self_kill_mode;
     opts.protocol_version = protocol_version;
     opts.threads = threads;
     opts.audit_resets = audit_resets;
