@@ -77,6 +77,7 @@ use crate::hidden_wire::{
     validate_hidden_wire_plan, WireChoiceReason, WirePlanChoice, WireValidationContext,
 };
 use crate::json::JsonValue;
+use crate::leader_tracker::LeaderTracker;
 use crate::planet_eval::{compare_field_acceleration_with_regions, compare_planets};
 use crate::protocol::{
     angle_delta_deg, format_speed_value, read_exact_bytes, read_server_message, wire_angle_4dp,
@@ -124,6 +125,8 @@ const NAME_GLITCH_ALPHABET: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{};:,.<>/?|~";
 pub const DUMMY_KEEPALIVE_INTERVAL: f64 = 30.0;
 const MAX_ACTIVE_SHOTS: usize = 14;
+const LEADER_TARGET_BONUS: f64 = 2.5;
+const PENDING_HIT_WINDOW_SECS: f64 = 0.5;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -574,6 +577,90 @@ fn matching_target_key(
         .iter()
         .copied()
         .find(|&(_, pt, _)| (pt.x - target.x).hypot(pt.y - target.y) <= PLAYER_RADIUS)
+}
+
+fn peer_assignment_adjustment(own_assigned: bool, peer_assigned: bool) -> f64 {
+    if own_assigned {
+        60.0
+    } else if peer_assigned {
+        -60.0
+    } else {
+        0.0
+    }
+}
+
+fn inferred_hit_victim(
+    path: &[Point],
+    shooter: u32,
+    is_debris: bool,
+    players: &HashMap<u32, Point>,
+) -> Option<u32> {
+    let min_len = if is_debris { 3 } else { 2 };
+    if path.len() < min_len {
+        return None;
+    }
+    let endpoint = *path.last()?;
+    let mut nearest: Option<(u32, f64)> = None;
+    for (&pid, &pos) in players {
+        let dist = (endpoint.x - pos.x).hypot(endpoint.y - pos.y);
+        if dist <= PLAYER_RADIUS + 0.05 && nearest.is_none_or(|(_, best)| dist < best) {
+            nearest = Some((pid, dist));
+        }
+    }
+    let (victim, _) = nearest?;
+    if victim == shooter {
+        // Mirror `simulation.c` `m->leftSource == 1` (`l > conf.playerSize + 1.0`).
+        let shooter_pos = players.get(&shooter)?;
+        let left_source = path.len() >= 3
+            && path[..path.len() - 1]
+                .iter()
+                .any(|p| (p.x - shooter_pos.x).hypot(p.y - shooter_pos.y) > PLAYER_RADIUS + 1.0);
+        if !left_source {
+            return None;
+        }
+    }
+    Some(victim)
+}
+
+fn estimate_player_energy(entry: Option<(f64, f64)>, now: f64, regen_rate: f64) -> f64 {
+    match entry {
+        Some((base, updated_at)) => {
+            let dt = (now - updated_at).max(0.0);
+            (base + regen_rate.max(0.0) * dt).clamp(0.0, 200.0)
+        }
+        None => 20.0,
+    }
+}
+
+fn leader_target_weight_bonus(
+    crown_prob: f64,
+    own_energy: f64,
+    target_est_energy: f64,
+    max_enemy_est_energy: f64,
+    incoming_soft_penalty: f64,
+) -> f64 {
+    if !crown_prob.is_finite() || crown_prob <= 0.0 || incoming_soft_penalty > 2.0 {
+        return 0.0;
+    }
+    let steal_gap = ((max_enemy_est_energy - target_est_energy) * 0.5).max(0.0);
+    let energy_scale = if own_energy >= 45.0 {
+        1.0
+    } else {
+        let scarcity = ((45.0 - own_energy) / 30.0).clamp(0.0, 1.0);
+        (1.0 - scarcity * (steal_gap / 10.0)).clamp(0.15, 1.0)
+    };
+    LEADER_TARGET_BONUS * crown_prob.clamp(0.0, 1.0) * energy_scale
+}
+
+fn median_sim_hz_or(sim_hz_samples: &VecDeque<f64>, fallback: f64) -> f64 {
+    let mut samples: Vec<f64> = sim_hz_samples.iter().copied().collect();
+    samples.sort_by(f64::total_cmp);
+    let median_hz = match samples.len() {
+        0 => fallback,
+        count if count % 2 == 1 => samples[count / 2],
+        count => (samples[count / 2 - 1] + samples[count / 2]) * 0.5,
+    };
+    median_hz.clamp(15.0, 60.0)
 }
 
 fn filter_aim_context_enemies(
@@ -2543,8 +2630,11 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
     let mut external_shots = FlightTracker::new();
     let mut move_generations: HashMap<u32, usize> = HashMap::new();
     let mut awaiting_respawn: HashMap<u32, f64> = HashMap::new();
+    let mut leader_tracker = LeaderTracker::new();
+    let mut pending_hits: Vec<(u32, u32, f64)> = Vec::new();
+    let leader_trace = env::var_os("NW_LEADER_TRACE").is_some();
     let mut player_alive_since: HashMap<u32, f64> = HashMap::new();
-    let mut player_energy_est: HashMap<u32, f64> = HashMap::new();
+    let mut player_energy_est: HashMap<u32, (f64, f64)> = HashMap::new();
     let mut live_own_shots: usize = 0;
     let mut sim_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
     let mut rate_hz_samples: VecDeque<f64> = VecDeque::with_capacity(9);
@@ -3326,6 +3416,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     }
                     player_alive_since.remove(&pid);
                     player_energy_est.remove(&pid);
+                    leader_tracker.remove(pid);
+                    pending_hits.retain(|&(_, victim, _)| victim != pid);
                     incoming_to_enemies.retain(|(_, epid, _, _)| *epid != pid);
                     hidden_incoming_threats.retain(|threat| threat.target_pid != pid);
                     if handout_enabled {
@@ -3350,17 +3442,66 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         hidden_incoming_threats.retain(|threat| threat.target_pid != player_id);
                     }
                     let now_p = mono_secs(Instant::now());
+                    let regen_rate = energy_estimator.observed_rate().unwrap_or(0.0);
                     if previous.is_none() {
                         player_alive_since.insert(player_id, now_p);
-                        player_energy_est.insert(player_id, 20.0);
+                        player_energy_est.insert(player_id, (20.0, now_p));
+                        leader_tracker.join(player_id);
+                    }
+                    let respawned = previous
+                        .is_some_and(|prev| (prev.x - position.x).hypot(prev.y - position.y) > 1.0);
+                    if respawned {
+                        if let Some(index) = pending_hits.iter().rposition(|&(_, victim, at)| {
+                            victim == player_id && now_p - at <= PENDING_HIT_WINDOW_SECS
+                        }) {
+                            let (shooter, victim, _) = pending_hits.remove(index);
+                            let sim_hz = median_sim_hz_or(&sim_hz_samples, 30.0);
+                            leader_tracker.record_hit_at(shooter, victim, now_p, sim_hz);
+                            if shooter != victim {
+                                let victim_e = estimate_player_energy(
+                                    player_energy_est.get(&victim).copied(),
+                                    now_p,
+                                    regen_rate,
+                                );
+                                let shooter_e = estimate_player_energy(
+                                    player_energy_est.get(&shooter).copied(),
+                                    now_p,
+                                    regen_rate,
+                                );
+                                player_energy_est.insert(
+                                    shooter,
+                                    ((shooter_e + victim_e * 0.5).min(200.0), now_p),
+                                );
+                            }
+                            if leader_trace {
+                                let scores: Vec<String> = leader_tracker
+                                    .scores_sorted()
+                                    .into_iter()
+                                    .map(|(pid, score)| {
+                                        format!("{pid}:{}:{}", score.kills, score.deaths)
+                                    })
+                                    .collect();
+                                println!(
+                                    "NW_LEADER round={} shooter={} victim={} scores=[{}]",
+                                    server_round_id,
+                                    shooter,
+                                    victim,
+                                    scores.join(",")
+                                );
+                                let _ = io::stdout().flush();
+                            }
+                        }
+                        pending_hits.retain(|&(_, victim, at)| {
+                            victim != player_id && now_p - at <= PENDING_HIT_WINDOW_SECS
+                        });
                     }
                     if let Some(prev) = previous {
-                        if (prev.x - position.x).hypot(prev.y - position.y) > 1.0 {
+                        if respawned {
                             if Some(player_id) != own_id {
                                 pending_volley.retain(|v| v.target_pid != Some(player_id));
                             }
                             player_alive_since.insert(player_id, now_p);
-                            player_energy_est.insert(player_id, 20.0);
+                            player_energy_est.insert(player_id, (20.0, now_p));
                             if handout_enabled {
                                 external_arcs.retain(|(_, arc)| arc.shooter_pid != player_id);
                                 if Some(player_id) == own_id {
@@ -3502,7 +3643,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         last_shotfin_at = Instant::now();
                         let now_rst = mono_secs(last_shotfin_at);
                         player_alive_since = players.keys().map(|&pid| (pid, now_rst)).collect();
-                        player_energy_est = players.keys().map(|&pid| (pid, 20.0)).collect();
+                        player_energy_est = players.keys().map(|&pid| (pid, (20.0, now_rst))).collect();
+                        leader_tracker.reset_round(players.keys().copied());
+                        pending_hits.clear();
                         pending_context = None;
                         energy_request_pending = false;
                         waiting_for_energy = false;
@@ -3860,10 +4003,18 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     logger.log(&format!(
                         "player {player_id} shot begin: speed={speed:.1}, angle={angle:.2}°"
                     ));
-                    if Some(player_id) != own_id && speed >= 5.0 {
-                        if let Some(est) = player_energy_est.get_mut(&player_id) {
-                            *est = (*est - speed).max(0.0);
-                        }
+                    if Some(player_id) != own_id
+                        && speed > 0.0
+                        && (!is_debris || (shot_id.is_none() && (speed - 3.0).abs() > 0.05))
+                    {
+                        let regen_rate = energy_estimator.observed_rate().unwrap_or(0.0);
+                        let current_e = estimate_player_energy(
+                            player_energy_est.get(&player_id).copied(),
+                            now_b,
+                            regen_rate,
+                        );
+                        player_energy_est
+                            .insert(player_id, ((current_e - speed).max(0.0), now_b));
                     }
                     if Some(player_id) == own_id && speed >= 5.0 {
                         local_plan_retry_at = None;
@@ -4212,12 +4363,18 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     if let Some(&endpoint) = path.last() {
                         let now_ep = mono_secs(Instant::now());
                         for (&hit_pid, &hit_pos) in &players {
+                            let dist = (endpoint.x - hit_pos.x).hypot(endpoint.y - hit_pos.y);
                             if (hit_pid != player_id || Some(hit_pid) == own_id)
-                                && (endpoint.x - hit_pos.x).hypot(endpoint.y - hit_pos.y)
-                                    <= PLAYER_RADIUS
+                                && dist <= PLAYER_RADIUS
                             {
                                 awaiting_respawn.insert(hit_pid, now_ep + 0.5);
                             }
+                        }
+                        pending_hits.retain(|&(_, _, at)| now_ep - at <= PENDING_HIT_WINDOW_SECS);
+                        if let Some(victim) =
+                            inferred_hit_victim(&path, player_id, is_debris, &players)
+                        {
+                            pending_hits.push((player_id, victim, now_ep));
                         }
                     }
                     let hidden_layout = !informed || options.mode == "search";
@@ -4985,6 +5142,23 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                     })
                                     .collect()
                             };
+                            let sim_hz_for_weights = median_sim_hz_or(&sim_hz_samples, 30.0);
+                            let regen_rate_for_weights =
+                                energy_estimator.observed_rate().unwrap_or(0.0);
+                            let enemy_est_energies: Vec<f64> = current_enemies
+                                .iter()
+                                .map(|(pid, _)| {
+                                    estimate_player_energy(
+                                        player_energy_est.get(pid).copied(),
+                                        now_m,
+                                        regen_rate_for_weights,
+                                    )
+                                })
+                                .collect();
+                            let max_enemy_est_e = enemy_est_energies
+                                .iter()
+                                .copied()
+                                .fold(0.0_f64, f64::max);
                             let enemy_weights: Vec<f64> = current_enemies
                                 .iter()
                                 .enumerate()
@@ -4992,14 +5166,11 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                     let alive_s = (now_m
                                         - player_alive_since.get(pid).copied().unwrap_or(now_m))
                                     .max(0.0);
-                                    let est_e = player_energy_est.get(pid).copied().unwrap_or(20.0);
-                                    let peer_adj = if own_assigned.contains(pid) {
-                                        60.0
-                                    } else if peer_assigned.contains(pid) {
-                                        -60.0
-                                    } else {
-                                        0.0
-                                    };
+                                    let est_e = enemy_est_energies[index];
+                                    let peer_adj = peer_assignment_adjustment(
+                                        own_assigned.contains(pid),
+                                        peer_assigned.contains(pid),
+                                    );
                                     let incoming_soft_penalty = if use_planets {
                                         0.0
                                     } else {
@@ -5010,7 +5181,25 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             min_own_ff,
                                         )
                                     };
-                                    (alive_s * 0.25).min(5.0) + (est_e * 0.02).min(2.0) + peer_adj
+                                    let est_flight_s = (own_pt.dist(*point)
+                                        / energy.clamp(10.0, 20.0))
+                                        / sim_hz_for_weights;
+                                    let crown_prob = leader_tracker.crown_probability(
+                                        *pid,
+                                        now_m + est_flight_s,
+                                        sim_hz_for_weights,
+                                    );
+                                    let leader_bonus = leader_target_weight_bonus(
+                                        crown_prob,
+                                        energy,
+                                        est_e,
+                                        max_enemy_est_e,
+                                        incoming_soft_penalty,
+                                    );
+                                    (alive_s * 0.25).min(5.0)
+                                        + (est_e * 0.02).min(2.0)
+                                        + peer_adj
+                                        + leader_bonus
                                         - incoming_soft_penalty
                                 })
                                 .collect();
@@ -5420,9 +5609,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                            }
                                            let flight_penalty = if ctx.min_slingshots == 0 {
                                                hidden_flight_penalty(flight)
-                                          } else {
-                                              0.06 * flight
-                                          };
+                                           } else {
+                                               0.06 * flight
+                                           };
                                            weight
                                                - flight_penalty
                                                - race_penalty
@@ -5431,7 +5620,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                    ctx.enemies.len(),
                                                    followup,
                                                ) * plan.speed
-                                        };
+                                       };
                                         let mut selected_volley: Vec<ShotPlan> = Vec::new();
                                         let quick_target =
                                             quick_opener.as_ref().map(|(point, _, _)| *point);
@@ -6783,7 +6972,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                         last_shotfin_at = Instant::now();
                         let now_rst = mono_secs(last_shotfin_at);
                         player_alive_since = players.keys().map(|&pid| (pid, now_rst)).collect();
-                        player_energy_est = players.keys().map(|&pid| (pid, 20.0)).collect();
+                        player_energy_est = players.keys().map(|&pid| (pid, (20.0, now_rst))).collect();
+                        leader_tracker.reset_round(players.keys().copied());
+                        pending_hits.clear();
                         pending_context = None;
                         energy_request_pending = false;
                         waiting_for_energy = false;
@@ -6905,7 +7096,9 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                     last_shotfin_at = Instant::now();
                     let now_rst = mono_secs(last_shotfin_at);
                     player_alive_since = players.keys().map(|&pid| (pid, now_rst)).collect();
-                    player_energy_est = players.keys().map(|&pid| (pid, 20.0)).collect();
+                    player_energy_est = players.keys().map(|&pid| (pid, (20.0, now_rst))).collect();
+                    leader_tracker.reset_round(players.keys().copied());
+                    pending_hits.clear();
                     pending_context = None;
                     energy_request_pending = false;
                     waiting_for_energy = false;
@@ -7627,10 +7820,12 @@ mod lifecycle_tests {
     use super::{
         ack_history_single_pass_enabled_from, adaptive_byte_rate_cap, clear_own_ring_slot,
         compute_contender_deconfliction, energy_poll_cooldown_elapsed, energy_poll_delay,
-        fire_debug, has_pending_data, hidden_search_cooldown_applies, invalidate_player_target,
-        is_loopback_host, is_server_loopback_ip, matching_shot_index_legacy,
+        estimate_player_energy, fire_debug, has_pending_data, hidden_search_cooldown_applies,
+        inferred_hit_victim, invalidate_player_target, is_loopback_host, is_server_loopback_ip,
+        leader_target_weight_bonus, matching_shot_index_legacy,
         matching_shot_index_single_pass, name_animation_frames, next_energy_poll_at,
-        parse_cli_args, poll_budget_allows, reconnect_delay, reconnect_delay_with_cooldown,
+        parse_cli_args, peer_assignment_adjustment, poll_budget_allows, reconnect_delay,
+        reconnect_delay_with_cooldown,
         record_shot_fin_hz_samples, remote_reconnect_cooldown, sanitize_wire_name,
         shot_history_blocks_firing, take_finished_shot_record, update_energy_stall_below_10,
         wait_readable_or_timeout, BudgetState, CachedMedian, OwnRingSlot, RateLimiter, ShotRecord,
@@ -8500,5 +8695,121 @@ mod lifecycle_tests {
             String::new(),
         ];
         assert!(matches!(parse_cli_args(&args, false), Err(2)));
+    }
+
+    #[test]
+    fn peer_assignment_adjustment_preserves_peer_exclusion() {
+        assert_eq!(peer_assignment_adjustment(false, true), -60.0);
+        assert_eq!(peer_assignment_adjustment(false, false), 0.0);
+        assert_eq!(peer_assignment_adjustment(true, false), 60.0);
+    }
+
+    #[test]
+    fn inferred_hit_victim_handles_debris_and_self_hit_left_source() {
+        let players = HashMap::from([
+            (1, Point::new(100.0, 100.0)),
+            (2, Point::new(200.0, 100.0)),
+        ]);
+        // Short debris path (< 3 points) is ignored, real flying debris (>= 3 points) is attributed.
+        assert_eq!(
+            inferred_hit_victim(
+                &[Point::new(100.0, 100.0), Point::new(200.0, 100.0)],
+                1,
+                true,
+                &players
+            ),
+            None
+        );
+        assert_eq!(
+            inferred_hit_victim(
+                &[
+                    Point::new(100.0, 100.0),
+                    Point::new(150.0, 100.0),
+                    Point::new(200.0, 100.0),
+                ],
+                1,
+                true,
+                &players
+            ),
+            Some(2)
+        );
+        // Primary hit on enemy with >= 2 points.
+        assert_eq!(
+            inferred_hit_victim(
+                &[Point::new(100.0, 100.0), Point::new(200.0, 100.0)],
+                1,
+                false,
+                &players
+            ),
+            Some(2)
+        );
+        // Self-hit requires leaving source (`> PLAYER_RADIUS + 1.0`).
+        assert_eq!(
+            inferred_hit_victim(
+                &[
+                    Point::new(100.0, 100.0),
+                    Point::new(102.0, 100.0),
+                    Point::new(100.5, 100.0),
+                ],
+                1,
+                false,
+                &players
+            ),
+            None
+        );
+        assert_eq!(
+            inferred_hit_victim(
+                &[
+                    Point::new(100.0, 100.0),
+                    Point::new(120.0, 100.0),
+                    Point::new(100.5, 100.0),
+                ],
+                1,
+                false,
+                &players
+            ),
+            Some(1)
+        );
+        // Far miss returns None.
+        assert_eq!(
+            inferred_hit_victim(
+                &[Point::new(100.0, 100.0), Point::new(300.0, 300.0)],
+                1,
+                false,
+                &players
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn leader_target_weight_bonus_dampens_broke_leader_vs_rich_dummy() {
+        // Equal-energy active bots: strong bonus when uncontested.
+        let active_bonus = leader_target_weight_bonus(1.0, 20.0, 8.0, 10.0, 0.0);
+        assert!(active_bonus > 2.0, "expected >2.0, got {active_bonus}");
+
+        // Tight own energy + broke leader vs rich dummy (est 32): heavily dampened.
+        let broke_vs_dummy = leader_target_weight_bonus(1.0, 20.0, 6.0, 32.0, 0.0);
+        assert!(
+            broke_vs_dummy < 0.6,
+            "expected dampened bonus <0.6, got {broke_vs_dummy}"
+        );
+
+        // Surplus own energy (>=45): full bonus even vs rich dummy.
+        let surplus_bonus = leader_target_weight_bonus(1.0, 50.0, 6.0, 32.0, 0.0);
+        assert!((surplus_bonus - 2.5).abs() < 1e-9);
+
+        // Contested target: suppressed.
+        assert_eq!(leader_target_weight_bonus(1.0, 50.0, 20.0, 20.0, 3.0), 0.0);
+
+        // Zero crown probability: zero bonus.
+        assert_eq!(leader_target_weight_bonus(0.0, 50.0, 20.0, 20.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn estimate_player_energy_extrapolates_and_clamps() {
+        assert_eq!(estimate_player_energy(None, 10.0, 1.0), 20.0);
+        assert!((estimate_player_energy(Some((20.0, 10.0)), 25.0, 0.8) - 32.0).abs() < 1e-9);
+        assert_eq!(estimate_player_energy(Some((190.0, 0.0)), 50.0, 2.0), 200.0);
     }
 }

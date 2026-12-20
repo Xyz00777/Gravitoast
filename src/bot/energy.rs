@@ -25,6 +25,10 @@ impl EnergyEstimator {
         self.rate
     }
 
+    pub fn observed_rate(&self) -> Option<f64> {
+        self.rate_observed.then_some(self.rate)
+    }
+
     pub fn estimate(&self, now: Instant) -> f64 {
         let elapsed = now
             .saturating_duration_since(self.baseline_at)

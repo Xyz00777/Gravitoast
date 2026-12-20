@@ -2021,6 +2021,7 @@ pub struct TrialConfig {
     pub rate: f64,
     pub energy_limit: f64,
     pub active_bot_count: Option<usize>,
+    pub extrapoints: String,
 }
 
 #[derive(Debug, Clone)]
@@ -2439,7 +2440,7 @@ pub fn run_trial(config: &TrialConfig, test_server: &Path) -> Result<TrialOutcom
         "throttle".to_string(),
         config.throttle_ms.to_string(),
         "extrapoints".to_string(),
-        "oldest".to_string(),
+        config.extrapoints.clone(),
     ]);
 
     let mut server = launch_logged(
@@ -2765,6 +2766,7 @@ pub fn run_bot_trials_cli() -> i32 {
     let mut round_time: usize = 30;
     let mut rate: f64 = 100.0;
     let mut energy_limit: f64 = 200.0;
+    let mut extrapoints = "oldest".to_string();
     let mut throttle_ms: usize = 5;
     let mut bonus_frames: usize = 64;
     let mut seed: u64 = 42;
@@ -2780,6 +2782,7 @@ pub fn run_bot_trials_cli() -> i32 {
                 println!(
                     "Usage: {program} SERVER_SOURCE [--variant both|hidden|informed] [--bots N]\n\
                      [--active-bots N] [--duration S] [--round-time S] [--rate R] [--limit L]\n\
+                     [--extrapoints off|random|oldest|best]\n\
                      [--throttle-ms MS] [--bonus-frames F] [--seed S] [--min-slingshots X]\n\
                      [--compare-real-planets] [--output-dir DIR] [--bot-script PATH]"
                 );
@@ -2859,6 +2862,14 @@ pub fn run_bot_trials_cli() -> i32 {
                     return 2;
                 };
                 energy_limit = v;
+            }
+            "--extrapoints" => {
+                i += 1;
+                extrapoints = args.get(i).cloned().unwrap_or_default();
+                if !matches!(extrapoints.as_str(), "off" | "random" | "oldest" | "best") {
+                    eprintln!("error: --extrapoints must be one of: off, random, oldest, best");
+                    return 2;
+                }
             }
             "--throttle-ms" => {
                 i += 1;
@@ -3030,6 +3041,7 @@ pub fn run_bot_trials_cli() -> i32 {
             rate,
             energy_limit,
             active_bot_count: active_bots,
+            extrapoints: extrapoints.clone(),
         };
         match run_trial(&cfg, &test_server) {
             Ok(outcome) => outcomes.push(outcome),
@@ -3117,6 +3129,7 @@ pub fn run_bot_trials_cli() -> i32 {
     let report = JsonValue::Object(vec![
         ("seed".to_string(), JsonValue::Int(seed as i64)),
         ("duration".to_string(), JsonValue::Float(duration)),
+        ("extrapoints".to_string(), JsonValue::Str(extrapoints.clone())),
         (
             "active_bots".to_string(),
             match active_bots {

@@ -8,6 +8,7 @@ pub mod gravity;
 pub mod handout;
 pub mod hidden_wire;
 pub mod json;
+pub mod leader_tracker;
 pub mod planet_eval;
 pub mod protocol;
 pub mod runtime_config;
