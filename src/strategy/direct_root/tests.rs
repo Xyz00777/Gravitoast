@@ -420,6 +420,60 @@ fn midgame_search_has_fixed_candidate_and_confidence_caps() {
 }
 
 #[test]
+fn quick_opener_prices_energy_per_target_but_still_wins_a_known_race() {
+    let mut gravity = GravityField::new();
+    let planets: Vec<_> = (0..24)
+        .map(|i| Planet::new(1_000.0 + f64::from(i) * 30.0, 800.0, 5.0, 0.0))
+        .collect();
+    gravity.seed_known_planets(&planets);
+    gravity.paths_seen = 20;
+    let target = Point::new(400.0, 100.0);
+    let distant = Point::new(1_200.0, 500.0);
+    let mut ctx = AimContext::new(Point::new(100.0, 100.0), vec![target, distant], 4, 0);
+    ctx.competitive_pressure = true;
+    let mut choose = |ctx: &AimContext| {
+        choose_hidden_quick_opener(ctx, &mut gravity, 20.0, &[], &Default::default(), &[])
+            .expect("clear lane")
+    };
+
+    ctx.enemy_incoming = vec![None, Some((22.0, 0.9))];
+    let cheap = choose(&ctx);
+    assert_eq!(cheap.target, target);
+    assert!(cheap.speed <= 12.0 && cheap.flight_frames <= 42.0);
+
+    ctx.enemy_incoming.swap(0, 1);
+    let fast = choose(&ctx);
+    assert_eq!(fast.target, target);
+    assert_eq!(fast.speed, 20.0);
+    assert!(fast.flight_frames + 6.0 < 22.0);
+}
+
+#[test]
+fn direct_root_ignores_off_axis_distractors_but_checks_the_first_actual_hit() {
+    let mut fixture = SearchFixture::new();
+    let target = fixture.context.enemies[0];
+    fixture.context.enemies[1] = Point::new(650.0, 22.7);
+    let probe = |fixture: &SearchFixture| {
+        let search = Search {
+            context: &fixture.context,
+            planets: &fixture.planets,
+            grid: Arc::clone(&fixture.grid),
+            obstacle_data: &[],
+            crashed_angles: &[],
+            speeds: &[20.0],
+            clean_miss: 1.2,
+            clean_flight: 55.0,
+            energy: 20.0,
+            fast_multishot: false,
+        };
+        search.run_with_limits(1, 1, 0.30, false, false)
+    };
+    assert_eq!(probe(&fixture).unwrap().target, target);
+    fixture.context.enemies[1] = Point::new(250.0, 100.0);
+    assert!(probe(&fixture).is_none());
+}
+
+#[test]
 fn quick_opener_verifies_clear_direct_lane_beyond_550_units() {
     let mut gravity = GravityField::new();
     let field: Vec<Planet> = (0..20)

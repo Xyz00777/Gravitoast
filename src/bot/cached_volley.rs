@@ -1,4 +1,26 @@
-use super::{format_speed_value, HiddenSearchResult, ShotPlan, WirePlanChoice};
+use super::{
+    format_speed_value, AimContext, HiddenSearchResult, ShotPlan, WirePlanChoice,
+    HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT,
+};
+
+/// Prefetch runs one target at a time, often before the previous launch was
+/// charged. Don't skip the live sweep just because an expensive plan is ready.
+pub(super) fn should_try_quick(
+    ready: &[HiddenSearchResult],
+    context: &AimContext,
+    energy: f64,
+) -> bool {
+    let conserve = context.prefer_economical_opener(energy);
+    !ready.iter().any(|result| {
+        result.plans.first().is_some_and(|plan| {
+            wire_cost(plan) <= energy
+                && (!conserve
+                    || (plan.speed <= 12.0
+                        && plan.flight_frames > 0.0
+                        && plan.flight_frames <= HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT))
+        })
+    })
+}
 
 pub(super) fn retain_target(ready: &mut Vec<HiddenSearchResult>, result: HiddenSearchResult) {
     if let Some(slot) = ready
@@ -100,11 +122,41 @@ fn wire_cost(plan: &ShotPlan) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{retain_target, select, HiddenSearchResult, ShotPlan, VolleyBudget};
+    use super::{
+        retain_target, select, should_try_quick, AimContext, HiddenSearchResult, ShotPlan,
+        VolleyBudget,
+    };
     use crate::bot::HiddenSearchStamp;
     use crate::gravity::GravityField;
     use crate::hidden_wire::{validate_hidden_wire_plan, WireValidationContext};
     use crate::protocol::Point;
+
+    #[test]
+    fn quick_sweep_reconsiders_expensive_or_unaffordable_cached_leads() {
+        let origin = Point::new(0.0, 0.0);
+        let target = Point::new(300.0, 0.0);
+        let mut ctx = AimContext::new(origin, vec![target, Point::new(0.0, 400.0)], 3, 0);
+        let mut ready = [HiddenSearchResult {
+            stamp: HiddenSearchStamp {
+                epoch: 1,
+                gravity_version: 0,
+                origin,
+            },
+            target,
+            target_id: 2,
+            target_generation: 1,
+            speed_tier: 20.0,
+            plans: vec![ShotPlan::new(0.0, 20.0, true, target)],
+            alternate_plans: vec![],
+        }];
+        ready[0].plans[0].flight_frames = 15.0;
+        assert!(should_try_quick(&ready, &ctx, 20.0));
+        assert!(!should_try_quick(&ready, &ctx, 60.0));
+        ready[0].plans[0].speed = 12.0;
+        assert!(!should_try_quick(&ready, &ctx, 20.0));
+        ctx.enemies.truncate(1);
+        assert!(should_try_quick(&ready, &ctx, 10.0));
+    }
 
     #[test]
     fn ready_shortlist_grows_with_targets_and_replaces_duplicate_ids() {

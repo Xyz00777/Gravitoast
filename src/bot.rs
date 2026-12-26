@@ -85,10 +85,11 @@ use crate::protocol::{
 };
 use crate::runtime_config::{RuntimeConfig, StartupHandoutMode};
 use crate::strategy::{
-    available_speeds, choose_hidden_fast_followup_eval, choose_hidden_multishot,
+    choose_hidden_fast_followup_eval, choose_hidden_multishot,
     choose_hidden_multishot_eval, choose_hidden_quick_opener, choose_informed_multishot,
     exploration_shot, gravity_acc_at, hidden_flight_penalty, hidden_speed_allowed,
-    should_keep_fast_opener, simulate_live_shot, simulate_live_shot_with_acc, speed_cost_weight,
+    hidden_speed_order, should_keep_fast_opener, simulate_live_shot, simulate_live_shot_with_acc,
+    speed_cost_weight,
     AimContext, ShotPlan, HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT, HIDDEN_CHEAP_VERIFIED_MIN_SPEED,
 };
 use crate::thread_pool::set_global_thread_count;
@@ -566,11 +567,11 @@ impl WireUnverifiedCache {
     }
 }
 
-fn max_affordable_speed_tier(energy: f64, min_slingshots: usize) -> f64 {
-    let tiers = if min_slingshots > 0 {
-        affordable_speed_tiers(energy, min_slingshots)
+fn max_affordable_speed_tier(energy: f64, ctx: &AimContext) -> f64 {
+    let tiers = if ctx.min_slingshots > 0 {
+        affordable_speed_tiers(energy, ctx.min_slingshots)
     } else {
-        available_speeds(energy)
+        hidden_speed_order(ctx, energy, false)
     };
     tiers.into_iter().fold(0.0_f64, f64::max)
 }
@@ -877,14 +878,26 @@ mod hidden_search_tests {
         let key = (2, target, 5);
         let mut cache = WireUnverifiedCache::default();
 
-        let tier_15 = max_affordable_speed_tier(18.0, 0);
+        let ctx = AimContext::new(origin, vec![target], 0, 0);
+        assert_eq!(max_affordable_speed_tier(7.9, &ctx), 0.0);
+        assert_eq!(max_affordable_speed_tier(8.0, &ctx), 8.0);
+        cache.record(stamp, key, max_affordable_speed_tier(10.0, &ctx));
+        assert!(!cache.is_suppressed(
+            key,
+            max_affordable_speed_tier(12.0, &ctx)
+        ));
+        let mut constrained = ctx.clone();
+        constrained.min_slingshots = 2;
+        assert_eq!(max_affordable_speed_tier(6.0, &constrained), 6.0);
+
+        let tier_15 = max_affordable_speed_tier(18.0, &ctx);
         assert_eq!(tier_15, 15.0);
         cache.record(stamp, key, tier_15);
         assert!(cache.is_suppressed(key, 10.0));
         assert!(cache.is_suppressed(key, 15.0));
         assert!(!cache.is_suppressed(key, 20.0));
 
-        let tier_50 = max_affordable_speed_tier(120.0, 0);
+        let tier_50 = max_affordable_speed_tier(120.0, &ctx);
         assert_eq!(tier_50, 50.0);
         cache.record(stamp, key, tier_50);
         assert!(cache.is_suppressed(key, 50.0));
@@ -5411,6 +5424,10 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             &recent_trajs,
                                             collect_alternates.then_some(&mut alternate_plans),
                                         )
+                                    } else if energy < HIDDEN_CHEAP_VERIFIED_MIN_SPEED {
+                                        // No learned shot is affordable. Avoid spawning empty
+                                        // searches and cooling down targets before we recharge.
+                                        Vec::new()
                                     } else {
                                         let stamp = HiddenSearchStamp {
                                             epoch: round_epoch,
@@ -5418,7 +5435,7 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             origin: ctx.origin,
                                         };
                                         let current_speed_tier =
-                                            max_affordable_speed_tier(energy, ctx.min_slingshots);
+                                            max_affordable_speed_tier(energy, &ctx);
                                         wire_unverified_cache.sync(stamp);
                                         let now = Instant::now();
                                         if hidden_search_epoch != round_epoch {
@@ -5505,7 +5522,11 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                             ShotPlan,
                                             WirePlanChoice,
                                         )> = None;
-                                        if hidden_search_ready.is_empty() {
+                                        if cached_volley::should_try_quick(
+                                            &hidden_search_ready,
+                                            &ctx,
+                                            energy,
+                                        ) {
                                             if let Some(quick_plan) = choose_hidden_quick_opener(
                                                 &ctx,
                                                 &mut gravity,
@@ -5585,7 +5606,10 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                                if let Some(fast_flight) = result
                                                    .plans
                                                    .iter()
-                                                   .filter(|candidate| candidate.speed >= 15.0)
+                                                   .filter(|candidate| {
+                                                       candidate.speed >= 15.0
+                                                           && candidate.speed <= remaining
+                                                   })
                                                    .map(|candidate| candidate.flight_frames)
                                                    .filter(|candidate_flight| candidate_flight.is_finite())
                                                    .min_by(f64::total_cmp)
@@ -5699,9 +5723,8 @@ fn run_with_telemetry(options: Options, observed_sim_hz: Option<&AtomicU64>) -> 
                                         let mut choices = ready_choices.into_iter();
                                         if let Some((result, choice)) = choices.next() {
                                             alternate_plans = result.alternate_plans;
+                                            selected_volley.push(choice.plan.clone());
                                             prevalidated_choice = Some(choice);
-                                            selected_volley
-                                                .extend(result.plans.into_iter().take(1));
                                             selected_volley
                                                 .extend(choices.map(|(_, choice)| choice.plan));
                                         }

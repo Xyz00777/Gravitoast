@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{
-    eval_hidden_batch_par, hidden_flight_penalty, incoming_race_penalty, should_keep_fast_opener,
-    speed_cost_weight, AimContext, HiddenGrid, Point, ShotPlan,
+    eval_hidden_single, hidden_flight_penalty, incoming_race_penalty, should_keep_fast_opener,
+    speed_cost_weight, AimContext, HiddenGrid, Point, ShotPlan, HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT,
 };
 use crate::protocol::{angle_delta_deg, canon_f64_bits, wire_angle_4dp, PLAYER_RADIUS};
 use crate::thread_pool::global_pool;
@@ -56,13 +56,9 @@ impl Search<'_> {
                 .unwrap_or(0.0)
         };
         let mut targets: Vec<usize> = (0..self.context.enemies.len()).collect();
-        targets.sort_by(|&left, &right| {
-            weight(right).total_cmp(&weight(left)).then_with(|| {
-                self.context.enemies[left]
-                    .dist(self.context.origin)
-                    .total_cmp(&self.context.enemies[right].dist(self.context.origin))
-            })
-        });
+        // Don't let distant, older targets crowd every close lane out of the shortlist.
+        let priority = |i| weight(i) - 0.015 * self.context.origin.dist(self.context.enemies[i]);
+        targets.sort_by(|&left, &right| priority(right).total_cmp(&priority(left)));
         targets.truncate(6);
         let pairs: Vec<(f64, usize)> = self
             .speeds
@@ -87,6 +83,14 @@ impl Search<'_> {
         let mut context = self.pair_context_with_distance(enemy_coords, Vec::new(), 0.35, 850.0);
         context.clean_miss = 1.2;
         context.clean_flight = 55.0;
+        // Each kill returns half the victim's energy. On a learned, crowded map
+        // a short 8–12 speed hit can fund another shot instead of draining a spawn.
+        let conserve =
+            self.planets.len() >= 20 && self.context.prefer_economical_opener(self.energy);
+        if conserve {
+            // At 0.15 per flight frame, saving 3 energy is worth ~11 frames.
+            context.speed_cost_weight = 0.55;
+        }
         let pairs = Arc::new((context, pairs));
         let results = global_pool().par_map(
             pairs.1.len(),
@@ -102,7 +106,7 @@ impl Search<'_> {
             let score = weight(target) + quality;
             candidates.push((score, plan));
         }
-        self.best_candidate(candidates)
+        self.best_candidate(candidates, conserve)
     }
 
     #[cfg(test)]
@@ -191,10 +195,10 @@ impl Search<'_> {
                 candidates.push((score, plan));
             }
         }
-        self.best_candidate(candidates)
+        self.best_candidate(candidates, false)
     }
 
-    fn best_candidate(&self, candidates: Vec<(f64, ShotPlan)>) -> Option<ShotPlan> {
+    fn best_candidate(&self, candidates: Vec<(f64, ShotPlan)>, conserve: bool) -> Option<ShotPlan> {
         candidates
             .iter()
             .filter_map(|(score, plan)| {
@@ -217,15 +221,21 @@ impl Search<'_> {
                 else {
                     return Some((*score, plan.clone()));
                 };
-                let loses_race = self.context.competitive_pressure
-                    || incoming_race_penalty(
-                        self.context
-                            .enemy_incoming
-                            .get(target_index)
-                            .copied()
-                            .flatten(),
-                        plan.flight_frames,
-                    ) > 0.0;
+                let contested = incoming_race_penalty(
+                    self.context
+                        .enemy_incoming
+                        .get(target_index)
+                        .copied()
+                        .flatten(),
+                    plan.flight_frames,
+                ) > 0.0;
+                // A recent launch elsewhere isn't a race for this target.
+                // Only relax the opener guard on short, uncontested lanes.
+                if conserve && !contested && plan.flight_frames <= HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT
+                {
+                    return Some((*score, plan.clone()));
+                }
+                let loses_race = self.context.competitive_pressure || contested;
                 (!should_keep_fast_opener(self.energy, loses_race, plan.flight_frames, fast_flight))
                     .then_some((*score, plan.clone()))
             })
@@ -296,7 +306,6 @@ fn evaluate_pair(
     let (origin_x, origin_y) = (context.origin.x, context.origin.y);
     let enemy_coords = &context.enemies;
     let enemy = Point::new(enemy_coords[target_index].0, enemy_coords[target_index].1);
-    let offsets = [-8.0, -4.0, 0.0, 4.0, 8.0];
     let distance = (enemy.x - origin_x).hypot(enemy.y - origin_y);
     if !distance.is_finite() || distance > context.max_distance || distance <= PLAYER_RADIUS {
         return None;
@@ -305,86 +314,69 @@ fn evaluate_pair(
         .atan2(enemy.x - origin_x)
         .to_degrees()
         .rem_euclid(360.0);
-    let sample_angles: Vec<f64> = offsets.iter().map(|offset| bearing + offset).collect();
-    let max_frames = (2.5 * distance / speed + 60.0).clamp(120.0, 600.0);
+    // Pairs are already parallel. Borrow their physics data for the probes
+    // instead of cloning an entire batch context for each secant step.
+    let max_frames = (2.5 * distance / speed + 60.0)
+        .clamp(120.0, 600.0)
+        .min(context.clean_flight + 5.0);
     let max_steps = (max_frames / 0.5).ceil() as usize;
-    let max_enemy_frames = vec![max_frames + 10.0; enemy_coords.len()];
-    let sample_results = eval_hidden_batch_par(
-        origin_x,
-        origin_y,
-        &context.planets,
-        Arc::clone(&context.grid),
-        &context.obstacles,
-        enemy_coords,
-        &max_enemy_frames,
-        &sample_angles,
-        speed,
-        0.5,
-        max_steps,
-        0,
-        true,
-    );
-    if sample_results.len() != sample_angles.len() {
-        return None;
-    }
-    let samples: Vec<(f64, f64, usize)> = sample_angles
-        .iter()
-        .copied()
-        .zip(&sample_results)
-        .map(|(angle, result)| {
-            (
-                angle,
-                result.signed_miss,
-                usize::try_from(result.target_index).unwrap_or(usize::MAX),
-            )
-        })
-        .collect();
-    let root = signed_miss_root(&samples, target_index, |angle| {
-        let result = eval_hidden_batch_par(
+    let probe = |angle| {
+        let result = eval_hidden_single(
             origin_x,
             origin_y,
             &context.planets,
-            Arc::clone(&context.grid),
+            &context.grid,
             &context.obstacles,
-            enemy_coords,
-            &max_enemy_frames,
-            &[angle],
+            &[enemy_coords[target_index]],
+            &[max_frames],
+            angle,
             speed,
             0.5,
             max_steps,
             0,
             true,
-        )
-        .into_iter()
-        .next()?;
-        Some((
-            result.signed_miss,
-            usize::try_from(result.target_index).unwrap_or(usize::MAX),
-        ))
+        );
+        (result.miss < 1e29).then_some((result.signed_miss, target_index))
+    };
+    // A planet blocking one side of the sweep must not invalidate a sign
+    // change on the other. Never bracket across an obstructed sample.
+    let sample = |angle| probe(angle).map(|(miss, index)| (angle, miss, index));
+    let mut left = sample(bearing);
+    let mut right = left;
+    let root = [4.0, 8.0, 16.0].into_iter().find_map(|offset| {
+        let next_left = sample(bearing - offset);
+        let next_right = sample(bearing + offset);
+        let root = [(next_left, left), (right, next_right)]
+            .into_iter()
+            .find_map(|(lo, hi)| signed_miss_root(&[lo?, hi?], target_index, probe));
+        left = next_left;
+        right = next_right;
+        root
     })?;
-    let fine_steps = ((max_frames + 30.0) / 0.04).ceil() as usize;
-    let fine_enemy_frames = vec![fine_steps as f64 * 0.04 + 10.0; enemy_coords.len()];
+    // Always check all opponents at wire precision, including interceptors
+    // deliberately left out of the coarse, single-target root search.
+    let fine_steps = (max_frames / 0.04).ceil() as usize;
+    let fine_enemy_frames = vec![max_frames; enemy_coords.len()];
     let center = wire_angle_4dp(root);
     let verify_angles = [center - 0.03, center, center + 0.03].map(|angle| angle.rem_euclid(360.0));
-    let verified = eval_hidden_batch_par(
-        origin_x,
-        origin_y,
-        &context.planets,
-        Arc::clone(&context.grid),
-        &context.obstacles,
-        enemy_coords,
-        &fine_enemy_frames,
-        &verify_angles,
-        speed,
-        0.04,
-        fine_steps,
-        0,
-        true,
-    );
-    if verified.len() != verify_angles.len() {
-        return None;
-    }
-    let center_result = *verified.get(1)?;
+    let verified = verify_angles.map(|angle| {
+        eval_hidden_single(
+            origin_x,
+            origin_y,
+            &context.planets,
+            &context.grid,
+            &context.obstacles,
+            enemy_coords,
+            &fine_enemy_frames,
+            angle,
+            speed,
+            0.04,
+            fine_steps,
+            0,
+            true,
+        )
+    });
+    let center_result = verified[1];
     let worst_miss = verified.iter().try_fold(0.0_f64, |worst, result| {
         (usize::try_from(result.target_index).ok() == Some(target_index)
             && result.miss.is_finite()
@@ -396,7 +388,7 @@ fn evaluate_pair(
         || center_result.miss > context.clean_miss
         || center_result.confidence < context.minimum_confidence
         || center_result.flight_frames > context.clean_flight
-        || (speed < 10.0 && center_result.flight_frames > 42.0)
+        || (speed < 10.0 && center_result.flight_frames > HIDDEN_CHEAP_VERIFIED_MAX_FLIGHT)
         || (context.fast_multishot && speed >= 10.0 && center_result.flight_frames > 55.0)
         || !avoids_crashed_angle(speed, center, &context.crashed_angles)
     {

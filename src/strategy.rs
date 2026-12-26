@@ -141,7 +141,11 @@ fn incoming_speed_pressure(context: &AimContext, target_index: usize) -> bool {
     slower_penalty > fast_penalty
 }
 
-fn hidden_speed_order(context: &AimContext, energy: f64, fast_multishot: bool) -> Vec<f64> {
+pub(crate) fn hidden_speed_order(
+    context: &AimContext,
+    energy: f64,
+    fast_multishot: bool,
+) -> Vec<f64> {
     const SURPLUS_ORDER: &[f64] = &[20.0, 15.0, 25.0, 12.0, 30.0, 10.0, 40.0, 50.0];
     const RACE_ORDER: &[f64] = &[20.0, 15.0, 25.0, 12.0, 10.0, 8.0, 30.0];
     const FOLLOWUP_ORDER: &[f64] = &[10.0, 8.0, 12.0, 15.0, 20.0];
@@ -181,6 +185,10 @@ pub struct AimContext {
 }
 
 impl AimContext {
+    pub(crate) fn prefer_economical_opener(&self, energy: f64) -> bool {
+        self.enemies.len() > 1 && energy < 35.0 && self.min_slingshots == 0
+    }
+
     pub fn new(
         origin: Point,
         enemies: Vec<Point>,

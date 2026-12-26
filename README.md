@@ -77,6 +77,8 @@ Volley size is automatic: available energy and targets determine how many shots 
 
 Hidden prefetch retains one shortlist per eligible live target instead of stopping at a fixed total. Only a few searches run concurrently; ready plans are ranked by target priority, flight time and energy cost, then checked against the live gravity model before use.
 
+In hidden games with multiple opponents and no required slingshots, the bot looks for a short, cheaper shot before spending most of its energy on a cached plan. Once it has located at least 20 planets and has less than 35 energy, it can favor an 8–12 speed shot arriving within 42 frames even if another player recently fired elsewhere. A predicted race for that target still favors a fast opener. The direct search checks the final angle and its neighbors against all eligible opponents at the server’s simulation step.
+
 The main CLI retries transient connection errors up to three times: after `1`, `2`, and `4` seconds on loopback (`127.0.0.1`, `::ffff:127.0.0.1`, `::1`), and on remote hosts waiting at least the server's `600`-tick per-IP `block_list` cooldown (`11` seconds initially, escalating to `22` and `44` seconds capped at `60` seconds across consecutive retries, or `(600 / sim_hz).ceil() + 1.5` seconds when the prior session observed `sim_hz`) from the previous connection attempt so `block_list` expires without resetting. Each retry starts a fresh session at the same configured rate. Stock servers do not report why they closed the connection, so the bot does not treat a disconnect as a confirmed rate-limit kick or tune the rate from reconnects. Round audits do not retry.
 
 ### Running Local Automated Trials
